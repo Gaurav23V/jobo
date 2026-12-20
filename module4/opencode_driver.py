@@ -1,0 +1,598 @@
+"""Run one application attempt by driving OpenCode with jobo's own tool server.
+
+Opt-in replacement for agent_driver.run_apply_agent (JOBO_APPLY_RUNNER=opencode;
+the default stays hermes). Same keyword signature, same ApplyOutcome.
+
+How a job runs
+  * One `opencode run --standalone` process per job, in its own process group,
+    from an empty working directory. --standalone matters: without it opencode
+    attaches to a shared background service and the per-job config and
+    environment below land in the wrong process.
+  * The config goes in OPENCODE_CONFIG_CONTENT: one local MCP server
+    (module4/tool_server.py, started by opencode with the job's CDP port, job id,
+    resume path and result path in its `environment`), `codemode: false` so tools
+    are called directly (images reach the model), an explicit 10-minute MCP
+    `timeout`, and the permission `{"*": "deny", "jobo_*": "allow"}`, which leaves
+    the model nothing but our tools (denying only bash/edit/... still leaves
+    `question`, `skill`, `execute`).
+  * The user's own opencode setup is kept out: OPENCODE_CONFIG_DIR=<empty dir>,
+    OPENCODE_DISABLE_CLAUDE_CODE=1, OPENCODE_DISABLE_PROJECT_CONFIG=1.
+  * The verdict comes from the `finish` tool (a result file), never from prose.
+    The `--format json` event stream is only read for accounting: `step_finish`
+    events count model steps against the job's budget (agent_driver's constants,
+    plus the extras the tool server grants), a wall-clock deadline covers the rest,
+    and either one kills the whole process group.
+
+Models
+  JOBO_APPLY_MODEL           default claude-agent/sonnet (the Claude subscription)
+  JOBO_APPLY_FALLBACK_MODEL  default opencode-go/deepseek-v4.1-flash
+  A `provider.quota` error is the model account being out of usage, not the job's
+  fault: the job is not charged. On the primary model it writes
+  data/claude_blocked_until (later jobs start on the fallback until it passes) and
+  the job is re-run on the fallback unless the tool server recorded a submit-like
+  click (a half-sent application must not be sent twice). A quota error on the
+  fallback too ends with the "hit your usage limit" wording runner._is_usage_limit
+  reads, so the existing stop path ends the stage. `provider.rate-limit` makes
+  opencode retry forever; the deadline ends it as an infrastructure failure
+  ("agent produced no verdict"), also not charged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from module4 import agent_driver, captcha_walls, submission_audit
+
+logger = logging.getLogger(__name__)
+
+REPO = Path(__file__).resolve().parents[1]
+TOOL_SERVER = REPO / "module4" / "tool_server.py"
+DEFAULT_MODEL = "claude-agent/sonnet"
+DEFAULT_FALLBACK_MODEL = "opencode-go/deepseek-v4.1-flash"
+MCP_TIMEOUT_MS = 600_000
+BLOCKED_FILE = "claude_blocked_until"
+DEFAULT_BLOCK_SEC = 3600
+# After the verdict file appears the process should exit on its own; this much
+# longer, then the group is killed so no run lingers on a final chat message.
+FINISH_GRACE_SEC = 20
+KILL_GRACE_SEC = 3
+QUOTA_ERROR = "provider.quota"
+RATE_LIMIT_ERROR = "provider.rate-limit"
+
+
+def enabled() -> bool:
+    """JOBO_APPLY_RUNNER=opencode switches the apply stage to this runner."""
+    return os.environ.get("JOBO_APPLY_RUNNER", "hermes").strip().lower() == "opencode"
+
+
+def primary_model() -> str:
+    return os.environ.get("JOBO_APPLY_MODEL", "").strip() or DEFAULT_MODEL
+
+
+def fallback_model() -> str:
+    return os.environ.get("JOBO_APPLY_FALLBACK_MODEL", "").strip() or DEFAULT_FALLBACK_MODEL
+
+
+def opencode_binary() -> str | None:
+    explicit = os.environ.get("JOBO_OPENCODE_BIN", "").strip()
+    if explicit:
+        return explicit if Path(explicit).exists() else None
+    found = shutil.which("opencode")
+    if found:
+        return found
+    home = Path.home() / ".opencode" / "bin" / "opencode"
+    return str(home) if home.exists() else None
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("JOBO_OPENCODE_STATE_DIR", "").strip()
+    return Path(raw) if raw else REPO / "data"
+
+
+def event_log_dir() -> Path:
+    raw = os.environ.get("JOBO_OPENCODE_EVENT_DIR", "").strip()
+    return Path(raw) if raw else REPO / "data" / "logs" / "opencode"
+
+
+# --- the primary model's "blocked until" file -----------------------------------
+
+
+def blocked_until(now: datetime | None = None) -> datetime | None:
+    """When the primary model may be tried again, or None when it is not blocked."""
+    try:
+        data = json.loads((state_dir() / BLOCKED_FILE).read_text(encoding="utf-8"))
+        until = datetime.fromisoformat(str(data["until"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return until if until > (now or datetime.now(timezone.utc)) else None
+
+
+def block_primary(model: str, reason: str, *, seconds: int | None = None) -> datetime:
+    sec = seconds if seconds is not None else int(os.environ.get("JOBO_CLAUDE_BLOCK_SEC", "") or DEFAULT_BLOCK_SEC)
+    until = datetime.now(timezone.utc) + timedelta(seconds=max(60, sec))
+    try:
+        path = state_dir() / BLOCKED_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"until": until.isoformat(), "model": model, "reason": reason[:300],
+                                    "written_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+    except OSError as e:
+        logger.warning("Could not write %s: %s", BLOCKED_FILE, e)
+    return until
+
+
+def choose_model(now: datetime | None = None) -> str:
+    """The model the next job starts on: the primary one, unless it is blocked."""
+    primary, fallback = primary_model(), fallback_model()
+    if primary != fallback and blocked_until(now):
+        return fallback
+    return primary
+
+
+def should_rerun_on_fallback(*, model: str, quota_hit: bool, submit_like_clicks: int,
+                             time_left: float, steps_left: int) -> bool:
+    """After a quota error: run the same job again on the fallback model?
+
+    Only from the primary model, only when the tool server recorded no
+    submit-like click (a job that may have been sent is never replayed), and only
+    with budget left."""
+    return (quota_hit and model == primary_model() and model != fallback_model()
+            and submit_like_clicks == 0 and time_left > 30 and steps_left > 0)
+
+
+# --- the per-job opencode config --------------------------------------------------
+
+
+def build_config(*, tool_env: dict[str, str], command: list[str] | None = None) -> dict:
+    """The OPENCODE_CONFIG_CONTENT document. Nothing secret goes in it."""
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {"jobo": {
+            "type": "local",
+            "command": command or [sys.executable, str(TOOL_SERVER)],
+            "enabled": True,
+            "codemode": False,
+            "timeout": MCP_TIMEOUT_MS,
+            "environment": dict(tool_env),
+        }},
+        "permission": {"*": "deny", "jobo_*": "allow"},
+    }
+
+
+def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path: str | None,
+                     result_path: Path, state_path: Path, log_path: Path, guard_file: str,
+                     source_url: str, company: str) -> dict[str, str]:
+    env = {
+        "JOBO_TOOL_CDP_URL": cdp_url, "JOBO_TOOL_JOB_ID": str(int(job_id)),
+        "JOBO_TOOL_RESUME": resume_path or "", "JOBO_TOOL_RESULT": str(result_path),
+        "JOBO_TOOL_STATE": str(state_path), "JOBO_TOOL_LOG": str(log_path),
+        "JOBO_TOOL_SOURCE_URL": source_url or "", "JOBO_TOOL_COMPANY": company or "",
+        "JOBO_RESUME_GUARD_FILE": guard_file,
+    }
+    if cover_path:
+        env["JOBO_TOOL_COVER"] = cover_path
+    # Settings the tool server must see exactly as the driver does.
+    for name in ("JOBO_PERSONAL_DIR", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS"):
+        if os.environ.get(name, "").strip():
+            env[name] = os.environ[name].strip()
+    return env
+
+
+def process_environment(config: dict, config_dir: Path) -> dict[str, str]:
+    """The opencode process's environment: ours, plus per-job config and isolation."""
+    env = dict(os.environ)
+    for stale in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"):
+        env.pop(stale, None)
+    env.update({
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+        "OPENCODE_CONFIG_DIR": str(config_dir),
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    })
+    return env
+
+
+def build_command(binary: str, model: str, prompt: str) -> list[str]:
+    return [binary, "run", "--standalone", "--auto", "--archived", "--format", "json", "-m", model, prompt]
+
+
+# --- one opencode process ----------------------------------------------------------
+
+_EOF = object()
+
+
+class OpenCodeProcess:
+    """`opencode run` in its own process group, stdout lines on a queue."""
+
+    def __init__(self, cmd: list[str], env: dict[str, str], cwd: Path, stderr_path: Path):
+        self._err = open(stderr_path, "wb")
+        self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=self._err,
+                                     start_new_session=True, text=True, bufsize=1)
+        self.pid = self.proc.pid
+        self._q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        try:
+            for line in self.proc.stdout:  # type: ignore[union-attr]
+                self._q.put(line)
+        finally:
+            self._q.put(_EOF)
+
+    def next_line(self, timeout: float):
+        """A stdout line, _EOF once the stream ended, or None if nothing came in time."""
+        try:
+            return self._q.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return None
+
+    def kill_group(self) -> None:
+        try:
+            os.killpg(self.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            self.proc.wait(timeout=KILL_GRACE_SEC)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        # Any child that outlived its leader (the MCP server) goes with the group.
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def close(self) -> None:
+        try:
+            self.proc.wait(timeout=KILL_GRACE_SEC)
+        except subprocess.TimeoutExpired:
+            self.kill_group()
+        self._err.close()
+
+
+def spawn(cmd: list[str], env: dict[str, str], cwd: Path, stderr_path: Path) -> OpenCodeProcess:
+    """Seam for tests: they replace this with an object that replays an event stream."""
+    return OpenCodeProcess(cmd, env, cwd, stderr_path)
+
+
+# --- reading the event stream -------------------------------------------------------
+
+
+@dataclass
+class RunReport:
+    """What one opencode run did, from its event stream and the tool server's files."""
+
+    model: str
+    steps: int = 0
+    tool_calls: int = 0
+    last_text: str = ""
+    error_type: str = ""
+    error_message: str = ""
+    rate_limit_retries: int = 0
+    ended: str = ""  # finished | eof | deadline | step_budget
+    result: dict | None = None
+    state: dict = field(default_factory=dict)
+    events_path: str = ""
+    stderr_tail: str = ""
+
+    @property
+    def quota_hit(self) -> bool:
+        return self.error_type == QUOTA_ERROR
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def apply_event(report: RunReport, event: dict) -> None:
+    """Fold one `--format json` event into the report."""
+    kind = event.get("type")
+    if kind == "step_finish":
+        report.steps += 1
+    elif kind == "tool_use":
+        report.tool_calls += 1
+    elif kind == "text":
+        text = str(((event.get("part") or {}).get("text")) or "")
+        if text.strip():
+            report.last_text = text.strip()
+    elif kind == "error":
+        err = event.get("error") or {}
+        report.error_type = str(err.get("type") or "error")
+        report.error_message = str(err.get("message") or "")[:300]
+    elif kind == "retry":
+        err = event.get("error") or {}
+        if err.get("type") == RATE_LIMIT_ERROR:
+            report.rate_limit_retries += 1
+            report.error_message = str(err.get("message") or "")[:300]
+
+
+def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path: str,
+             cover_path: str | None, guard_file: str, source_url: str, company: str,
+             work_dir: Path, step_limit: int, deadline: float, tag: str) -> RunReport:
+    """One opencode run until it finishes, errors, runs out of steps or time."""
+    report = RunReport(model=model)
+    binary = opencode_binary()
+    if not binary:
+        report.ended = "eof"
+        report.error_type = "opencode.missing"
+        report.error_message = "the opencode binary was not found (set JOBO_OPENCODE_BIN or install it)"
+        return report
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cwd, config_dir = work_dir / "cwd", work_dir / "config"
+    cwd.mkdir(exist_ok=True)
+    config_dir.mkdir(exist_ok=True)
+    result_path, state_path = work_dir / f"{tag}.result.json", work_dir / f"{tag}.state.json"
+    for stale in (result_path, state_path):
+        stale.unlink(missing_ok=True)
+    tool_env = tool_environment(
+        cdp_url=cdp_url, job_id=job_id, resume_path=resume_path, cover_path=cover_path,
+        result_path=result_path, state_path=state_path, log_path=work_dir / f"{tag}.tools.log",
+        guard_file=guard_file, source_url=source_url, company=company)
+    config = build_config(tool_env=tool_env)
+    events_dir = event_log_dir()
+    events_dir.mkdir(parents=True, exist_ok=True)
+    events_path = events_dir / f"job{job_id}_{time.strftime('%Y%m%d_%H%M%S')}_{tag}.events.jsonl"
+    report.events_path = str(events_path)
+    proc = spawn(build_command(binary, model, prompt), process_environment(config, config_dir), cwd,
+                 work_dir / f"{tag}.stderr")
+    finish_seen_at: float | None = None
+    extra_steps = extra_sec = 0
+    try:
+        with open(events_path, "w", encoding="utf-8") as log:
+            while True:
+                now = time.monotonic()
+                limit = deadline + extra_sec
+                if report.ended == "" and now >= limit:
+                    report.ended = "deadline"
+                    break
+                if finish_seen_at is not None and now - finish_seen_at > FINISH_GRACE_SEC:
+                    report.ended = "finished"
+                    break
+                line = proc.next_line(min(1.0, max(0.05, limit - now)))
+                state = _read_json(state_path)
+                if state:
+                    extra_steps, extra_sec = int(state.get("extra_steps") or 0), int(state.get("extra_sec") or 0)
+                if finish_seen_at is None and result_path.exists():
+                    finish_seen_at = time.monotonic()
+                if line is None:
+                    continue
+                if line is _EOF:
+                    report.ended = "finished" if finish_seen_at is not None else "eof"
+                    break
+                log.write(line if line.endswith("\n") else line + "\n")
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    apply_event(report, event)
+                    if event.get("type") == "step_finish" and report.steps >= step_limit + extra_steps \
+                            and finish_seen_at is None and not result_path.exists():
+                        report.ended = "step_budget"
+                        break
+                    if event.get("type") == "error" and report.quota_hit:
+                        # opencode exits at once on a quota error; do not wait for it.
+                        report.ended = "eof"
+                        break
+    finally:
+        if report.ended in ("deadline", "step_budget", "finished") or finish_seen_at is not None:
+            proc.kill_group()
+        proc.close()
+    report.result = _read_json(result_path)
+    report.state = _read_json(state_path) or {}
+    try:  # keep the tool server's call log next to the event log (the work dir is deleted)
+        shutil.copyfile(work_dir / f"{tag}.tools.log", events_path.with_suffix("").with_suffix(".tools.log"))
+    except OSError:
+        pass
+    try:
+        report.stderr_tail = (work_dir / f"{tag}.stderr").read_text(errors="replace")[-300:].strip()
+    except OSError:
+        pass
+    return report
+
+
+# --- verdict -----------------------------------------------------------------------
+
+
+def _model_note(report: RunReport, quota_from: str = "") -> str:
+    note = f" [model: {report.model}"
+    if quota_from:
+        note += f"; {quota_from} was out of quota, so this job ran on the fallback"
+    return note + "]"
+
+
+def verdict_text(result: dict, state: dict) -> str:
+    """The tool server's result as the STATUS/DETAIL lines agent_driver.parse_verdict reads,
+    so the same rules apply (captcha_wall only on a gate host, email_apply needs a mailto, ...).
+
+    A captcha wall the tool server flagged and still saw on the page at the end beats a
+    vaguer 'stuck': the server refused input there, so the verdict must say why."""
+    status = str(result.get("status") or "stuck").strip().lower()
+    detail = " ".join(str(result.get("detail") or "").split())
+    cap = state.get("captcha") or {}
+    if cap.get("active") and status in ("stuck", "captcha_failed", "captcha_wall"):
+        host, kind = cap.get("host") or "", cap.get("kind") or ""
+        if kind in ("hcaptcha", "hcaptcha_site"):
+            status = "captcha_wall"
+            if not captcha_walls.gate_host_in_text(detail):
+                detail = f"hCaptcha challenge at {host or 'this form'}" + (f": {detail}" if detail else "")
+        else:
+            status = "captcha_failed"
+            detail = detail or f"{kind or 'captcha'} wall at {host}; cannot be passed by an agent"
+    lines = [f"STATUS: {status}", f"DETAIL: {detail}",
+             "FIELDS_FILLED_JSON: " + json.dumps(result.get("fields_filled") or {}, ensure_ascii=False)]
+    if result.get("mailto"):
+        lines.append(f"EMAIL_APPLY: {result['mailto']}")
+    return "\n".join(lines)
+
+
+def _budget_detail(base_budget: int, state: dict) -> str:
+    extra = int(state.get("extra_steps") or 0)
+    # The bracketed number stays the BASE budget: blockers.py keys on it.
+    return f"ran out of step budget ({base_budget} model steps) mid-form, before submitting" + (
+        f" (plus {extra} granted for account setup / a long form)" if extra else "")
+
+
+def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int,
+                        quota_from: str = "") -> agent_driver.ApplyOutcome:
+    """Turn a finished run into the ApplyOutcome the runner expects."""
+    note = _model_note(report, quota_from)
+    if report.result:
+        outcome = agent_driver.parse_verdict(verdict_text(report.result, report.state))
+        outcome.detail += note
+    elif report.ended == "step_budget":
+        outcome = agent_driver.ApplyOutcome("stuck", _budget_detail(base_budget, report.state) + note)
+    elif report.ended == "deadline" and report.rate_limit_retries:
+        outcome = agent_driver.ApplyOutcome(
+            "stuck", f"agent produced no verdict; the model provider kept answering {RATE_LIMIT_ERROR} "
+                     f"({report.rate_limit_retries} retries) until the time budget ended" + note)
+    elif report.ended == "deadline":
+        outcome = agent_driver.ApplyOutcome("stuck", f"agent timed out after {timeout_sec}s (no verdict printed)" + note)
+    elif report.quota_hit:
+        outcome = agent_driver.ApplyOutcome(
+            "stuck", "agent produced no verdict; the model provider says the account is out of quota "
+                     f"(hit your usage limit) on {report.model}: {report.error_message}" + note)
+    elif report.error_type:
+        outcome = agent_driver.ApplyOutcome(
+            "stuck", f"agent produced no verdict; model provider error {report.error_type}: "
+                     f"{report.error_message or report.stderr_tail}" + note)
+    else:
+        tail = " ".join((report.last_text or report.stderr_tail or "").split())[-400:]
+        outcome = agent_driver.ApplyOutcome(
+            "stuck", (f"agent produced no verdict; last output: {tail}" if tail
+                      else "agent produced no output and no verdict") + note)
+    outcome.detail = submission_audit.scrub_passwords(outcome.detail)
+    outcome.model = report.model
+    return outcome
+
+
+def _absorb_resume_evidence(state: dict) -> None:
+    """The tool server's resume bookkeeping -> agent_driver._JOB, for _check_resume_rule."""
+    r = state.get("resume") or {}
+    job = agent_driver._JOB
+    job.resume_uploads_ok = int(r.get("uploads_ok") or 0)
+    job.easy_apply_seen = bool(r.get("easy_apply_seen"))
+    job.easy_apply_verified = bool(r.get("easy_apply_verified"))
+    job.upload_no_file_input = int(r.get("upload_no_file_input") or 0)
+    job.resume_upload_failed = str(r.get("upload_failed") or "")
+    job.resume_seen_on_page = bool(r.get("seen_on_page"))
+    job.no_resume_field_at_submit = bool(r.get("no_resume_field_at_submit"))
+
+
+def run_apply_agent(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    cdp_url: str,
+    job_id: int,
+    is_retry: bool = False,
+    resume_path: str = "",
+    cover_path: str | None = None,
+    budget_boost: bool = False,
+    source_url: str = "",
+    company: str = "",
+) -> agent_driver.ApplyOutcome:
+    """Same contract as agent_driver.run_apply_agent, run by OpenCode and jobo's tools."""
+    from module4 import browser_session, upload_names
+
+    resume_path = upload_names.prepare(job_id, resume_path, "resume") or resume_path
+    cover_path = upload_names.prepare(job_id, cover_path, "cover") if cover_path else cover_path
+    upload_name = Path(resume_path).name if resume_path and Path(resume_path).is_file() else ""
+    guard_file = str(upload_names.copies_dir() / str(int(job_id)) / "resume_guard.json") if upload_name else ""
+    agent_driver._JOB = agent_driver._JobContext(job_id, upload_name, guard_file)
+    agent_driver._JOB._write()
+    agent_driver._JOB.clear_page_evidence()
+    browser_session.forget_tabs(cdp_url)
+    try:
+        outcome = _run_job(system_prompt=system_prompt, user_prompt=user_prompt, cdp_url=cdp_url,
+                           job_id=job_id, is_retry=is_retry, resume_path=resume_path,
+                           cover_path=cover_path, budget_boost=budget_boost, source_url=source_url,
+                           company=company, guard_file=guard_file)
+        return agent_driver._check_resume_rule(outcome, job_id)
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+
+
+def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_path, cover_path,
+             budget_boost, source_url, company, guard_file) -> agent_driver.ApplyOutcome:
+    prompt = (f"{system_prompt.strip()}\n\n# Task\n{user_prompt.strip()}\n\n"
+              "Begin now. Work autonomously until submitted or blocked, then call finish.")
+    if budget_boost:
+        timeout_sec = agent_driver.AGENT_TIMEOUT_ESCALATED_SEC
+    elif is_retry:
+        timeout_sec = agent_driver.AGENT_TIMEOUT_RETRY_SEC
+    else:
+        timeout_sec = agent_driver.AGENT_TIMEOUT_FIRST_SEC
+    base_budget = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
+    deadline = time.monotonic() + timeout_sec
+    model, quota_from = choose_model(), ""
+    if model != primary_model():
+        quota_from = primary_model()
+        logger.info("[%s] %s is blocked until %s; this job runs on %s.", job_id, quota_from,
+                    blocked_until(), model)
+    steps_used = 0
+    work_root = Path(tempfile.mkdtemp(prefix=f"jobo-opencode-{int(job_id)}-"))
+    try:
+        for attempt in (1, 2):
+            logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, attempt, model,
+                        base_budget - steps_used, timeout_sec)
+            report = run_once(
+                model=model, prompt=prompt, cdp_url=cdp_url, job_id=job_id, resume_path=resume_path,
+                cover_path=cover_path, guard_file=guard_file, source_url=source_url, company=company,
+                work_dir=work_root, step_limit=max(1, base_budget - steps_used), deadline=deadline,
+                tag=f"run{attempt}")
+            steps_used += report.steps
+            logger.info("[%s] OpenCode run %d ended: %s (%d steps, %d tool calls, error=%s).", job_id,
+                        attempt, report.ended or "?", report.steps, report.tool_calls, report.error_type or "-")
+            _absorb_resume_evidence(report.state)
+            if report.result or not report.quota_hit:
+                break
+            # Out of quota. Never the job's fault.
+            if model == primary_model():
+                until = block_primary(model, report.error_message)
+                logger.warning("[%s] %s is out of quota; blocked until %s.", job_id, model, until.isoformat())
+            clicks = int((report.state or {}).get("submit_like_clicks") or 0)
+            if should_rerun_on_fallback(model=model, quota_hit=True, submit_like_clicks=clicks,
+                                        time_left=deadline - time.monotonic(),
+                                        steps_left=base_budget - steps_used):
+                quota_from, model = model, fallback_model()
+                continue
+            if model == primary_model() and model != fallback_model() and clicks:
+                outcome = agent_driver.ApplyOutcome(
+                    "stuck", "agent produced no verdict; model provider quota reached on "
+                             f"{model} after a submit-like click, so the job was not re-run on the "
+                             "fallback model (it may already have been sent)" + _model_note(report))
+                outcome.model = model
+                return outcome
+            break
+        outcome = outcome_from_report(report, base_budget=base_budget, timeout_sec=timeout_sec,
+                                      quota_from=quota_from if report.model != quota_from else "")
+        if outcome.status != "submitted":
+            agent_driver._dump_debug_transcript(job_id, json.dumps(
+                {"detail": outcome.detail, "events": report.events_path, "stderr": report.stderr_tail,
+                 "state": report.state}, indent=2))
+        logger.info("Agent verdict: %s (%s)", outcome.status, outcome.detail[:120])
+        return outcome
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)

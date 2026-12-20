@@ -43,6 +43,7 @@ from module4 import (
     linkedin_session,
     persist,
     preflight,
+    opencode_driver,
     prompts,
     query,
     routing,
@@ -435,7 +436,20 @@ def hermes_preflight(result: "Module4Result") -> bool:
     Such a Hermes drives a fresh local browser, never the CDP browser we hand
     it, so every job would fail (and be charged) without a form ever being
     seen (GHO-13, 15 Oct 2026). Returns False and records why when unusable.
+
+    JOBO_APPLY_RUNNER=opencode has no Hermes: the only thing to check is that the
+    opencode binary exists (the tool server is attached to the worker's browser by
+    its CDP port, so there is no gateway to miss it).
     """
+    if opencode_driver.enabled():
+        if opencode_driver.opencode_binary():
+            return True
+        unusable = ("JOBO_APPLY_RUNNER=opencode but the opencode binary was not found (install it, or "
+                    "set JOBO_OPENCODE_BIN). The apply stage did not start and no job was charged")
+        logger.error("Apply stage not started: %s", unusable)
+        result.hermes_unusable = unusable
+        result.details.append(f"ABORTED: {unusable[:200]}")
+        return False
     try:
         binary = agent_driver._hermes_bin()
     except RuntimeError as e:
@@ -458,7 +472,9 @@ def hermes_preflight(result: "Module4Result") -> bool:
 def _attach_canary_check(attach_check, cdp: str, worker) -> agent_driver.AttachCheck | None:
     """Run the attach canary for this worker; None when it is switched off."""
     if attach_check is None:
-        if not agent_driver.canary_enabled():
+        # The OpenCode runner's tool server connects to this worker's CDP port by
+        # construction; the canary exists for Hermes's shared gateway (GHO-17).
+        if not agent_driver.canary_enabled() or opencode_driver.enabled():
             return None
         attach_check = agent_driver.attach_canary
     name = worker.name if worker is not None else "main"
@@ -1227,7 +1243,10 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         if wait > 0:
             logger.info("Sleeping %ss (post-submission pacing, %s)...", round(wait), _pace_host(pace_url))
             time.sleep(wait)
-        user_prompt = prompts.user_prompt(
+        prompt_module = prompts
+        if opencode_driver.enabled():
+            from module4 import prompts_tools as prompt_module  # tool wording, built per call
+        user_prompt = prompt_module.user_prompt(
             job_id=jid,
             company=job.company_name or "",
             title=job.job_title or "",
@@ -1252,8 +1271,9 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             worker.agent_started(jid)
         before_job = {k: getattr(job, k) for k in _JOB_STATE_FIELDS}
         try:
-            outcome = agent_driver.run_apply_agent(
-                system_prompt=prompts.SYSTEM_PROMPT,
+            outcome = (opencode_driver if opencode_driver.enabled() else agent_driver).run_apply_agent(
+                system_prompt=(prompt_module.system_prompt() if opencode_driver.enabled()
+                               else prompts.SYSTEM_PROMPT),
                 user_prompt=user_prompt,
                 cdp_url=cdp,
                 job_id=jid,
@@ -1382,9 +1402,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 # reset and go on with the queue, as long as that fits before
                 # the deadline. This job is not retried this run (its agent
                 # started; the next run picks it up, uncharged).
-                fresh = budget_check()
-                logger.info("Claude usage after the limit hit: %s", budget_guard.usage_summary(fresh))
-                session_hit = "session limit" in outcome.detail.lower() or fresh.session_limited
+                # OpenCode's own model fallback already ran (module4/opencode_driver.py):
+                # both models are out, so there is no 5-hour window to wait for.
+                fresh = None if opencode_driver.enabled() else budget_check()
+                if fresh is not None:
+                    logger.info("Claude usage after the limit hit: %s", budget_guard.usage_summary(fresh))
+                session_hit = fresh is not None and ("session limit" in outcome.detail.lower() or fresh.session_limited)
                 if session_hit and not fresh.should_stop and _pause_for_session_reset(
                     fresh.session_resets_at,
                     f"Claude session limit hit (job {jid} cut off mid-agent)",
@@ -1445,6 +1468,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 "seen_on_page": getattr(outcome, "resume_seen_on_page", False),
                 "rule_violation": getattr(outcome, "resume_rule_violation", ""),
             },
+            agent_model=getattr(outcome, "model", ""),
         )
         if outcome.status == "submitted" and getattr(outcome, "resume_rule_violation", ""):
             result.details.append(

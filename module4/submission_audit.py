@@ -107,6 +107,7 @@ def write_audit_record(
     cover_path: str | None,
     attempt_number: int,
     resume_evidence: dict | None = None,
+    agent_model: str = "",
 ) -> Path | None:
     """Best-effort: never raises into the caller, just logs and returns None.
 
@@ -132,6 +133,8 @@ def write_audit_record(
             "cover_pdf_hash": _sha256_file(cover_path) if cover_path else None,
             "resume_evidence": resume_evidence or {},
         }
+        if agent_model:
+            record["agent_model"] = agent_model
         AUDIT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = AUDIT_DIR / f"job{job_id}_{stamp}.json"

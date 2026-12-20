@@ -288,6 +288,8 @@ class ApplyOutcome:
     upload_no_file_input: int = 0
     # email_apply: the posting's mailto link as the agent read it.
     email_mailto: str = ""
+    # The model that ran this job (the OpenCode runner; blank on the Hermes path).
+    model: str = ""
 
     def __post_init__(self):
         if self.fields_filled is None:
