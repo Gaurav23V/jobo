@@ -211,8 +211,11 @@ def job_info(row) -> JobInfo | None:
     brands = otp.employer_brands(row.company_name or "")
     name_brand = ""
     if not brands:
+        # Only the names employer_brands drops BECAUSE they are on the hiring-vendor /
+        # white-label list ("Oracle"): not generic-only names, job boards or mail
+        # providers, which stay unmatched.
         words = otp._words(row.company_name or "")
-        if len(words) == 1 and len(words[0]) >= 4 and not words[0].isdigit():
+        if len(words) == 1 and words[0] in otp._WHITE_LABEL_ATS and len(words[0]) >= 4:
             name_brand = words[0]
     return JobInfo(
         id=row.id,
@@ -306,6 +309,37 @@ class _Score:
         return self.strong_company or self.body_company
 
 
+_MAIL_PROVIDER_LABELS = frozenset({
+    "google", "gmail", "googlemail", "outlook", "hotmail", "live", "microsoft", "office365",
+    "yahoo", "icloud", "protonmail", "sendgrid", "mailgun", "amazonses", "mailchimp",
+    "sparkpost", "calendly", "zoom", "linkedin",
+})
+_VIA_RE = re.compile(r"^\s*(.+?)\s+via\s+\S", re.IGNORECASE)
+
+
+def _name_brand_hit(nb: str, view: _MailView) -> bool:
+    """A vendor-named employer ("Oracle") matches by its own sender domain, or by a
+    display name that starts with it. Never by subject or body, and never from another
+    hiring vendor's, job board's or mail provider's mail ("Quillmark via Oracle Cloud",
+    a calendar invite, an ATS notification) unless the display name starts with the
+    name and the mail is not "<other> via <vendor>"."""
+    via = _VIA_RE.match(view.name_raw or "")
+    if via and re.sub(r"[^a-z0-9]", "", via.group(1).lower()) != nb:
+        return False
+    display_starts = re.match(rf"\s*{re.escape(nb)}\b", view.name_raw or "", re.IGNORECASE) is not None
+    vendor_labels = set(otp._WHITE_LABEL_ATS) | _MAIL_PROVIDER_LABELS | {
+        d.split(".")[0] for d in otp.JOB_BOARD_DOMAINS
+    }
+    blocked = (
+        bool(view.sender_vendors - {nb})
+        or view.is_other_board
+        or any(label in vendor_labels and label != nb for label in view.labels)
+    )
+    if blocked:
+        return display_starts
+    return nb in view.labels or display_starts
+
+
 def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
     s = _Score(job)
     for brand in job.brands:
@@ -359,12 +393,10 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
             s.score += 1.5
             s.body_company = True
             s.signals.append("company in body")
-    if job.name_brand:
-        nb = job.name_brand
-        if nb in view.labels or _has(view.display, nb) or _has(view.subject, nb):
-            s.score += 3
-            s.strong_company = True
-            s.signals.append("company name (sender or subject)")
+    if job.name_brand and _name_brand_hit(job.name_brand, view):
+        s.score += 3
+        s.strong_company = True
+        s.signals.append("company name (sender domain or name)")
     for tenant in job.tenants:
         if (
             tenant in view.domain_labels

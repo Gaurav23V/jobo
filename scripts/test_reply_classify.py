@@ -671,6 +671,51 @@ expect("an interview invitation with 'workshop' in the subject is still an inter
        "Technical workshop interview", "We would like to invite you to an interview. Please book a time: "
        "https://calendly.com/example-recruiter/30min", GH, "interview", "high")
 
+print("\n19. Review round 4: booking mail, pursuing phrases, events, nudges")
+expect("'the interview slot you booked ... is no longer available. please pick another time [calendly]' -> interview",
+       "Your interview slot",
+       "The interview slot you booked for Tuesday is no longer available. Please pick another time: "
+       "https://calendly.com/example-recruiter/30min", GH, "interview", "high")
+expect("'decided to go in a different direction with the interview format ... still on for Thursday' -> interview",
+       "Interview format",
+       "The team decided to go in a different direction with the interview format, so you will meet two people "
+       "instead of three. The interview is still on for Thursday.", GH, "interview", "high")
+expect("'unfortunately we can not offer Friday morning; please pick another time' -> interview",
+       "Interview times", "Unfortunately we can not offer Friday morning; please pick another time to talk with "
+       "our interview panel.", GH, "interview", None)
+expect("a bare 'no longer available' without a job noun is no rejection",
+       "Hello", "That time is no longer available.", GH, "other", None)
+expect("... a job noun makes it one", "Your application", "The position is no longer available.", GH, "rejected", "high")
+expect("'a different direction' without 'with the ...' still rejects", "Your application",
+       "We have decided to go in a different direction.", GH, "rejected", "high")
+for label, body in [
+    ("'we are pursuing other candidates'", "We are pursuing other candidates for this role."),
+    ("'we will continue to pursue other applicants'", "We will continue to pursue other applicants."),
+    ("'we are moving forward with other candidates'", "We are moving forward with other candidates."),
+    ("'we have decided to pursue other candidates'", "We have decided to pursue other candidates."),
+    ("'proceeding with other applicants'", "We are proceeding with other applicants at this time."),
+]:
+    expect(f"strong rejection beats thank-you wording: {label}", "Thank you for applying",
+           "Thank you for applying to Treyco. We have received your application. " + body, GH, "rejected", "high")
+expect("event-looking subject + strong rejection phrase -> rejected",
+       "Treyco Engineering Summit 2026 - application update",
+       "Thank you for applying. We will not be moving forward with your application.", GH, "rejected", "high")
+expect("event-looking subject + offer phrase -> offer", "Treyco Engineering Summit 2026",
+       "We are delighted to offer you the position of Backend Engineer. Offer letter attached.", GH, "offer", "high")
+expect("the event rule still applies with no explicit phrase", "Treyco Engineering Summit 2026 - registration status",
+       "Your registration is confirmed.", GH, "other", "high")
+expect("nudge + 'the position will close soon' + 'unfortunately you have not completed' -> other, high",
+       "Your application is incomplete",
+       "Finish your application for Backend Engineer. The position will close soon. Unfortunately you have not "
+       "completed it.", GH, "other", "high")
+expect("nudge + 'if the position is no longer available' -> other, high", "Complete your application",
+       "Complete your application today. If the position is no longer available, we will tell you.",
+       GH, "other", "high")
+expect("nudge + weak cue subject 'Application status' -> other, high", "Application status",
+       "Your application is incomplete. Please finish your application.", GH, "other", "high")
+expect("nudge + an explicit rejection phrase in its own sentence is still a rejection", "Complete your application",
+       "Finish your application. We have decided not to proceed with your candidacy.", GH, "rejected", "high")
+
 print("\n10. Contract")
 got = classify("Thank you for applying", "x", GH)
 check("categories are exactly the six", set(CATEGORIES) == {

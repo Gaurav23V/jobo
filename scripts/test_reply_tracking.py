@@ -1335,7 +1335,8 @@ check("a one-word company that employer_brands drops matches by its sender domai
 r = m6("Oracle Careers <noreply@mailer.example>", "Application received")
 check("  ... by the sender display name", r.job_id == jorc, r.reason)
 r = m6("Careers <noreply@mailer.example>", "Your application to Oracle")
-check("  ... by the subject", r.job_id == jorc, r.reason)
+check("  ... but not by the subject alone (sender domain or a display name starting with it only)",
+      r.job_id is None, r.reason)
 r = m6("Careers <noreply@mailer.example>", "Application received", "Thanks. We also work with Oracle partners.")
 check("  ... but never by the body alone", r.job_id is None, r.reason)
 check("  ... and the fallback name is never used to build queries",
@@ -1361,6 +1362,65 @@ check("a post-interview rejection is a confident rejection that counts",
       and s7.get(JobModel, id7["j2"]).reply_count == 2)
 check("a farewell after 'unfortunately' in an interview mail is not confident, and flagged for a look",
       reply(s7, "q1").class_confidence == "low" and reply(s7, "q1").needs_review == 1)
+
+print("\n18. Review round 4: one-word vendor-named company fallback is narrow")
+s8 = make_session("r4.db")
+jq = add_job(s8, "Oracle", "Support Engineer", "https://careers.example.com/o1", T0)
+jg = add_job(s8, "Google", "Support Engineer", "https://careers.example.com/g1", T0)
+jt = add_job(s8, "Global Services Ltd", "Support Engineer", "https://careers.example.com/t1", T0)
+jw = add_job(s8, "Workday", "Support Engineer", "https://careers.example.com/w1", T0)
+infos8 = [job_info(r) for r in s8.query(JobModel)]
+check("only a name employer_brands drops BECAUSE it is on the vendor list gets the fallback",
+      [i.name_brand for i in infos8] == ["oracle", "", "", "workday"], str([i.name_brand for i in infos8]))
+def m8(frm, subj, body="Thanks."):
+    return match_mail(as_mail(mail("r4" + str(abs(hash((frm, subj)))), T0 + timedelta(days=2), frm, subj, body)), infos8)
+r = m8("Quillmark via Oracle Cloud <no-reply@oraclecloud.com>", "Your application to Quillmark")
+check("'Quillmark via Oracle Cloud <no-reply@oraclecloud.com>' does not match the Oracle job", r.job_id is None, r.reason)
+r = m8("Oracle Recruiting <jobs@oraclecloud.com>", "Application received")
+check("  ... unless the display name STARTS with the name (and is not 'X via <vendor>')", r.job_id == jq, r.reason)
+r = m8("Oracle Talent <talent@oracle.example>", "Thanks for applying")
+check("Oracle's own careers mail (display name and own domain) still matches", r.job_id == jq, r.reason)
+r = m8("Careers <noreply@oracle.example>", "Thanks for applying")
+check("  ... and by its own sender domain alone", r.job_id == jq, r.reason)
+r = m8("Google Calendar <calendar-notification@google.com>", "Invitation: Quillmark interview @ Thu 10:00",
+       "Quillmark invited you to an interview.")
+check("a Google Calendar invite for another company matches neither Oracle nor a company called Google",
+      r.job_id is None, r.reason)
+r = m8("Quillmark Talent <no-reply@us.greenhouse-mail.io>", "Your application to Quillmark - Oracle experience",
+       "Thank you for applying. We use Oracle databases.")
+check("Greenhouse vendor mail for another company does not match the Oracle job", r.job_id is None, r.reason)
+r = m8("Lever Notifications <no-reply@hire.lever.co>", "Application received for Quillmark")
+check("Lever / iCIMS style vendor mail for another company matches nothing", r.job_id is None, r.reason)
+r = m8("Quillmark via iCIMS <no-reply@icims.com>", "Application received")
+check("  ... also 'X via <vendor>' from a different vendor", r.job_id is None, r.reason)
+r = m8("Workday Careers <talent@myworkday.com>", "Application received")
+check("a company called Workday matches mail whose display name starts with Workday", r.job_id == jw, r.reason)
+r = m8("Quillmark via Workday <talent@myworkday.com>", "Application received")
+check("  ... but not 'Quillmark via Workday'", r.job_id is None, r.reason)
+
+print("\n19. Review round 4: tracker-level regressions")
+s9 = make_session("r4b.db")
+id9 = add_jobs(s9)
+reg = [
+    mail("n1", T0 + timedelta(days=5), "Wingtip Careers <careers@wingtip.example.com>", "Your application is incomplete",
+         "Finish your application for Security Analyst. The position will close soon. Unfortunately you have not "
+         "completed it."),
+    mail("n2", T0 + timedelta(days=21), LEVER, "Thank you for applying to Northwind",
+         "Thank you for applying to Northwind. We are pursuing other candidates for the Data Engineer role."),
+    mail("n3", T0 + timedelta(days=6), "Litware Careers <careers@litware.example.com>",
+         "Litware Engineering Summit 2026 - application update",
+         "Thank you for applying to Litware. We will not be moving forward with your application."),
+]
+tracker.track_replies(s9, JsonDumpSource(write_dump("r4b.json", reg)), now=NOW)
+s9.expire_all()
+check("a nudge that also says 'the position will close soon' and 'unfortunately you have not completed' is other, "
+      "not flagged, no outcome", reply(s9, "n1").category == "other" and reply(s9, "n1").needs_review == 0
+      and s9.get(JobModel, id9["j4"]).reply_outcome in (None, "no_reply"))
+check("'we are pursuing other candidates' with thank-you wording is a confident rejection that counts",
+      reply(s9, "n2").category == "rejected" and reply(s9, "n2").class_confidence == "high"
+      and s9.get(JobModel, id9["j2"]).reply_outcome == "rejected")
+check("an event-looking subject with a strong rejection phrase is a rejection",
+      reply(s9, "n3").category == "rejected" and reply(s9, "n3").class_confidence == "high")
 
 passed = sum(1 for _l, ok, _n in results if ok)
 print(f"\n{passed}/{len(results)} passed")

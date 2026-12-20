@@ -128,6 +128,11 @@ _REJECT_STRONG = _rx(
     r"\bnot (?:be )?proceeding with your (?:application|candidacy)\b",
     r"\bunable to (?:offer you|move forward|proceed|progress|invite you)\b",
     r"\bwill not be (?:able to )?(?:offering|offer|inviting|invite) you\b",
+    # "we are pursuing other candidates", "will continue to pursue other applicants",
+    # "moving forward with other candidates": the stock wording of a "no".
+    r"\b(?:pursu(?:e|ing)|proceed(?:ing)? with|mov(?:e|ing) forward with|going with|continu(?:e|ing) with) "
+    r"(?:other|another|different|alternative) (?:candidates?|applicants?|profiles?|people)\b",
+    r"\bother (?:candidates?|applicants?) (?:are|were|have been) (?:a )?(?:better|stronger|closer)\b",
 )
 # Generic phrasing of a "no" that is not a bare word like "unfortunately".
 _REJECT_STRONG_MORE = _rx(
@@ -137,15 +142,15 @@ _REJECT_STRONG_MORE = _rx(
     r"\bnot (?:the|a) (?:right|best|good|perfect) (?:fit|match)\b",
     r"\bnot be able to (?:move|proceed|progress|continue|advance) (?:forward|further|with)\b",
     r"\bunable to (?:continue|consider|progress|advance)\b",
-    r"\bno longer available\b",
-    r"\b(?:position|role|job|vacancy|opening)\b.{0,25}\bno longer (?:available|open)\b",
+    # "no longer available" needs a job noun: a booked slot or time is not a role.
+    r"\b(?:position|role|job|vacancy|opening|requisition|posting)\b.{0,25}\bno longer (?:available|open)\b",
     r"\bdecided not to (?:take|go|extend)\b",
     r"\b(?:not|never) (?:be )?(?:taking|take) your (?:application|candidacy) (?:any )?further\b",
     r"\b(?:application|candidacy) (?:was|has been|is) (?:unsuccessful|not successful|declined|rejected)\b",
     r"\bwe(?:'ve| have) (?:chosen|selected|hired|decided on) (?:another|a different|an? other) "
     r"(?:candidate|applicant|person)\b",
     r"\b(?:filled|have filled|has filled) (?:the|this) (?:position|role|vacancy|opening)\b",
-    r"\bgo(?:ing)? (?:in )?a different direction\b",
+    r"\bgo(?:ing)? (?:in )?a different direction\b(?! with the)",
     r"\bnot (?:be )?schedul\w* (?:any )?(?:further|more|additional|other) interviews\b",
 )
 # These phrases also occur inside invitations ("after careful consideration, we
@@ -153,6 +158,15 @@ _REJECT_STRONG_MORE = _rx(
 # "not a good fit for the time? pick another slot"). They count as a rejection only
 # outside an "if ..." clause or a question, and only when the mail carries no
 # interview / scheduling phrase.
+# Forward-looking booking talk: the mail is arranging something, so its looser "no"
+# phrases ("go in a different direction with the format", "unfortunately we can not
+# offer Friday morning") are not about the application.
+_BOOKING = _rx(
+    r"\b(?:pick|choose|select|book) (?:another|a new|a different|an alternative)(?: \w+)? (?:time|slot|day|date)\b",
+    r"\bpick another\b", r"\bcalendly\.com\b", r"\bcal\.com/", r"\bgoodtime\b",
+    r"\bbooking link\b", r"\bbook (?:a|your) (?:time|slot|call)\b", r"\byour availability\b",
+    r"\bis still on\b", r"\bstill (?:scheduled|going ahead|on for)\b",
+)
 _IF_CLAUSE = re.compile(r"\b(?:if|whether|in case|should|unless|provided)\b|\?\s*$", re.IGNORECASE)
 _SCHEDULING = _rx(
     r"\binvit(?:e|ed|ing|ation)\b.{0,60}\b(?:interview|call|chat|conversation|screen|meeting|assessment|test)\b",
@@ -349,6 +363,7 @@ _INTERVIEW_STRONG = _rx(
     r"\bcalendly\.com\b", r"\bcal\.com/", r"\bgoodtime\.io\b", r"\bgoodtime\b",
     r"\bashbyhq\.com/\S*(?:schedul|interview)",
     r"\bphone screen\b", r"\bspeak with you\b", r"\brecruiter call\b",
+    r"\binterview\b.{0,30}\b(?:is|remains) still (?:on|scheduled|going ahead)\b",
     r"\b(?:video|phone|technical|onsite|on-site|virtual|panel|first[- ]round) interview\b",
     r"\binterview (?:is|has been|was) (?:scheduled|confirmed)\b",
     r"\bwould like to (?:interview|meet|speak|talk|chat) (?:with )?you\b",
@@ -480,11 +495,15 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     reject_text = _strip_sentences(rej_base, _SCHED_CHANGE)
 
     # Event / webinar / course registrations are not applications at all.
-    if (
-        _first(_EVENT_SUBJECT, subject_n)
-        and not _INTERVIEW_STRONG.search(full)
-        and not _RECEIPT.search(full)
-    ) or (_first(_EVENT_BODY, body_n) and not _JOB_WORDS.search(full)):
+    explicit_no_or_offer = bool(_REJECT_STRONG.search(full) or _OFFER_STRONG.search(full))
+    if not explicit_no_or_offer and (
+        (
+            _first(_EVENT_SUBJECT, subject_n)
+            and not _INTERVIEW_STRONG.search(full)
+            and not _RECEIPT.search(full)
+        )
+        or (_first(_EVENT_BODY, body_n) and not _JOB_WORDS.search(full))
+    ):
         return Classification("other", "high", "noise: event registration")
 
     strong: dict[str, str] = {}
@@ -508,8 +527,11 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     # own sentence clean: "Thank you for interviewing with us. After careful
     # consideration, we have decided not to take your application further.").
     sentences = [x for x in _SENTENCE_SPLIT.split(reject_text) if x]
+    booking = bool(_BOOKING.search(full))
     more_hit = None
     for sentence in sentences:
+        if booking:
+            break
         if _IF_CLAUSE.search(sentence) or _is_scheduling_sentence(sentence):
             continue
         more_hit = _first(_REJECT_STRONG_MORE, sentence)
@@ -522,7 +544,7 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     for i, sentence in enumerate(sentences):
         if _UNFORTUNATELY_RE.search(sentence):
             near = sentence + " " + (sentences[i + 1] if i + 1 < len(sentences) else "")
-            if _REJECT_CONTEXT.search(sentence):
+            if _REJECT_CONTEXT.search(sentence) and not booking:
                 strong.setdefault("rejected", "unfortunately + rejection context")
             elif farewell_ok and _REJECTISH.search(sentence) and _WISH_WELL.search(near):
                 # "Unfortunately this was not a match. We wish you the best": the
@@ -592,9 +614,12 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
             return Classification("other", "low", "interview cancelled, no new time")
 
     only_received = set(strong) <= {"received"}
-    if only_received and _first(_NUDGE, full):
-        # "Finish your application": a reminder, not a confirmation, not a reply.
-        return Classification("other", "high", f"nudge: {_first(_NUDGE, full)}")
+    # "Finish your application": a reminder, not a confirmation, not a reply. It beats
+    # every rejection cue that is not an explicit stock rejection phrase.
+    nudge = _first(_NUDGE, full)
+    explicit_reject = bool(_REJECT_STRONG.search(rej_base))
+    if nudge and not (set(strong) - {"received", "rejected"}) and not explicit_reject:
+        return Classification("other", "high", f"nudge: {nudge}")
     if only_received and cue:
         # A weak rejection cue outranks a bare "thank you for applying": it is
         # probably a "no", but not sure enough to count (flagged for a look).
