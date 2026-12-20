@@ -255,6 +255,17 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add("hermes (apply agent)", MISSING, "hermes not on PATH", "install Hermes, sign in, then re-run ./setup.sh")
 
+    if (cfg.get("JOBO_APPLY_RUNNER") or "").strip().lower() == "opencode":
+        oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
+        if not oc:
+            guess = probe.home() / ".opencode" / "bin" / "opencode"
+            oc = str(guess) if guess.exists() else None
+        if oc and Path(oc).exists():
+            add("opencode (apply agent)", OK, f"JOBO_APPLY_RUNNER=opencode: {oc}")
+        else:
+            add("opencode (apply agent)", MISSING, "JOBO_APPLY_RUNNER=opencode but opencode was not found",
+                "install OpenCode and sign in (opencode auth login), or set JOBO_OPENCODE_BIN")
+
     prof = probe.home() / ".hermes" / "profiles" / (cfg.get("JOBO_HERMES_PROFILE") or "jobo")
     if prof.is_dir():
         add("hermes jobo profile", OK, str(prof))

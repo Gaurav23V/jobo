@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -184,6 +185,10 @@ def run_single(args) -> int:
     })
     site = LocalSite(job_id, resume)
     chrome, cdp = launch_chrome(work / "profile")
+    # If this Chrome ever died mid-job, form_filler/browser_session would "recover" it: make that
+    # mean THIS profile and port, never the production profile on 9333.
+    os.environ["JOBO_BROWSER_PROFILE"] = str(work / "profile")
+    os.environ["JOBO_BROWSER_CDP_PORT"] = cdp.rsplit(":", 1)[-1]
     started = time.monotonic()
     try:
         user_prompt = prompts_tools.user_prompt(
@@ -209,7 +214,15 @@ def run_single(args) -> int:
         return 0 if ok else 1
     finally:
         chrome.terminate()
+        try:
+            chrome.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            chrome.kill()
         site.close()
+        if args.keep:
+            print(f"kept {work} (event logs under {work / 'events'})", flush=True)
+        else:  # a run leaves ~100 MB of Chrome profile behind otherwise
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def run_concurrent(args) -> int:
@@ -218,6 +231,8 @@ def run_concurrent(args) -> int:
         cmd = [sys.executable, str(Path(__file__).resolve()), "--model", args.model, "--job-id", str(BASE_JOB_ID + 10 + i)]
         if args.fallback:
             cmd += ["--fallback", args.fallback]
+        if args.keep:
+            cmd.append("--keep")
         procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT))
     started = time.monotonic()
     reports, failed_logs = [], []
@@ -245,6 +260,7 @@ def main() -> int:
     ap.add_argument("--fallback", default="")
     ap.add_argument("--concurrent", type=int, default=0)
     ap.add_argument("--job-id", type=int, default=BASE_JOB_ID + 1)
+    ap.add_argument("--keep", action="store_true", help="keep the temp dir (event logs, Chrome profile)")
     args = ap.parse_args()
     return run_concurrent(args) if args.concurrent else run_single(args)
 
