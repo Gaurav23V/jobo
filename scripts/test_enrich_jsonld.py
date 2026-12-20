@@ -186,6 +186,19 @@ def test_parse() -> None:
         check("inf / huge experience months: no crash, no fact", h2.salary_lpa is None and h2.experience_years is None)
     except Exception as e:  # noqa: BLE001
         check("400-digit salary: no crash, no fact", False, repr(e))
+    inf_both = jsonld.parse_job_posting({"baseSalary": json.loads(
+        '{"currency": "INR", "value": {"minValue": 1e999, "maxValue": 1e999, "unitText": "YEAR"}}')})
+    check("1e999 at both salary ends: no fact, no text", (inf_both.salary_lpa, inf_both.salary) == (None, None), repr(inf_both.salary))
+    big = jsonld.parse_job_posting({"baseSalary": {"currency": "INR", "value": {"minValue": 1e308, "maxValue": 1e308, "unitText": "YEAR"}}})
+    check("1e308 yearly INR: over the 10 crore cap, no fact", big.salary_lpa is None, repr(big.salary_lpa))
+    big_m = jsonld.parse_job_posting({"baseSalary": {"currency": "INR", "value": {"minValue": 1e308, "maxValue": 1e308, "unitText": "MONTH"}}})
+    check("1e308 monthly INR: no fact", big_m.salary_lpa is None)
+    check("INR 5 crore a year is still a fact, 11 crore is not",
+          inr(40000000, 50000000).salary_lpa == "400-500 LPA" and inr(90000000, 110000000).salary_lpa is None)
+    exp = lambda m: jsonld.parse_job_posting({"experienceRequirements": {"monthsOfExperience": m}})
+    check("monthsOfExperience 1e308 / 1e999 / 601 / -5: no fact; 600 ok",
+          all(exp(m).experience_years is None for m in (1e308, json.loads("1e999"), 601, -5))
+          and exp(600).experience_years == "50+ years")
     check("no fact value -> no _facts key at all",
           "_facts" not in jsonld.parse_job_posting({"title": "T", "employmentType": ["INTERN", "FULL_TIME"]}).to_enrichment().job_metadata)
     check("plain-string company and address",
@@ -337,6 +350,24 @@ def test_fetch() -> None:
                          "http -> https": gh.replace("https", "http"), "deeper path (/apply)": gh + "/apply"}.items():
         r4 = page_fetch.extract_job_page(gh, get=getter_at(ok_html, final))
         check(f"no real redirect: {label} -> read normally", r4.error is None and r4.structured is not None, repr(r4.error))
+    cafe = "https://boards.example.com/jobs/caf%C3%A9-1"
+    for label, req, final in (
+        ("non-ASCII path, final percent-encoded differently", "https://boards.example.com/jobs/café-1", cafe),
+        ("non-ASCII path, requested encoded, final raw", cafe, "https://boards.example.com/jobs/café-1"),
+        ("space in path (%20 vs +-less raw)", "https://boards.example.com/jobs/a b", "https://boards.example.com/jobs/a%20b"),
+        ("request already carried ?error=1", gh + "?error=1", gh + "?error=1"),
+    ):
+        r7 = page_fetch.extract_job_page(req, get=getter_at(ok_html, final))
+        check(f"no redirect: {label} -> not closed", r7.error is None, repr((r7.error, req, final)))
+    check("bare ?error= after a redirect -> closed",
+          page_fetch.extract_job_page(gh, get=getter_at(ok_html, gh + "?error=")).error == "posting_closed")
+    num = "https://boards.example.com/jobs/12"
+    check("/jobs/12 -> /jobs/123 is another page -> closed",
+          page_fetch.extract_job_page(num, get=getter_at(ok_html, num + "3")).error == "posting_closed")
+    check("/jobs/12 -> /jobs/12/apply and /jobs/12/ stay open",
+          all(page_fetch.extract_job_page(num, get=getter_at(ok_html, f)).error is None for f in (num + "/apply", num + "/")))
+    check("/jobs/12 -> /en/jobs/12 (language prefix) is reported closed (fails safe)",
+          page_fetch.extract_job_page(num, get=getter_at(ok_html, "https://boards.example.com/en/jobs/12")).error == "posting_closed")
     check("requested trailing slash vs final without", page_fetch.extract_job_page(
         gh + "/", get=getter_at(ok_html, gh)).error is None)
     plog = _capture("module2.page_fetch")
@@ -525,6 +556,21 @@ def test_runner() -> None:
         check("JSON-LD salary fact present, job_type filled from Ollama's Internship (facts_from_row ignores employment_type once _facts exists)",
               meta["_facts"]["job_type"] == "Internship" and meta["_facts"]["salary"] == "14-18 LPA"
               and drops(32) == ["internship"], repr((meta.get("_facts"), drops(32))))
+        # mixed JSON-LD type list (INTERN + FULL_TIME): Ollama must not decide, with or without a salary fact
+        for jid, extra in ((34, {}), (35, {"baseSalary": {"currency": "INR", "value": {
+                "minValue": 1400000, "maxValue": 1800000, "unitText": "YEAR"}}})):
+            llm = _Ollama(employment_type="Internship")
+            m2runner.generate_json_enrichment_with_retry = llm
+            mixed = jsonld.parse_job_posting({"@type": "JobPosting", "title": "Backend Engineer",
+                                              "hiringOrganization": {"name": "Umbrella Scheduling"},
+                                              "employmentType": ["INTERN", "FULL_TIME"], **extra})
+            db.add(jid)
+            run_worker(db, jid, linkedin_fetch.ExtractedPageText(
+                title="Backend Engineer", description="d" * 300, structured=mixed))
+            mmeta = json.loads(db.row(jid).metadata_json)
+            check(f"mixed INTERN+FULL_TIME {'with' if extra else 'without'} an INR salary fact: not dropped, job_type stays unknown",
+                  llm.calls == 1 and drops(jid) == [] and mmeta["employment_type"] == "internship, full-time"
+                  and (mmeta.get("_facts") or {}).get("job_type") is None, repr((drops(jid), mmeta.get("_facts"))))
         llm = _Ollama(employment_type="Full-time")
         m2runner.generate_json_enrichment_with_retry = llm
         db.add(33)
@@ -669,6 +715,45 @@ def test_batch_robustness() -> None:
                   r.module2_attempted and "scrape: fetch_failed" in (r.module2_last_error or "") and r.module2_enriched_at is None,
                   repr(r.module2_last_error))
 
+        # LinkedIn rows: an extractor that raises (browser died) stops the run like main
+        # did, and the rows from there on stay un-attempted for the next run
+        seen = []
+
+        def li_dies_at_3(ctx, url):
+            seen.append(url)
+            if len(seen) == 3:
+                raise RuntimeError("browser has been closed")
+            return li(ctx, url)
+
+        m2runner.extract_linkedin_job = li_dies_at_3
+        m2runner.playwright_browser_context = fake_ctx
+        for jid in range(20, 26):
+            db.add(jid, url=f"https://www.linkedin.com/jobs/view/{jid}/")
+        result = m2runner.run_enrich(db.session)
+        attempted = [jid for jid in range(20, 26) if db.row(jid).module2_attempted]
+        check("LinkedIn extractor raising at row 3 of 6: rows 1-2 saved, rows 3-6 NOT marked attempted",
+              attempted == [20, 21] and len(seen) == 3 and not any(db.row(j).module2_last_error for j in range(22, 26)),
+              repr((attempted, len(seen))))
+        m2runner.extract_linkedin_job = li
+        # a malformed non-LinkedIn URL in the middle of LinkedIn rows still fails only itself
+        db.add(40, url="https://www.linkedin.com/jobs/view/40/")
+        db.add(41, url="http://[bad/x")
+        db.add(42, url="https://www.linkedin.com/jobs/view/42/")
+        m2runner.run_enrich(db.session, job_id=None)
+        check("malformed URL between LinkedIn rows: only its own row fails",
+              db.row(40).module2_enriched_at is not None and db.row(42).module2_enriched_at is not None
+              and "fetch_failed" in (db.row(41).module2_last_error or "") and db.row(41).module2_attempted)
+        db.add(43, url="https://boards.example.com/boom")
+
+        def page_boom(url):
+            raise RuntimeError("parser exploded")
+
+        m2runner.extract_job_page = page_boom
+        m2runner.run_enrich(db.session)
+        check("unexpected error in the plain fetch fails only that row",
+              "fetch_failed: parser exploded" in (db.row(43).module2_last_error or "") and db.row(43).module2_attempted)
+        m2runner.extract_job_page = saved[4]
+
         # a batch with no LinkedIn row never opens the browser
         def boom():
             raise AssertionError("playwright must not open for a batch without LinkedIn rows")
@@ -685,6 +770,37 @@ def test_batch_robustness() -> None:
         (m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal,
          m2runner.playwright_browser_context, m2runner.extract_linkedin_job, m2runner.extract_job_page) = saved
         db.close()
+
+    # the worker hands its "[wN] job_id=N" prefix to build_enrichment
+    db = _Db()
+    prefixes = []
+    real_build = m2runner.build_enrichment
+    m2runner.build_enrichment = lambda ext, log_prefix="": (prefixes.append(log_prefix), real_build(ext, log_prefix))[1]
+    saved_sl = m2runner.SessionLocal
+    try:
+        m2runner.SessionLocal = db.factory
+        m2runner.generate_json_enrichment_with_retry = _Ollama()
+        db.add(17)
+        run_worker(db, 17, ext_from("partial_posting.html"))
+    finally:
+        m2runner.build_enrichment, m2runner.SessionLocal = real_build, saved_sl
+        m2runner.generate_json_enrichment_with_retry = saved[0]
+        db.close()
+    check("worker passes '[w0] job_id=17' into build_enrichment", prefixes == ["[w0] job_id=17"], repr(prefixes))
+    wl = _capture("module2.runner")
+    db = _Db()
+    try:
+        m2runner.SessionLocal = db.factory
+        m2runner.generate_json_enrichment_with_retry = _Ollama(fail=True)
+        db.add(18)
+        run_worker(db, 18, ext_from("no_jsonld.html"))
+    finally:
+        m2runner.SessionLocal = saved_sl
+        m2runner.generate_json_enrichment_with_retry = saved[0]
+        wl.detach()
+        db.close()
+    check("a worker-run Ollama failure is logged with its own prefix",
+          any(m.startswith("[w0] job_id=18 Ollama failed") for m in wl), repr(wl))
 
     logs = _capture("module2.runner")
     try:

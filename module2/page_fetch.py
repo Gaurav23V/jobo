@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Callable, Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -72,10 +72,15 @@ def _redirected_away(requested: str, final: str) -> bool:
     closed too: it fails safe, revisit when company-board sources land.
     """
     req, fin = urlsplit(requested), urlsplit(final)
-    if "error" in parse_qs(fin.query):
+    if "error" in parse_qs(fin.query, keep_blank_values=True) and "error" not in parse_qs(
+        req.query, keep_blank_values=True
+    ):
         return True
-    rp, fp = req.path.rstrip("/"), fin.path.rstrip("/")
-    return bool(rp) and rp not in fp
+    # Whole path segments, percent-decoded: /jobs/12 -> /jobs/123 is another page, and the
+    # requested segments must appear in order as a prefix of the final path (/apply may follow).
+    rs = [x for x in unquote(req.path).split("/") if x]
+    fs = [x for x in unquote(fin.path).split("/") if x]
+    return bool(rs) and fs[: len(rs)] != rs
 
 
 def _decode(r: httpx.Response) -> str:

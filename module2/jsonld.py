@@ -281,6 +281,10 @@ def _num(value: Any) -> Optional[float]:
     return n if math.isfinite(n) else None
 
 
+MAX_YEARLY_INR = 10_00_00_000.0  # 10 crore: above this a "salary" is not a real pay figure
+MAX_EXPERIENCE_MONTHS = 600.0  # 50 years
+
+
 def _fmt(n: float, places: int = 2, *, group: bool = True) -> str:
     return f"{n:{',' if group else ''}.{places}f}".rstrip("0").rstrip(".")
 
@@ -322,7 +326,7 @@ def _salary(posting: dict) -> tuple[Optional[str], Optional[str]]:
     # under 1 lakh are not rupees ("6"-"8" is more likely lakhs already): no fact then.
     if currency == "INR" and factor and lo is not None and hi is not None:
         try:
-            if min(lo, hi) * factor >= 100000.0:
+            if 100000.0 <= min(lo, hi) * factor and max(lo, hi) * factor <= MAX_YEARLY_INR:
                 a, b = lo * factor / 100000.0, hi * factor / 100000.0
                 if math.isfinite(a) and math.isfinite(b):
                     lpa = f"{_fmt(a, group=False)} LPA" if round(a, 2) == round(b, 2) else (
@@ -345,6 +349,8 @@ def _experience(posting: dict) -> tuple[Optional[str], Optional[str]]:
     for item in _as_list(posting.get("experienceRequirements")):
         if isinstance(item, dict):
             months = _num(item.get("monthsOfExperience"))
+            if months is not None and not 0 <= months <= MAX_EXPERIENCE_MONTHS:
+                months = None  # implausible: no fact (and not worth keeping as text)
             if months is not None:
                 text = _years_text(months)
                 return text, text

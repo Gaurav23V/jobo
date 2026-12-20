@@ -104,14 +104,17 @@ def _ollama_job_type(job_metadata: dict) -> Optional[str]:
     return job_filters.facts_from_row(None, json.dumps({"employment_type": et})).job_type
 
 
-def _merge_facts(meta: dict, ollama_meta: dict) -> None:
-    """Partial path: when JSON-LD gave ``_facts``, fill a missing job_type from Ollama.
+def _merge_facts(meta: dict, ollama_meta: dict, jsonld_has_type: bool) -> None:
+    """Partial path: when JSON-LD gave ``_facts`` but no employment type, fill job_type from Ollama.
+
+    A JSON-LD type that was given but left unknown (a mixed list such as INTERN + FULL_TIME)
+    is not overridden by Ollama.
 
     Without JSON-LD facts there is no ``_facts`` at all, and the prefilter reads Ollama's
     employment_type from the metadata itself. With ``_facts`` it ignores that key, hence the fill.
     """
     facts = meta.get(FACTS_KEY)
-    if facts and not facts.get("job_type"):
+    if facts and not facts.get("job_type") and not jsonld_has_type:
         meta[FACTS_KEY] = {**facts, "job_type": _ollama_job_type(ollama_meta)}
 
 
@@ -151,7 +154,7 @@ def build_enrichment(ext: ExtractedPageText, log_prefix: str = "") -> Enriched:
                 setattr(enrichment, name, getattr(structured, name) or getattr(enrichment, name))
             ollama_meta = enrichment.job_metadata
             enrichment.job_metadata = {**ollama_meta, **structured.job_metadata}
-            _merge_facts(enrichment.job_metadata, ollama_meta)
+            _merge_facts(enrichment.job_metadata, ollama_meta, bool(sj.employment_type))
             model = f"{JSONLD_MODEL}+{get_ollama_model()}"
         else:
             model = get_ollama_model()
@@ -166,13 +169,6 @@ def build_enrichment(ext: ExtractedPageText, log_prefix: str = "") -> Enriched:
     return Enriched(enrichment=enrichment, model_name=model)
 
 
-def _extract(context, job_url: str) -> ExtractedPageText:
-    """LinkedIn rows use the browser; any other page is one plain GET (no browser)."""
-    if is_linkedin_url(job_url):
-        return extract_linkedin_job(context, job_url)
-    return extract_job_page(job_url)
-
-
 def _is_linkedin(job_url: str) -> bool:
     try:
         return is_linkedin_url(job_url)
@@ -181,9 +177,21 @@ def _is_linkedin(job_url: str) -> bool:
 
 
 def _safe_extract(context, job: JobModel) -> ExtractedPageText:
-    """One bad row (malformed URL, unexpected error) must not stop the rows after it."""
+    """LinkedIn rows use the browser; any other page is one plain GET (no browser).
+
+    A bad non-LinkedIn row (malformed URL, unexpected error) fails only itself. The LinkedIn
+    path is NOT wrapped: if the browser dies (``context.new_page()`` raising) the run stops as
+    before, and the remaining rows stay un-attempted for the next run.
+    """
     try:
-        return _extract(context, job.job_url)
+        linkedin = is_linkedin_url(job.job_url)
+    except ValueError as e:  # malformed URL
+        logger.warning(f"job_id={job.id} bad url={job.job_url}: {e}")
+        return ExtractedPageText(error=f"fetch_failed: {e}")
+    if linkedin:
+        return extract_linkedin_job(context, job.job_url)
+    try:
+        return extract_job_page(job.job_url)
     except Exception as e:
         logger.warning(f"job_id={job.id} extraction failed url={job.job_url}: {e}")
         return ExtractedPageText(error=f"fetch_failed: {e}")
@@ -250,7 +258,7 @@ def _worker(
                 continue
 
             logger.info(
-                f"[w{worker_id}] job_id={job.id} browser extraction done "
+                f"[w{worker_id}] job_id={job.id} extraction done "
                 f"title={ext.title!r} company={ext.company!r}",
             )
 

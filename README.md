@@ -19,7 +19,7 @@ Gmail job alerts
       │  module1  collect  (Gmail API, read-only use of your mail)
       ▼
 data/jobs.db  (SQLite, one row per job link)
-      │  module2  read     (Playwright + a local Ollama model)
+      │  module2  read     (page JSON-LD or Playwright text, then a local Ollama model)
       ▼
 structured job fields (title, company, location, description, ...)
       │  module3  sort     (claude CLI, or Hermes)
