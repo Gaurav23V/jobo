@@ -150,8 +150,11 @@ def _llm_classify(mail: ReplyMail, company: str, title: str) -> tuple[str, str] 
 # ------------------------------------------------------------- recording
 
 
+CANCELLED_INTERVIEW_RULE = "interview cancelled"
+
+
 def _needs_review(
-    job_id, category, class_conf, classifier, match_conf, weak_signal=False
+    job_id, category, class_conf, classifier, match_conf, weak_signal=False, rule=""
 ) -> int:
     """Flag only what a person could act on: a substantive-looking reply.
 
@@ -159,8 +162,17 @@ def _needs_review(
         "interview"/"assessment" word, which newsletters use);
     (b) matched, substantive, but the classifier is unsure (and no LLM resolved it);
     (c) matched, substantive, but the match is a guess.
-    A confirmation (`received`) or `other` is never flagged, however unsure.
+    A confirmation (`received`) or `other` is never flagged, however unsure, with
+    one exception: a MATCHED mail the rules read as a cancelled interview with no new
+    time (not a rejection, not an invitation, but a person should look).
     """
+    if category == "other":
+        return int(
+            job_id is not None
+            and class_conf == "low"
+            and classifier != "llm"
+            and rule.startswith(CANCELLED_INTERVIEW_RULE)
+        )
     if category not in SUBSTANTIVE:
         return 0
     if job_id is None:
@@ -195,7 +207,7 @@ def _analyse(
     by_id: dict[int, JobInfo],
     *,
     now: datetime,
-    days: int,
+    days: int | None,
     llm_budget: list[int],
     summary: TrackSummary,
     confirmed: set[int],
@@ -240,7 +252,7 @@ def _analyse(
         "match_confidence": match_conf,
         "match_reason": match_reason,
         "needs_review": _needs_review(
-            job_id, category, cls.confidence, classifier, match_conf, cls.weak_signal
+            job_id, category, cls.confidence, classifier, match_conf, cls.weak_signal, cls.rule
         ),
     }
 
@@ -322,8 +334,10 @@ def _reprocess(
             continue
         if mail is None:  # deleted from the mailbox / absent from the dump: keep as is
             continue
+        # Saved mail is re-matched without the --days window (a rebuild must not
+        # unlink mail older than the window); the after-submission check still applies.
         values = _analyse(
-            mail, infos, by_id, now=now, days=days,
+            mail, infos, by_id, now=now, days=None,
             llm_budget=llm_budget, summary=summary, confirmed=confirmed, prior=row,
         )
         was_unmatched = row.job_id is None
@@ -333,6 +347,21 @@ def _reprocess(
         summary.reprocessed += 1
         if was_unmatched and row.job_id is not None:
             summary.rematched += 1
+
+
+def _all_saved(session: Session, page: int = 500) -> list[JobReplyModel]:
+    rows: list[JobReplyModel] = []
+    while True:
+        chunk = (
+            session.query(JobReplyModel)
+            .order_by(JobReplyModel.received_at, JobReplyModel.message_id)
+            .offset(len(rows))
+            .limit(page)
+            .all()
+        )
+        if not chunk:
+            return rows
+        rows.extend(chunk)
 
 
 def _retry_candidates(
@@ -477,12 +506,9 @@ def track_replies(
         if rebuild:
             # Oldest first, so "one confirmation per application" is assigned in
             # the order the mails arrived.
-            saved = (
-                session.query(JobReplyModel)
-                .order_by(JobReplyModel.received_at, JobReplyModel.message_id)
-                .limit(max_messages)
-                .all()
-            )
+            # ALL saved rows (paged), however many: --max-messages caps mailbox
+            # reads of new mail, not a rebuild of what is already saved.
+            saved = _all_saved(session)
         else:
             saved = _retry_candidates(session, infos, now_utc, days, since)
         confirmed = confirmed_job_ids(session, exclude={r.message_id for r in saved})

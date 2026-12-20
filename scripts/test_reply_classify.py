@@ -389,10 +389,11 @@ for label, body in [
     expect(f"strong rejection: {label}", "Your application", "Thank you for applying. " + body, GH, "rejected", "high")
 for label, subj, body in [
     ("'quality of candidates'", "Thank you for applying", "Thank you for applying to Treyco. We reviewed the quality of candidates this round."),
-    ("'volume of applications' without a promise to reply", "Thank you for applying",
-     "Thank you for applying. Given the volume of applications, we were selective."),
+    ("'volume of applications' next to a rejection phrase", "Thank you for applying",
+     "Thank you for applying. With the volume of applications, we focused on other candidates this round."),
     ("subject 'Thanks for considering'", "Thanks for considering Treyco", "Thank you for applying."),
-    ("subject 'Update on your application'", "Update on your application", "We have received your application."),
+    ("subject 'Update on your application'", "Update on your application", "Thank you for applying."),
+    ("subject 'Application update'", "Application update", "Thanks for applying to Treyco."),
     ("subject 'Important information about your application'", "Important information about your application", "Thanks for applying."),
     ("subject 'Status update'", "Status update", "Thank you for applying to Northwind."),
     ("subject 'Application status'", "Application status", "Thank you for applying."),
@@ -453,6 +454,101 @@ check("a bare 'interview' word marks the result as a weak signal", got.weak_sign
 got = classify("Risk assessment trends", "A risk assessment of cloud costs.", "News <news@example.com>")
 check("a bare 'assessment' word marks the result as a weak signal", got.weak_signal)
 check("a real invitation is not a weak signal", not classify("Interview", "Please schedule a call.", GH).weak_signal)
+
+print("\n11. Review round 2: invitations that contain rejection-looking phrases")
+expect("'after careful consideration, we would like to invite you to an interview' -> interview",
+       "Next steps with Treyco",
+       "After careful consideration, we would like to invite you to an interview for the Backend Engineer role.",
+       GH, "interview", "high")
+expect("'if this time slot is no longer available, please pick another' -> interview",
+       "Your interview with Treyco",
+       "We would like to speak with you on Tuesday at 10:00. If this time slot is no longer available, "
+       "please pick another.", GH, "interview", "high")
+expect("the same sentence alone is no rejection either",
+       "Scheduling", "If this time slot is no longer available, please pick another.", GH, "interview", None)
+expect("'if you are unable to continue with the process, let us know' -> interview",
+       "Interview invitation",
+       "Please book a time here: https://calendly.com/example-recruiter/30min. If you are unable to "
+       "continue with the process, let us know.", GH, "interview", "high")
+expect("'not a good fit for the time? pick another slot' -> interview",
+       "Interview", "Not a good fit for the time? Pick another slot.", GH, "interview", "high")
+expect("'if you are unable to continue ...' alone is not a rejection", "Hello",
+       "If you are unable to continue with the process, let us know.", GH, "other", None)
+expect("a question with a rejection phrase is not a rejection", "Hello",
+       "Is this position no longer available for you?", GH, "other", None)
+expect("the same phrase outside invitations still rejects", "Your application",
+       "After careful consideration, we will go in another direction.", GH, "rejected", "high")
+
+print("\n12. Review round 2: cues, offers, reschedules")
+expect("subject 'Application status' + 'we have received your application' -> received, high",
+       "Application status", "We have received your application.", GH, "received", "high")
+expect("subject 'Update on your application' + 'we received your application' -> received, high",
+       "Update on your application", "We received your application.", GH, "received", "high")
+expect("'due to the high volume of applications, please allow 2-3 weeks' -> received, high",
+       "Thank you for applying", "Thank you for applying. Due to the high volume of applications, "
+       "please allow 2-3 weeks for a reply.", GH, "received", "high")
+expect("a lone 'volume of applications' line is no rejection cue",
+       "Your application", "Due to the high volume of applications, please allow 2-3 weeks.", GH, "other", None)
+expect("subject 'Application status update' + 'you have been shortlisted for the next round' -> interview",
+       "Application status update", "You have been shortlisted for the next round.", GH, "interview", "high")
+expect("a subject-only cue with nothing else is still a low-confidence rejection",
+       "Application status update", "Thank you for applying.", GH, "rejected", "low")
+expect("'pleased to offer you ... valid only until Friday' -> offer",
+       "Your offer", "We are pleased to offer you the position of Backend Engineer, valid only until Friday. "
+       "Offer letter attached.", GH, "offer", "high")
+expect("'pleased to offer you ... unless you accept' -> offer",
+       "Your offer", "We are pleased to offer you the role; this offer letter lapses unless you accept it.",
+       GH, "offer", "high")
+expect("'how to reschedule your interview without hurting your chances' (advice) -> not an interview",
+       "How to reschedule your interview without hurting your chances",
+       "Our guide: how to reschedule your interview without hurting your chances.",
+       "Treyco Blog <news@treyco.example.com>", "interview", "low")
+expect("a real reschedule notice still is an interview",
+       "Interview update", "We need to reschedule your interview. Please pick a new time: https://calendly.com/x/y",
+       GH, "interview", "high")
+expect("'your interview has been moved' is a reschedule", "Interview update",
+       "Your interview has been moved to Friday at 10:00.", GH, "interview", "high")
+
+print("\n13. Review round 2: soft-worded rejections found in a real-inbox check (invented sentences)")
+LI = "LinkedIn <jobs-noreply@linkedin.com>"
+expect("LinkedIn 'Your application to <role> at <company>' template -> weak rejection",
+       "Your application to Backend Engineer at Treyco", "Your application to Backend Engineer at Treyco",
+       LI, "rejected", "low")
+expect("... but 'Your application was sent to' stays a confirmation",
+       "Your application was sent to Treyco", "Your application was sent to Treyco.", LI, "received", "high")
+expect("... and the same subject from a non-LinkedIn sender is not that template",
+       "Your application to Backend Engineer at Treyco", "Your application to Backend Engineer at Treyco",
+       "Treyco <jobs@treyco.example.com>", "other", None)
+expect("... a body with a real rejection phrase makes the template rejected/high",
+       "Your application to Backend Engineer at Treyco",
+       "Unfortunately, we will not be moving forward with your application.", LI, "rejected", "high")
+expect("'we have reviewed your application and carefully considered your qualifications' -> weak rejection",
+       "Application Update", "Thank you for applying. We have reviewed your application and carefully "
+       "considered your qualifications.", GH, "rejected", "low")
+expect("... 'once we have reviewed your application' is a promise, not a cue",
+       "Thank you for applying", "Thank you for applying. Once we have reviewed your application we will be in touch.",
+       GH, "received", "high")
+expect("'although your qualifications are impressive' -> weak rejection",
+       "Your application to Adatum", "Thank you for your interest. Although your qualifications are impressive, "
+       "the team has other priorities.", ASHBY, "rejected", "low")
+expect("'we have had a chance to review your application' -> weak rejection",
+       "Your application", "Thank you for applying. We've had a chance to review your application.",
+       GH, "rejected", "low")
+expect("'we have decided not to proceed' -> rejected", "Your application",
+       "We have decided not to proceed with your application.", GH, "rejected", "high")
+expect("'we will not be able to offer you the role' -> rejected", "Your application",
+       "We will not be able to offer you the role.", GH, "rejected", "high")
+expect("'the role has been filled' -> rejected", "Your application", "The role has been filled.", GH, "rejected", "high")
+expect("'we have selected another candidate' -> rejected", "Your application",
+       "We have selected another candidate for this position.", GH, "rejected", "high")
+expect("'unfortunately ... we wish you the best in your search' -> rejected",
+       "Your application", "Unfortunately this was not a match. We wish you the best in your search.",
+       GH, "rejected", "high")
+expect("'we wish you the best' alone is only a weak cue", "Your application",
+       "Thanks for applying. We wish you the best in your search.", GH, "rejected", "low")
+expect("a confirmation 'will reach out if your qualifications align' stays a confirmation",
+       "Application received", "We appreciate you taking the time to apply. Our team is currently reviewing all "
+       "applications and will reach out if your qualifications align.", GH, "received", "high")
 
 print("\n10. Contract")
 got = classify("Thank you for applying", "x", GH)

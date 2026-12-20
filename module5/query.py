@@ -143,7 +143,10 @@ def build_queries(session_or_jobs, since: datetime) -> list[str]:
 
 
 def plan_queries(rows, now: datetime, days: int) -> list[str]:
-    """The searches for these applied jobs (`now` is naive UTC)."""
+    """The searches for these applied jobs (`now` is naive UTC); none when there are
+    no applied jobs with a submission time (the run then reads nothing either)."""
+    if not any(submission_time(r) is not None for r in rows):
+        return []
     since = now - timedelta(days=days)
     recent = [
         r

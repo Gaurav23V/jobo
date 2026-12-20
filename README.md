@@ -195,7 +195,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
   names; Spam included, Trash excluded), never the whole inbox. Very common or
   short company names (for example "Apple" or "Data") are not searched by name.
   `jobo replies --print-queries` prints the exact searches a run would send
-  (same code path), reads no mail and writes nothing, not even a migration.
+  (same code path), reads no mail and writes nothing, not even a migration (with no applied jobs it
+  prints `no applied jobs - nothing to search`, and a run sends nothing).
 - **Rules first.** A rejection, interview, assessment or offer that matches no job,
   or that matched with low confidence (class or match), is flagged "needs a look" and
   listed (newest 15) at the end of the run; confirmations and `other` mail are never
@@ -204,8 +205,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
   an interview. Several applications at one company are told apart by job number, title
   words and "one confirmation per application". Unmatched
   reply-looking mail is re-tried against your applied jobs on later runs, and
-  `jobo replies --rebuild` re-reads every saved mail by id and re-classifies it
-  (after the rules changed). An application older than `--days` is never marked
+  `jobo replies --rebuild` re-reads every saved mail by id (all of them, however old,
+  whatever `--days` or `--max-messages` say) and re-classifies it (after the rules changed). An application older than `--days` is never marked
   `no_reply`, because its mail was never searched. `--llm` asks the model about
   low-confidence mails that matched a job (off by default and in the daily pipeline; at most
   `JOBO_REPLY_LLM_MAX`, default 20, per run; mail text is sent to the model).
@@ -398,7 +399,7 @@ use most:
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
 | `jobo apply --form-workers N --canary-only` | start the apply browsers, check the agent can attach to them, and stop: no job is claimed, nothing is applied |
 | `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
-| `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--dump FILE] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes |
+| `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
 | `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
 | `jobo doctor [--offline] [--json]` | check the machine |
 

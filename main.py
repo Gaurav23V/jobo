@@ -664,9 +664,8 @@ def replies(
             finally:
                 session.close()
         if not planned:
-            from module5.query import base_query
-
-            planned = [base_query(utc_now() - timedelta(days=days))]
+            click.echo("no applied jobs - nothing to search")
+            return
         for q in planned:
             click.echo(q)
         return

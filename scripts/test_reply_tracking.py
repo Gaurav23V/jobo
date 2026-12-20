@@ -828,9 +828,9 @@ orig_path = database.DB_PATH
 database.DB_PATH = TMP / "does-not-exist.db"
 res_nodb = runner.invoke(main.cli, ["replies", "--print-queries"])
 database.DB_PATH = orig_path
-check("--print-queries on a missing database prints the shared query and creates no file",
-      res_nodb.exit_code == 0 and len(res_nodb.output.strip().splitlines()) == 1
-      and not (TMP / "does-not-exist.db").exists())
+check("--print-queries on a missing database says there is nothing to search and creates no file",
+      res_nodb.exit_code == 0 and res_nodb.output.strip() == "no applied jobs - nothing to search"
+      and not (TMP / "does-not-exist.db").exists(), res_nodb.output)
 res_rb = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--own-address", ME, "--rebuild"])
 check("--rebuild re-reads every saved mail and still ends in the funnel line",
       res_rb.exit_code == 0 and "re-read 15 saved mail(s)" in res_rb.output
@@ -1070,8 +1070,14 @@ check("matched substantive: flagged at low class confidence, or a low match; not
 check("  ... an LLM-resolved class is not 'low' any more",
       nr(5, "interview", "low", "llm", "high") == 0 and nr(5, "interview", "low", "llm", "low") == 1)
 check("'received' (any confidence, matched or not) and 'other' are never flagged",
-      all(nr(j, c, conf, "rules", m) == 0 for j in (None, 5) for c in ("received", "other")
-          for conf in ("high", "low") for m in (None, "low", "high")))
+      all(nr(j, c, conf, "rules", m, False, "no rule matched") == 0 for j in (None, 5)
+          for c in ("received", "other") for conf in ("high", "low") for m in (None, "low", "high")))
+CANC = "interview cancelled, no new time"
+check("... except a MATCHED 'other/low' read as a cancelled interview with no new time",
+      nr(5, "other", "low", "rules", "high", False, CANC) == 1 and nr(5, "other", "low", "rules", "low", False, CANC) == 1
+      and nr(None, "other", "low", "rules", None, False, CANC) == 0
+      and nr(5, "other", "low", "llm", "high", False, CANC) == 0
+      and nr(5, "other", "high", "rules", "high", False, CANC) == 0)
 
 sx = make_session("review.db")
 idx = add_jobs(sx)
@@ -1182,7 +1188,127 @@ check("  ... and only in capitals: 'Xqz' does not match", r.job_id is None, r.re
 r = match_mail(as_mail(mail("b8", T0 + timedelta(days=1), "Zed Talent <hr@mailer.example>", "Zed update", "Zed zed.")), infosb)
 check("a short name that is not an acronym ('Zed Inc') gives no brand signal at all", r.job_id is None, r.reason)
 r = match_mail(as_mail(mail("b9", T0 + timedelta(days=1), "Careers Team <hr@xqz.example>", "Hello", "Thanks.")), infosb)
-check("  ... a sender domain of just the acronym is not enough", r.job_id is None, r.reason)
+check("  ... the sender's domain being exactly the short name counts too (a domain signal)",
+      r.job_id == jxq and "sender domain" in r.reason, r.reason)
+
+# --- review round 2
+print("\n15. Review round 2")
+# short brand: domain label equals the name exactly
+sz = make_session("short.db")
+jz = add_job(sz, "Zub", "Support Engineer", "https://careers.example.com/zub1", T0)
+infosz = [job_info(r) for r in sz.query(JobModel)]
+r = match_mail(as_mail(mail("s1", T0 + timedelta(days=1), "Talent <talent@zub.example>", "Hello", "Thanks for your time.")), infosz)
+check("a short brand ('Zub') matches when the sender's domain label is exactly that name", r.job_id == jz, r.reason)
+r = match_mail(as_mail(mail("s2", T0 + timedelta(days=1), "Talent <talent@mail.zub.example>", "Hello", "Thanks.")), infosz)
+check("  ... also from a subdomain of it", r.job_id == jz, r.reason)
+r = match_mail(as_mail(mail("s3", T0 + timedelta(days=1), "Talent <talent@zubair.example>", "Hello", "Thanks.")), infosz)
+check("  ... but not a longer domain that merely starts with it", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("s4", T0 + timedelta(days=1), "News <news@mailer.example>", "Weekly roundup",
+                            "Zub zub zub. Our zub story, and another zub.")), infosz)
+check("an unrelated mail with the 3-letter word in the body still does not match", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("s5", T0 + timedelta(days=1), "Zub Team <hello@mailer.example>", "Zub update", "Hello.")), infosz)
+check("... and neither does a lower-case name in the display name or subject", r.job_id is None, r.reason)
+
+# rebuild must keep links for mail older than --days
+srb = make_session("rebuild-old.db")
+idb = add_jobs(srb)
+rej = mail("rb1", T0 + timedelta(days=20), LEVER, "Your application to Northwind - Data Engineer",
+           "After careful consideration we have decided to move forward with other candidates.")
+conf = mail("rb2", T0 + timedelta(hours=30), LEVER, "Thank you for applying to Northwind - Data Engineer",
+            "We have received your application for Data Engineer.")
+rb_dump = write_dump("rb.json", [rej, conf])
+tracker.track_replies(srb, JsonDumpSource(rb_dump), days=120, now=T0 + timedelta(days=25))
+srb.expire_all()
+check("(setup) the rejection is matched and sets the outcome at T",
+      reply(srb, "rb1").job_id == idb["j2"] and srb.get(JobModel, idb["j2"]).reply_outcome == "rejected")
+late = T0 + timedelta(days=25 + 200)
+sm_rb = tracker.track_replies(srb, JsonDumpSource(rb_dump), days=120, now=late, rebuild=True)
+srb.expire_all()
+check("rebuild 200 days later keeps the job link of mail older than --days",
+      reply(srb, "rb1").job_id == idb["j2"] and reply(srb, "rb2").job_id == idb["j2"], str(sm_rb.reprocessed))
+check("  ... and the outcome", srb.get(JobModel, idb["j2"]).reply_outcome == "rejected"
+      and srb.get(JobModel, idb["j2"]).reply_count == 2)
+check("  ... and the after-submission check still applies on a rebuild",
+      match_mail(as_mail(rej), [job_info(srb.get(JobModel, idb["j2"]))], now=late, days=None).job_id == idb["j2"]
+      and match_mail(as_mail(mail("rb3", T0 - timedelta(days=5), LEVER, "Thank you for applying to Northwind", "x")),
+                     [job_info(srb.get(JobModel, idb["j2"]))], now=late, days=None).job_id is None)
+
+# rebuild pages through ALL saved rows, whatever --max-messages says
+sp = make_session("rebuild-all.db")
+add_jobs(sp)
+tracker.track_replies(sp, JsonDumpSource(dump, own_addresses=[ME]), now=NOW)
+sm_p = tracker.track_replies(sp, JsonDumpSource(dump, own_addresses=[ME]), now=NOW, rebuild=True, max_messages=3)
+eq("rebuild with --max-messages 3 still re-reads all 15 saved mails", sm_p.reprocessed, 15)
+many_rows = [mail(f"pg{i:03d}", T0 + timedelta(hours=1, minutes=i), GH, "Thank you for applying to Treyco", "Thank you for applying.")
+             for i in range(1230)]
+sp2 = make_session("rebuild-paged.db")
+add_jobs(sp2)
+big = write_dump("big.json", many_rows)
+tracker.track_replies(sp2, JsonDumpSource(big), now=NOW, max_messages=5000)
+eq("(setup) 1230 saved rows", sp2.query(JobReplyModel).count(), 1230)
+sm_p2 = tracker.track_replies(sp2, JsonDumpSource(big), now=NOW, rebuild=True, max_messages=10)
+eq("rebuild pages through 1230 saved rows (more than one page)", sm_p2.reprocessed, 1230)
+
+# cancelled interview: matched -> flagged; the outcome is untouched
+sc2 = make_session("cancel.db")
+idc2 = add_jobs(sc2)
+cancel = mail("cx1", T0 + timedelta(days=22), LEVER, "Update on your Northwind interview",
+              "Unfortunately we have to cancel your interview for the Data Engineer role.")
+tracker.track_replies(sc2, JsonDumpSource(write_dump("cancel.json", [M["m2"], cancel])), now=NOW)
+sc2.expire_all()
+cx = reply(sc2, "cx1")
+check("a matched cancelled-interview mail is other/low and flagged for a look",
+      cx.job_id == idc2["j2"] and cx.category == "other" and cx.class_confidence == "low" and cx.needs_review == 1,
+      f"{cx.category} {cx.class_confidence} {cx.needs_review}")
+check("  ... it does not touch the outcome (still rejected)", sc2.get(JobModel, idc2["j2"]).reply_outcome == "rejected")
+eq("  ... and shows in the needs-a-look count", reply_funnel(sc2).needs_look, 1)
+
+# advice about rescheduling must not flip a rejection
+sa = make_session("advice.db")
+ida = add_jobs(sa)
+advice = mail("ad1", T0 + timedelta(days=22), "Northwind Careers <careers@northwind.example.com>",
+              "How to reschedule your interview without hurting your chances",
+              "Our newsletter guide: how to reschedule your interview without hurting your chances.")
+tracker.track_replies(sa, JsonDumpSource(write_dump("advice.json", [M["m2"], advice])), now=NOW)
+sa.expire_all()
+ra = reply(sa, "ad1")
+check("a how-to-reschedule newsletter from the company is not a confident interview",
+      not (ra.category == "interview" and ra.class_confidence == "high"), f"{ra.category} {ra.class_confidence}")
+check("  ... and does not flip the rejected job", sa.get(JobModel, ida["j2"]).reply_outcome == "rejected")
+
+# invitations containing rejection-looking phrases still count as interviews
+si = make_session("invite.db")
+idi = add_jobs(si)
+inv = mail("iv1", T0 + timedelta(days=12), ASHBY, "Next steps with Adatum",
+           "After careful consideration, we would like to invite you to an interview. If this time slot is no "
+           "longer available, please pick another.")
+tracker.track_replies(si, JsonDumpSource(write_dump("invite.json", [inv])), now=NOW)
+si.expire_all()
+check("an invitation with 'after careful consideration' and 'no longer available' sets the outcome interview",
+      reply(si, "iv1").category == "interview" and si.get(JobModel, idi["j3"]).reply_outcome == "interview")
+
+# LinkedIn template rows: weak rejection, flagged, never counted
+sl2 = make_session("li.db")
+idl = add_jobs(sl2)
+li = mail("li1", T0 + timedelta(days=12), LI, "Your application to Support Engineer at Proseware", "Your application to Support Engineer at Proseware")
+tracker.track_replies(sl2, JsonDumpSource(write_dump("li.json", [M["m5"], li])), now=NOW)
+sl2.expire_all()
+rl = reply(sl2, "li1")
+check("LinkedIn's 'Your application to <role> at <company>' matches the job, is rejected/low and flagged",
+      rl.job_id == idl["j5"] and rl.category == "rejected" and rl.class_confidence == "low" and rl.needs_review == 1)
+check("  ... but does not set the outcome or count in the funnel",
+      sl2.get(JobModel, idl["j5"]).reply_outcome in ("received", "no_reply") and reply_funnel(sl2).rejected == 0)
+
+# zero applied jobs: nothing printed, nothing sent
+sz0 = make_session("zero.db")
+sz0.add(JobModel(company_name="Treyco", job_title="Engineer", job_url="https://example.com/1", applied=False,
+                 first_seen_at=T0, last_seen_at=T0))
+sz0.commit()
+rec0 = RecordingDump(dump)
+sm0 = tracker.track_replies(sz0, rec0, now=NOW)
+check("with zero applied jobs the run sends no search and reads nothing",
+      rec0.queries == [] and sm0.queries == 0 and sm0.fetched == 0)
+eq("... and the planner returns no queries", tracker.run_queries(sz0, NOW, 120), [])
 
 passed = sum(1 for _l, ok, _n in results if ok)
 print(f"\n{passed}/{len(results)} passed")

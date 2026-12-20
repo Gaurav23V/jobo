@@ -301,9 +301,15 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
     for brand in job.brands:
         compact = brand.replace(" ", "")
         if len(compact) <= 3:
-            # Very short names: only an all-caps acronym of the company name, as an
-            # exact whole word in the sender's display name or the subject. Never
-            # the body or the domain (too many unrelated hits).
+            # Very short names: the sender's registrable domain label equals the name
+            # exactly ("zub" from talent@zub.example), or an all-caps acronym of the
+            # company name as a whole word in the sender's display name or the
+            # subject. Never the body (too many unrelated hits).
+            if any(label == compact for label in view.labels):
+                # The sender's registrable domain IS the short name ("zub.example").
+                s.score += 3
+                s.strong_company = True
+                s.signals.append("company in sender domain")
             acr = compact.upper()
             if acr in job.acronyms:
                 rx = re.compile(rf"(?<![A-Za-z0-9]){acr}(?![A-Za-z0-9])")
