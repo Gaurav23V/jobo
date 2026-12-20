@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""Test reply tracking (module5): matcher, tracker, idempotency, read-only guard,
+dump source, reply funnel, migration and the `jobo replies` CLI.
+
+Offline and synthetic: invented companies (Treyco, Northwind, Adatum, Wingtip,
+Proseware, Litware, Zenith), people and example.com addresses, in the shapes
+applicant-tracking systems send. Gmail is a fake service that records every
+call and fails on anything but messages.list / messages.get.
+
+Run: JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \
+     uv run python scripts/test_reply_tracking.py
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+os.environ["TZ"] = "UTC"
+time.tzset()
+TMP = Path(tempfile.mkdtemp(prefix="jobo-replies-test-"))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # even when the run crashes
+os.environ["JOBO_DB_PATH"] = str(TMP / "cli.db")  # read at import of db.database
+os.environ.pop("JOBO_REPLY_NO_REPLY_WEEKS", None)
+os.environ.pop("JOBO_REPLY_LLM_MAX", None)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from click.testing import CliRunner  # noqa: E402
+from sqlalchemy import create_engine, inspect, text  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+
+from db.models import Base, JobModel, JobReplyModel  # noqa: E402
+from module5 import tracker  # noqa: E402
+from module5.funnel import ReplyFunnel, reply_funnel, safe_reply_funnel  # noqa: E402
+from module5.mail_source import (  # noqa: E402
+    ALLOWED_GMAIL_CALLS,
+    GmailApiSource,
+    JsonDumpSource,
+    ReadOnlyViolation,
+    ReplyMail,
+)
+from module5.match import job_info, match_mail  # noqa: E402
+from module5.query import build_queries  # noqa: E402
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(label: str, ok: bool, note: str = "") -> None:
+    results.append((label, ok, note))
+    print(f"  {'PASS' if ok else 'FAIL'}  {label:72s} {note}")
+
+
+def eq(label: str, got, want) -> None:
+    ok = got == want
+    check(label, ok, "" if ok else f"want {want!r}, got {got!r}")
+
+
+# ------------------------------------------------------------------ world
+
+T0 = datetime(2026, 9, 1, 9, 0)  # UTC == local here (TZ=UTC)
+NOW = T0 + timedelta(days=45)
+
+GH = "Treyco Recruiting <no-reply@us.greenhouse-mail.io>"
+LEVER = "Northwind Talent <no-reply@hire.lever.co>"
+ASHBY = "Adatum Recruiting <no-reply@ashbyhq.com>"
+WD = "Wingtip Recruiting <wingtip@myworkday.com>"
+LI = "LinkedIn <jobs-noreply@linkedin.com>"
+ME = "candidate@example.org"
+
+JOBS = [
+    # key: (company, title, url, submitted offset, applied)
+    ("j1", "Treyco", "Backend Engineer", "https://boards.greenhouse.io/treyco/jobs/101", timedelta(0), True),
+    ("j2", "Northwind", "Data Engineer", "https://jobs.lever.co/northwind/aaa-111", timedelta(days=1), True),
+    ("j3", "Adatum", "Platform Engineer", "https://jobs.ashbyhq.com/adatum/bbb-222", timedelta(days=2), True),
+    ("j4", "Wingtip", "Security Analyst", "https://wingtip.wd1.myworkdayjobs.com/en-US/careers/job/R-1", timedelta(days=3), True),
+    ("j5", "Proseware", "Support Engineer", "https://www.linkedin.com/jobs/view/3000001", timedelta(days=4), True),
+    ("j6", "Litware", "Frontend Engineer", "https://careers.litware.example.com/jobs/f1", timedelta(days=5), True),
+    ("j7", "Litware", "Backend Engineer", "https://careers.litware.example.com/jobs/b1", timedelta(days=6), True),
+    ("j8", "Treyco", "Frontend Engineer", "https://boards.greenhouse.io/treyco/jobs/102", timedelta(days=7), False),
+    ("j9", "Northwind", "Sales Manager", "https://jobs.lever.co/northwind/ccc-333", timedelta(days=40), True),
+]
+
+
+def make_session(name: str):
+    engine = create_engine(f"sqlite:///{TMP / name}")
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def add_jobs(session, t0: datetime = T0, use_submitted_at: bool = True) -> dict[str, int]:
+    ids = {}
+    for key, company, title, url, off, applied in JOBS:
+        row = JobModel(
+            company_name=company, job_title=title, job_url=url, applied=applied,
+            module4_submitted_at=(t0 + off) if (applied and use_submitted_at) else None,
+            first_seen_at=t0 + off - timedelta(days=1), last_seen_at=t0 + off,
+        )
+        session.add(row)
+        session.flush()
+        ids[key] = row.id
+    session.commit()
+    return ids
+
+
+def mail(mid, when, frm, subject, text, labels=("INBOX",)):
+    return {
+        "id": mid, "threadId": "t-" + mid,
+        "internalDate": str(int(when.replace(tzinfo=timezone.utc).timestamp() * 1000)),
+        "labelIds": list(labels),
+        "headers": {"From": frm, "To": ME, "Subject": subject, "Date": ""},
+        "text": text,
+    }
+
+
+def world_mails(t0: datetime = T0) -> list[dict]:
+    d = lambda **kw: t0 + timedelta(**kw)  # noqa: E731
+    return [
+        mail("m1", d(hours=1), GH, "Thank you for applying to Treyco",
+             "Hi,\n\nThank you for applying to the Backend Engineer role at Treyco.\n"
+             "We have received your application."),
+        mail("m1b", d(days=3), "HackerRank <no-reply@hackerrank.example.com>",
+             "Treyco invited you to take a coding challenge",
+             "Complete the coding challenge within 7 days: https://www.hackerrank.example.com/t/x"),
+        mail("m1c", d(days=12), "Treyco People <people@treyco.example.com>",
+             "Your offer letter from Treyco",
+             "We are delighted to offer you the position of Backend Engineer. Offer letter attached."),
+        mail("m2", d(days=20), LEVER, "Your application to Northwind - Data Engineer",
+             "Thank you for your interest in Northwind. After careful consideration we have decided "
+             "to move forward with other candidates."),
+        mail("m3a", d(days=10), ASHBY, "Adatum: interview invitation",
+             "We'd like to invite you to an interview. Pick a time: "
+             "https://app.ashbyhq.com/interview-schedule/zzz"),
+        mail("m3b", d(days=25), ASHBY, "Update on your Adatum application",
+             "Thank you for applying. Unfortunately, we will not be moving forward with your application."),
+        mail("m4", d(days=3, hours=1), WD, "Wingtip: application received",
+             "Thank you. We have received your application for R-1 Security Analyst."),
+        mail("m5", d(days=4, hours=1), LI, "Your application was sent to Proseware",
+             "Your application was sent to Proseware. Applied on Sep 5."),
+        mail("m6", d(hours=2), "Treyco <no-reply@treyco.example.com>", "Your Treyco verification code",
+             "Your verification code is 482913. Thank you for applying."),
+        mail("m7", d(days=1), "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>",
+             "12 new jobs for you", "Treyco is hiring. Interview tips inside."),
+        mail("m8", d(days=6, hours=1), "Litware Careers <careers@litware.example.com>",
+             "Thank you for applying to Litware",
+             "Thank you for applying. If your profile matches our requirements, we will contact you "
+             "for an interview."),
+        mail("m9", d(days=30), "Litware Careers <careers@litware.example.com>",
+             "Your Frontend Engineer application at Litware",
+             "We regret to inform you that we will not be moving forward."),
+        mail("m10", d(days=9), "Mia Park <mia@zenith.example.com>", "Quick call?",
+             "I'd like to schedule a call to discuss a role at Zenith Robotics."),
+        mail("m11", d(days=-30), GH, "Thank you for applying to Treyco",
+             "Thank you for applying to Treyco. We have received your application."),
+        mail("m12", d(days=2), "Zenith <news@zenith.example.com>", "Zenith weekly newsletter",
+             "Our newsletter. Unsubscribe from these alerts anytime."),
+    ]
+
+
+OWN_MAIL = ("m13", T0 + timedelta(hours=3))
+
+
+def own_mail():
+    return mail(OWN_MAIL[0], OWN_MAIL[1], ME, "Application: Backend Engineer at Treyco",
+                "Hello, I applied to Treyco.", labels=("SENT",))
+
+
+def old_mail():
+    return mail("m15", T0 - timedelta(days=200), GH, "Thank you for applying to Treyco",
+                "Thank you for applying to Treyco.")
+
+
+def write_dump(name: str, mails: list[dict]) -> Path:
+    p = TMP / name
+    p.write_text(json.dumps(mails))
+    return p
+
+
+def rows_by_id(session, ids):
+    return {k: session.get(JobModel, v) for k, v in ids.items()}
+
+
+def reply(session, mid) -> JobReplyModel:
+    return session.get(JobReplyModel, mid)
+
+
+# --------------------------------------------------------------- fake Gmail
+
+
+class FakeGmail:
+    """Records every call; anything but messages.list/get fails the test."""
+
+    def __init__(self, mails: list[dict], page: int = 5):
+        self.calls: list[tuple] = []
+        self.msgs = {m["id"]: self._gmail_shape(m) for m in mails}
+        self.order = [m["id"] for m in mails]
+        self.page = page
+
+    @staticmethod
+    def _gmail_shape(m):
+        data = base64.urlsafe_b64encode(m["text"].encode()).decode()
+        return {
+            "id": m["id"], "threadId": m["threadId"], "internalDate": m["internalDate"],
+            "labelIds": m["labelIds"], "snippet": m["text"][:40],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [{"name": k, "value": v} for k, v in m["headers"].items()],
+                "body": {"data": data},
+            },
+        }
+
+    def __getattr__(self, name):
+        raise AssertionError(f"FORBIDDEN Gmail call: service.{name}")
+
+    def users(self):
+        svc = self
+
+        class Users:
+            def __getattr__(self, name):
+                if name != "messages":
+                    svc.calls.append(("users." + name,))
+                    raise AssertionError(f"FORBIDDEN Gmail call: users().{name}()")
+                return self.messages
+
+            def messages(self):
+                class Msgs:
+                    def list(_s, **kw):  # noqa: N805
+                        svc.calls.append(("list", kw))
+                        start = int(kw.get("pageToken") or 0)
+                        size = min(kw.get("maxResults", 500), svc.page)
+                        chunk = svc.order[start : start + size]
+                        body = {"messages": [{"id": i} for i in chunk]}
+                        if start + size < len(svc.order):
+                            body["nextPageToken"] = str(start + size)
+                        return _Exec(body)
+
+                    def get(_s, **kw):  # noqa: N805
+                        svc.calls.append(("get", kw))
+                        return _Exec(svc.msgs[kw["id"]])
+
+                    def __getattr__(_s, name):  # noqa: N805
+                        svc.calls.append(("messages." + name,))
+                        raise AssertionError(f"FORBIDDEN Gmail call: messages().{name}()")
+
+                return Msgs()
+
+        return Users()
+
+
+class _Exec:
+    def __init__(self, body):
+        self.body = body
+
+    def execute(self):
+        return self.body
+
+
+def call_names(svc: FakeGmail) -> list[str]:
+    return [c[0] for c in svc.calls]
+
+
+# ============================================================ 1. matcher
+
+print("1. Matcher")
+s = make_session("match.db")
+ids = add_jobs(s)
+infos = [job_info(r) for r in s.query(JobModel).filter(JobModel.applied == True)]  # noqa: E712
+M = {m["id"]: m for m in world_mails()}
+
+
+def as_mail(d) -> ReplyMail:
+    return JsonDumpSource._parse(d)
+
+
+def run_match(mid, **kw):
+    return match_mail(as_mail(M[mid]), infos, **kw)
+
+
+r = run_match("m1")
+eq("Greenhouse 'Thank you for applying to Treyco' -> the Treyco job", r.job_id, ids["j1"])
+check("  ... with high confidence, from sender name and subject", r.confidence == "high", r.reason)
+eq("Lever rejection -> Northwind Data Engineer (not the later Sales job)", run_match("m2").job_id, ids["j2"])
+eq("Ashby interview invite -> Adatum", run_match("m3a").job_id, ids["j3"])
+eq("Workday confirmation -> Wingtip", run_match("m4").job_id, ids["j4"])
+r = run_match("m5")
+eq("LinkedIn 'application was sent to Proseware' -> Proseware (company in subject)", r.job_id, ids["j5"])
+r = run_match("m10")
+check("recruiter mail from an unknown company -> no match", r.job_id is None, r.reason)
+r = run_match("m11")
+check("reply dated BEFORE the application was sent -> no match", r.job_id is None, r.reason)
+
+r = run_match("m8")
+eq("two Litware jobs, no title in the mail -> most recent application", r.job_id, ids["j7"])
+check("  ... low confidence, both listed as candidates",
+      r.confidence == "low" and set(r.candidate_ids) == {ids["j6"], ids["j7"]}, r.reason)
+r = run_match("m9")
+eq("two Litware jobs, 'Frontend Engineer' in subject -> the frontend job", r.job_id, ids["j6"])
+check("  ... high confidence (title breaks the tie)", r.confidence == "high", r.reason)
+
+vendor_only = mail("v1", T0 + timedelta(days=9), "Someone <no-reply@us.greenhouse-mail.io>",
+                   "Thank you for applying to Initech", "Thanks for applying to Initech.")
+check("same ATS vendor as a job alone never matches", match_mail(as_mail(vendor_only), infos).job_id is None)
+title_only = mail("v2", T0 + timedelta(days=9), "Bob <bob@example.com>", "Data Engineer role",
+                  "About the Data Engineer opening.")
+check("a job title alone never matches", match_mail(as_mail(title_only), infos).job_id is None)
+tenant_only = mail("v3", T0 + timedelta(days=4), "Workday <no-reply@myworkday.com>", "Application received",
+                   "We received your application. https://wingtip.wd1.myworkdayjobs.com/careers status")
+r = match_mail(as_mail(tenant_only), infos)
+check("ATS tenant from the job URL matches a Workday mail that never says the company name",
+      r.job_id == ids["j4"], r.reason)
+gh_tenant = mail("v4", T0 + timedelta(days=2), "Greenhouse <no-reply@us.greenhouse-mail.io>", "Application update",
+                 "Your application via https://boards.greenhouse.io/treyco/jobs/101 was received.")
+check("Greenhouse board tenant in the body matches", match_mail(as_mail(gh_tenant), infos).job_id == ids["j1"])
+board = mail("v5", T0 + timedelta(days=9), "Naukri <jobs@naukri.com>", "Jobs picked for you",
+             "Treyco and Northwind are hiring this week.")
+check("job-board digest mentioning a company only in the body -> no match",
+      match_mail(as_mail(board), infos).job_id is None)
+
+# the same two jobs, a later Northwind application: title decides
+s2 = make_session("match2.db")
+ids2 = add_jobs(s2)
+infos2 = [job_info(r) for r in s2.query(JobModel).filter(JobModel.applied == True)]  # noqa: E712
+late = mail("v6", T0 + timedelta(days=41), LEVER, "Thanks for applying to Northwind - Sales Manager",
+            "We received your application for Sales Manager.")
+check("Northwind has two applied jobs: the title in the subject picks the Sales one",
+      match_mail(as_mail(late), infos2).job_id == ids2["j9"])
+tie = mail("v7", T0 + timedelta(days=41), LEVER, "Thanks for applying to Northwind", "We received it.")
+r = match_mail(as_mail(tie), infos2)
+check("... without a title, the latest application before the mail, low confidence",
+      r.job_id == ids2["j9"] and r.confidence == "low", r.reason)
+
+window = match_mail(as_mail(M["m1"]), infos, now=T0 + timedelta(days=200), days=120)
+check("mail older than the --days window -> no match", window.job_id is None, window.reason)
+
+# Time zones: jobs hold naive LOCAL time, mail is UTC.
+os.environ["TZ"] = "Asia/Kolkata"
+time.tzset()
+try:
+    s3 = make_session("tz.db")
+    sub_local = datetime(2026, 9, 10, 10, 0)  # 10:00 IST = 04:30 UTC
+    s3.add(JobModel(company_name="Treyco", job_title="Backend Engineer",
+                    job_url="https://boards.greenhouse.io/treyco/jobs/9", applied=True,
+                    module4_submitted_at=sub_local, first_seen_at=sub_local, last_seen_at=sub_local))
+    s3.commit()
+    tz_infos = [job_info(r) for r in s3.query(JobModel)]
+    sub_utc = datetime(2026, 9, 10, 4, 30)
+    inside = mail("z1", sub_utc - timedelta(hours=10), GH, "Thank you for applying to Treyco", "ok")
+    outside = mail("z2", sub_utc - timedelta(hours=13), GH, "Thank you for applying to Treyco", "ok")
+    check("local submission time is converted to UTC (10h before = inside the 12h slack)",
+          match_mail(as_mail(inside), tz_infos).job_id is not None)
+    check("... and 13h before submission is outside it",
+          match_mail(as_mail(outside), tz_infos).job_id is None)
+finally:
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+
+# last_seen_at fallback when module4_submitted_at is missing
+s4 = make_session("fallback.db")
+ids4 = add_jobs(s4, use_submitted_at=False)
+infos4 = [job_info(r) for r in s4.query(JobModel).filter(JobModel.applied == True)]  # noqa: E712
+check("without module4_submitted_at the job's last_seen_at is the submission time",
+      match_mail(as_mail(M["m11"]), infos4).job_id is None
+      and match_mail(as_mail(M["m1"]), infos4).job_id == ids4["j1"])
+
+# ============================================================ 2. tracker
+
+print("\n2. Tracker over a JSON dump")
+mails = world_mails() + [own_mail(), old_mail()]
+dump = write_dump("world.json", mails)
+s = make_session("tracker.db")
+ids = add_jobs(s)
+src = JsonDumpSource(dump, own_addresses=[ME])
+sm = tracker.track_replies(s, src, days=120, no_reply_weeks=4, now=NOW)
+eq("listed: 15 world mails, minus the user's own SENT mail and the 200-day-old one", sm.fetched, 15)
+eq("new == listed on a first run", (sm.new, sm.skipped_known), (15, 0))
+R = rows_by_id(s, ids)
+
+eq("matched / unmatched-needing-a-look", (sm.matched, sm.unmatched_flagged), (12, 2))
+eq("per-category counts of the new mail", dict(sorted(sm.per_category.items())),
+   {"assessment": 1, "interview": 2, "offer": 1, "other": 3, "received": 5, "rejected": 3})
+eq("Treyco: confirmation, coding challenge, offer -> latest outcome is the offer",
+   (R["j1"].reply_outcome, R["j1"].reply_count), ("offer", 3))
+eq("Northwind: rejection", (R["j2"].reply_outcome, R["j2"].reply_count), ("rejected", 1))
+eq("Adatum: interview then rejection -> rejected (latest wins)",
+   (R["j3"].reply_outcome, R["j3"].reply_count), ("rejected", 2))
+eq("Litware frontend: title-matched rejection", R["j6"].reply_outcome, "rejected")
+eq("Wingtip: confirmation only, 4+ weeks old -> no_reply", (R["j4"].reply_outcome, R["j4"].reply_count), ("no_reply", 1))
+eq("Proseware (LinkedIn): confirmation only -> no_reply", R["j5"].reply_outcome, "no_reply")
+eq("Litware backend: tie-broken confirmation only -> no_reply", R["j7"].reply_outcome, "no_reply")
+eq("recent job with no mail: outcome stays empty", (R["j9"].reply_outcome, R["j9"].reply_count), (None, 0))
+check("an application that was never sent (applied=0) is left alone",
+      R["j8"].reply_outcome is None and R["j8"].reply_last_checked_at is None)
+check("every applied job is stamped with the check time", all(R[k].reply_last_checked_at for k in
+      ("j1", "j2", "j3", "j4", "j5", "j6", "j7", "j9")))
+eq("newly marked no_reply", sm.no_reply_marked, 3)
+eq("outcome time = time of the latest substantive reply", R["j1"].reply_outcome_at, T0 + timedelta(days=12))
+
+m6 = reply(s, "m6")
+check("verification code is recorded as 'other', matched, not flagged, no effect on the outcome",
+      m6.category == "other" and m6.job_id == ids["j1"] and m6.needs_review == 0)
+check("job-alert digest is 'other' and not flagged", reply(s, "m7").category == "other" and reply(s, "m7").needs_review == 0)
+m8 = reply(s, "m8")
+check("conditional 'if shortlisted we will contact you for an interview' -> received, not interview",
+      m8.category == "received" and m8.classifier == "rules")
+check("  ... tie-broken match is low confidence and flagged", m8.match_confidence == "low" and m8.needs_review == 1)
+m10 = reply(s, "m10")
+check("unmatched recruiter mail: recorded, interview, no job, flagged",
+      m10.job_id is None and m10.category == "interview" and m10.needs_review == 1
+      and m10.match_confidence is None)
+m11 = reply(s, "m11")
+check("reply dated before submission: unmatched (never counted for the job)",
+      m11.job_id is None and m11.needs_review == 1)
+m12 = reply(s, "m12")
+check("unmatched newsletter ('other'): recorded so it is not fetched again, not flagged",
+      m12.job_id is None and m12.category == "other" and m12.needs_review == 0)
+check("the user's own SENT mail and the 200-day-old mail are never recorded",
+      reply(s, "m13") is None and reply(s, "m15") is None)
+eq("flagged rows overall", s.query(JobReplyModel).filter_by(needs_review=1).count(), 3)
+check("a recorded row keeps sender address, thread, and a UTC time",
+      reply(s, "m1").from_addr == "no-reply@us.greenhouse-mail.io" and reply(s, "m1").thread_id == "t-m1"
+      and reply(s, "m1").received_at == T0 + timedelta(hours=1))
+long_subject = mail("m20", T0 + timedelta(days=11), GH, "Thank you for applying to Treyco " + "x" * 500, "Thank you for applying.")
+
+sl = make_session("long.db")
+add_jobs(sl)
+tracker.track_replies(sl, JsonDumpSource(write_dump("long.json", [long_subject])), now=NOW)
+eq("a very long subject is stored truncated to 300 characters", len(reply(sl, "m20").subject), 300)
+
+print("\n3. Idempotency")
+before_rows = sorted((r.message_id, r.job_id, r.category, r.needs_review) for r in s.query(JobReplyModel))
+before_jobs = {k: (v.reply_outcome, v.reply_outcome_at, v.reply_count) for k, v in R.items()}
+sm2 = tracker.track_replies(s, JsonDumpSource(dump, own_addresses=[ME]), days=120, no_reply_weeks=4, now=NOW)
+s.expire_all()
+R = rows_by_id(s, ids)
+eq("second run: nothing new, everything already known", (sm2.fetched, sm2.new, sm2.skipped_known), (15, 0, 15))
+eq("second run: no duplicate rows", s.query(JobReplyModel).count(), 15)
+eq("second run: rows unchanged",
+   sorted((r.message_id, r.job_id, r.category, r.needs_review) for r in s.query(JobReplyModel)), before_rows)
+eq("second run: job outcomes identical",
+   {k: (v.reply_outcome, v.reply_outcome_at, v.reply_count) for k, v in R.items()}, before_jobs)
+eq("second run: no_reply is not marked again", sm2.no_reply_marked, 0)
+
+print("\n4. Later replies override; no-reply clock")
+more = world_mails() + [
+    mail("m21", T0 + timedelta(days=40), WD, "Wingtip: interview invitation",
+         "We would like to invite you to an interview for the Security Analyst role. "
+         "Please share your availability."),
+]
+sm3 = tracker.track_replies(s, JsonDumpSource(write_dump("world2.json", more)), days=120,
+                            no_reply_weeks=4, now=NOW + timedelta(days=1))
+s.expire_all()
+R = rows_by_id(s, ids)
+eq("a new mail is the only fetch; the rest are skipped as known", (sm3.new, sm3.skipped_known), (1, 15))
+eq("a real reply overrides an earlier no_reply", (R["j4"].reply_outcome, R["j4"].reply_count), ("interview", 2))
+eq("  ... and that is not counted as newly no_reply", sm3.no_reply_marked, 0)
+
+s5 = make_session("noreply.db")
+ids5 = add_jobs(s5)
+empty = JsonDumpSource(write_dump("empty.json", []))
+tracker.track_replies(s5, empty, now=T0 + timedelta(days=27, hours=23), no_reply_weeks=4)
+R5 = rows_by_id(s5, ids5)
+check("no reply: nothing is marked before N weeks have passed (j1 is 27d23h old)",
+      R5["j1"].reply_outcome is None)
+tracker.track_replies(s5, empty, now=T0 + timedelta(days=28, hours=1), no_reply_weeks=4)
+s5.expire_all()
+R5 = rows_by_id(s5, ids5)
+check("... and is marked once it passes 4 weeks", R5["j1"].reply_outcome == "no_reply"
+      and R5["j1"].reply_outcome_at == T0 + timedelta(weeks=4))
+check("... recent jobs stay unmarked", R5["j9"].reply_outcome is None)
+tracker.track_replies(s5, empty, now=T0 + timedelta(days=45), no_reply_weeks=8)
+s5.expire_all()
+check("--no-reply-weeks is honoured (8 weeks: j1 no longer overdue)",
+      rows_by_id(s5, ids5)["j1"].reply_outcome is None)
+
+print("\n5. Outcome precedence is by time, then class; 'other' never counts")
+out = tracker.compute_outcome
+t = T0
+eq("confirmation only -> received", out([(t, "received", "a")])[0], "received")
+eq("confirmation after an interview does not hide it",
+   out([(t, "interview", "a"), (t + timedelta(days=1), "received", "b")])[0], "interview")
+eq("later rejection replaces an earlier interview",
+   out([(t, "interview", "a"), (t + timedelta(days=1), "rejected", "b")])[0], "rejected")
+eq("later interview replaces an earlier rejection (employer changed its mind)",
+   out([(t, "rejected", "a"), (t + timedelta(days=1), "interview", "b")])[0], "interview")
+eq("'other' mail never sets the outcome", out([(t, "other", "a")]), (None, None, 0))
+eq("same instant: offer outranks rejection, whatever the id order",
+   out([(t, "rejected", "z"), (t, "offer", "a")])[0], "offer")
+eq("reply_count excludes 'other'", out([(t, "received", "a"), (t, "other", "b")])[2], 1)
+
+print("\n6. Optional LLM second opinion")
+ambiguous = [
+    mail("a1", T0 + timedelta(days=15), LEVER, "Hello from Northwind",
+         "We looked at your profile and have thoughts."),
+    mail("a2", T0 + timedelta(days=16), LEVER, "Another note from Northwind",
+         "Quick note about your Data Engineer profile."),
+]
+amb_dump = write_dump("amb.json", ambiguous)
+
+
+def fresh_amb():
+    ss = make_session("amb-%d.db" % time.monotonic_ns())
+    return ss, add_jobs(ss)
+
+
+calls: list[str] = []
+real_llm = tracker._llm_classify
+
+
+def stub(mail_, company, title):
+    calls.append(mail_.message_id)
+    return ("interview", "invites a call")
+
+
+tracker._llm_classify = stub
+try:
+    ss, ii = fresh_amb()
+    sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=False)
+    check("LLM is off by default: never called, ambiguous mails are flagged",
+          not calls and sm.llm_used == 0 and reply(ss, "a1").needs_review == 1
+          and reply(ss, "a1").category == "other" and reply(ss, "a1").class_confidence == "low")
+    ss, ii = fresh_amb()
+    sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True)
+    a1 = reply(ss, "a1")
+    check("--llm resolves a low-confidence matched mail and marks the classifier",
+          a1.classifier == "llm" and a1.category == "interview" and a1.needs_review == 0
+          and sm.llm_used == 2)
+    ss.expire_all()
+    eq("  ... and the outcome follows", ss.get(JobModel, ii["j2"]).reply_outcome, "interview")
+    calls.clear()
+    ss, ii = fresh_amb()
+    sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True, llm_max=1)
+    check("the per-run cap is honoured; the rest keep the rule result and stay flagged",
+          sm.llm_used == 1 and len(calls) == 1
+          and sorted((r.classifier, r.needs_review) for r in ss.query(JobReplyModel))
+          == [("llm", 0), ("rules", 1)])
+    calls.clear()
+    ss, ii = fresh_amb()
+    mixed = world_mails() + ambiguous[:1] + [
+        mail("a3", T0 + timedelta(days=17), "Mia Park <mia@zenith.example.com>", "Hello",
+             "Saw your profile.")]
+    sm = tracker.track_replies(ss, JsonDumpSource(write_dump("mixed.json", mixed)),
+                               now=NOW, llm=True, llm_max=50)
+    check("the LLM is asked only about low-confidence MATCHED mails (not unmatched or confident ones)",
+          calls == ["a1"], str(calls))
+finally:
+    tracker._llm_classify = real_llm
+
+import module3.llm as llm_mod  # noqa: E402
+
+real_gen = llm_mod.generate_structured
+
+
+def boom(**kw):
+    raise RuntimeError("provider down")
+
+
+llm_mod.generate_structured = boom
+try:
+    ss, ii = fresh_amb()
+    sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True)
+    check("an LLM error keeps the rule result (and the run succeeds)",
+          sm.llm_used == 0 and reply(ss, "a1").classifier == "rules" and reply(ss, "a1").needs_review == 1)
+finally:
+    llm_mod.generate_structured = real_gen
+eq("JOBO_REPLY_LLM_MAX sets the default cap", (os.environ.__setitem__("JOBO_REPLY_LLM_MAX", "3"), tracker.llm_cap())[1], 3)
+os.environ.pop("JOBO_REPLY_LLM_MAX")
+eq("... default is 20", tracker.llm_cap(), 20)
+
+print("\n7. Read-only on the mailbox (fake Gmail records every call)")
+gmail_mails = world_mails() + [own_mail()]
+fake = FakeGmail(gmail_mails, page=4)
+sg = make_session("gmail.db")
+idg = add_jobs(sg)
+sm = tracker.track_replies(sg, GmailApiSource(fake), days=120, now=NOW)
+names = call_names(fake)
+check("only messages.list and messages.get were called", set(names) <= {"list", "get"} and "get" in names, str(set(names)))
+check("every get asks for format=full", all(c[1].get("format") == "full" for c in fake.calls if c[0] == "get"))
+check("list was paged (page size 4 -> several list calls per query)", names.count("list") > 2)
+get_ids = [c[1]["id"] for c in fake.calls if c[0] == "get"]
+check("each mail is fetched once, though several queries list it", len(get_ids) == len(set(get_ids)) == 16, str(len(get_ids)))
+check("the user's SENT mail is recorded as 'other' (so it is not re-read), never matched",
+      reply(sg, "m13").category == "other" and reply(sg, "m13").job_id is None and reply(sg, "m13").needs_review == 0)
+eq("the same outcomes as the dump run", [rows_by_id(sg, idg)[k].reply_outcome for k in ("j1", "j2", "j3", "j6")],
+   ["offer", "rejected", "rejected", "rejected"])
+n_get = names.count("get")
+fake.calls.clear()
+sm = tracker.track_replies(sg, GmailApiSource(fake), days=120, now=NOW)
+check("second run lists again but does NOT re-get any known mail", "get" not in call_names(fake) and "list" in call_names(fake))
+eq("  ... summary: nothing new", (sm.new, sm.skipped_known), (0, 16))
+qs = [c[1]["q"] for c in fake.calls if c[0] == "list"]
+check("every list call carries a date-bounded query that excludes sent mail",
+      all(re.match(r"after:\d{4}/\d{2}/\d{2} -in:sent", q) for q in qs))
+
+ro = GmailApiSource(FakeGmail([]))
+svc = ro._gmail()
+for label, fn in [
+    ("messages().modify", lambda: svc.users().messages().modify),
+    ("messages().batchModify", lambda: svc.users().messages().batchModify),
+    ("messages().trash", lambda: svc.users().messages().trash),
+    ("messages().delete", lambda: svc.users().messages().delete),
+    ("messages().send", lambda: svc.users().messages().send),
+    ("messages().insert", lambda: svc.users().messages().insert),
+    ("users().labels", lambda: svc.users().labels),
+    ("users().drafts", lambda: svc.users().drafts),
+    ("users().threads", lambda: svc.users().threads),
+    ("users().getProfile", lambda: svc.users().getProfile),
+]:
+    try:
+        fn()
+        check(f"proxy refuses {label}", False, "was allowed")
+    except ReadOnlyViolation:
+        check(f"proxy refuses {label}", True)
+check("the allow-list is exactly list + get", ALLOWED_GMAIL_CALLS == {"list", "get"})
+src_text = "\n".join(p.read_text() for p in Path("module5").glob("*.py"))
+forbidden = re.findall(r"\.(modify|batchModify|trash|untrash|delete|batchDelete|send|insert|import_|"
+                       r"labels|drafts|watch|stop)\(", src_text)
+check("no module5 source file calls a mutating Gmail method", not forbidden, str(forbidden))
+
+print("\n8. JsonDumpSource")
+d = JsonDumpSource(dump, own_addresses=[ME])
+check("after: date bound is applied (200-day-old mail dropped when the window is 120 days)",
+      "m15" not in d.list_ids("after:2026/05/01 -in:sent", 100))
+check("... and kept when the bound is older", "m15" in d.list_ids("after:2025/01/01", 100))
+check("mail with the SENT label is skipped", "m13" not in d.list_ids("after:2025/01/01", 100))
+d2 = JsonDumpSource(write_dump("own.json", [mail("o1", T0, ME, "Hi", "x")]), own_addresses=[ME])
+check("mail from the user's own address is skipped", d2.list_ids("", 10) == [])
+eq("max_messages caps the list", len(d.list_ids("after:2025/01/01", 3)), 3)
+got = d.get("m1")
+check("get returns a ReplyMail with all fields", isinstance(got, ReplyMail) and got.subject.startswith("Thank you")
+      and got.from_hdr == GH and got.to_hdr == ME and got.received_at.tzinfo is not None)
+check("search() = list + get, and skips ids it is told to skip",
+      [m.message_id for m in d.search("after:2025/01/01", 100, skip_ids={"m1"})].count("m1") == 0)
+date_only = write_dump("dateonly.json", [{"id": "d1", "headers": {"From": "a@example.com", "Subject": "s",
+                                                               "Date": "Mon, 07 Sep 2026 10:00:00 +0000"}, "text": "t"}])
+check("a mail with only a Date header still loads", JsonDumpSource(date_only).get("d1").received_at.year == 2026)
+bad = TMP / "bad.json"
+bad.write_text('{"not": "a list"}')
+try:
+    JsonDumpSource(bad)
+    check("a dump that is not a list is rejected", False)
+except TypeError:
+    check("a dump that is not a list is rejected", True)
+
+print("\n9. Queries")
+sq = make_session("query.db")
+add_jobs(sq)
+rows = sq.query(JobModel).filter(JobModel.applied == True).all()  # noqa: E712
+qs = build_queries(rows, datetime(2026, 8, 1))
+check("first query is the shared one, date-bounded, excluding sent/chats/drafts/job-alert digests",
+      qs[0].startswith("after:2026/08/01 -in:sent -in:chats -in:drafts -from:jobalerts-noreply -from:jobs-listings"))
+check("  ... with the ATS vendors, LinkedIn application mail and reply-shaped subjects",
+      all(w in qs[0] for w in ("greenhouse.io", "hire.lever.co", "myworkdayjobs.com", "teamtailor",
+                               "from:linkedin.com", '"thank you for applying"', '"offer letter"')))
+joined = " ".join(qs[1:])
+check("later queries name each applied company's brand word, not unapplied-only ones",
+      all(w in joined for w in ("treyco", "northwind", "adatum", "wingtip", "proseware", "litware")))
+many = [JobModel(company_name=f"Company{chr(97 + i % 26)}{chr(97 + i // 26)}x", job_title="Engineer",
+                 job_url="https://example.com/j", applied=True, module4_submitted_at=T0,
+                 last_seen_at=T0, first_seen_at=T0) for i in range(60)]
+qs2 = build_queries(many, datetime(2026, 8, 1))
+check("60 companies -> brand words are split into batches of 25", len(qs2) == 1 + 3, str(len(qs2)))
+check("no query is unreasonably long", max(len(q) for q in qs2) < 1500)
+check("no applied jobs -> just the shared query", len(build_queries([], datetime(2026, 8, 1))) == 1)
+
+print("\n10. Reply funnel")
+sf = make_session("funnel.db")
+idf = add_jobs(sf)
+check("before any run the funnel says it has not checked yet", not reply_funnel(sf).checked
+      and "not checked yet" in reply_funnel(sf).render())
+tracker.track_replies(sf, JsonDumpSource(dump, own_addresses=[ME]), days=120, no_reply_weeks=4, now=NOW)
+f = reply_funnel(sf, no_reply_weeks=4)
+eq("funnel counts", (f.applied, f.confirmed, f.heard_back, f.assessment, f.interview, f.offer, f.rejected,
+                      f.no_reply, f.needs_look), (8, 4, 4, 1, 1, 1, 3, 3, 3))
+eq("funnel line", f.render(),
+   "replies: applied 8 -> heard back 4 -> interviews 1 -> offers 1 "
+   "(confirmed 4, rejected 3, assessments 1, no reply 4+ wks 3, needs a look 3)")
+check("a job rejected after an interview still counts as interviewed (history, not latest)",
+      f.interview == 1 and sf.get(JobModel, idf["j3"]).reply_outcome == "rejected")
+f_since = reply_funnel(sf, since=T0 + timedelta(days=30))
+eq("since= limits to applications sent after that time", f_since.applied, 1)
+eq("to_json round-trips through ReplyFunnel", ReplyFunnel(**f.to_json()).render(), f.render())
+
+print("\n11. Migration of an old database, and robustness without the columns")
+from db import database  # noqa: E402
+
+database.init_db()
+with database.engine.begin() as conn:
+    for col in ("reply_outcome", "reply_outcome_at", "reply_count", "reply_last_checked_at"):
+        conn.execute(text(f"ALTER TABLE jobs DROP COLUMN {col}"))
+    conn.execute(text("DROP TABLE job_replies"))
+    conn.execute(text("INSERT INTO jobs (company_name, job_title, job_url, applied, referred_json, "
+                      "first_seen_at, last_seen_at, metadata_json, module2_attempted, module4_attempts) "
+                      "VALUES ('Treyco','Backend Engineer','https://example.com/1',1,'[]',"
+                      "'2026-09-01','2026-09-01','{}',0,0)"))
+cols = {c["name"] for c in inspect(database.engine).get_columns("jobs")}
+check("old database lacks the reply columns and table", "reply_outcome" not in cols
+      and not inspect(database.engine).has_table("job_replies"))
+sess = database.get_session()
+check("the funnel is None (not an error) on the old schema", safe_reply_funnel(sess) is None)
+from module4 import run_report as rr  # noqa: E402
+
+check("run-report's replies section is None on the old schema, no exception", rr._replies_funnel_json(sess) is None)
+sess.close()
+database.init_db()
+database.init_db()
+cols = {c["name"] for c in inspect(database.engine).get_columns("jobs")}
+check("init_db adds the four columns and the table", {"reply_outcome", "reply_outcome_at", "reply_count",
+      "reply_last_checked_at"} <= cols and inspect(database.engine).has_table("job_replies"))
+sess = database.get_session()
+row = sess.query(JobModel).one()
+check("the old row survives; reply_count defaults to 0", row.company_name == "Treyco" and row.reply_count == 0
+      and row.reply_outcome is None)
+sess.close()
+database.init_db()
+eq("running init_db a third time changes nothing", len(inspect(database.engine).get_columns("jobs")),
+   len(cols))
+sess = database.get_session()
+rj = rr._replies_funnel_json(sess)
+check("run-report JSON has the replies section once the schema exists", isinstance(rj, dict) and rj["applied"] == 1)
+report = rr.RunReport(
+    run_log="run_x.log", run_ts="2026-09-01T00:00:00Z", overall="OK", stages=[], budget=None,
+    funnel={"apply_rate": None, "submitted": 0, "still_open": 0, "stuck": 0, "not_attempted": 0, "closed": 0},
+    job_source="x", jobs_touched=0, jobs_attempted=0, outcomes={},
+    attempted_rate={"attempted": 0, "still_open": 0, "submitted": 0, "rate": None},
+    clusters=[], carried_over=[], replies=rj)
+txt = rr.render_text(report)
+check("run-report text carries the replies line", "replies: applied 1" in txt)
+report.replies = None
+check("... and omits it when there is no data", "replies:" not in rr.render_text(report))
+check("report JSON keeps a 'replies' key", "replies" in report.to_json())
+sess.close()
+
+print("\n12. `jobo replies` CLI")
+import main  # noqa: E402
+
+sess = database.get_session()
+sess.query(JobModel).delete()
+sess.commit()
+now_real = datetime.now(timezone.utc).replace(tzinfo=None)
+t0 = now_real - timedelta(days=45)
+idc = add_jobs(sess, t0=t0)
+cli_dump = write_dump("cli.json", world_mails(t0) + [own_mail()])
+runner = CliRunner()
+res = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--own-address", ME])
+out_txt = res.output
+check("exits 0", res.exit_code == 0, f"{res.exit_code} {res.exception!r}")
+check("prints the summary and the funnel line",
+      "replies: 5 search(es)" in out_txt or "search(es)" in out_txt)
+check("  ... funnel line has the numbers",
+      "replies: applied 8 -> heard back 4 -> interviews 1 -> offers 1" in out_txt, out_txt.splitlines()[-6:].__repr__())
+check("lists the flagged mails (date, sender domain, subject, category)",
+      "Needs a look" in out_txt and "zenith.example.com" in out_txt and "[interview]" in out_txt)
+sess.expire_all()
+eq("the CLI wrote the history to the database", sess.query(JobReplyModel).count(), 15)
+res2 = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--own-address", ME, "--quiet"])
+check("rerun: 0 new, exit 0, quiet hides the flagged list",
+      res2.exit_code == 0 and "0 new, 15 already known" in res2.output and "Needs a look" not in res2.output)
+sess.expire_all()
+eq("rerun left the history unchanged", sess.query(JobReplyModel).count(), 15)
+res3 = runner.invoke(main.cli, ["replies", "--print-queries"])
+check("--print-queries prints the searches and reads no mail",
+      res3.exit_code == 0 and res3.output.count("after:") >= 2 and "treyco" in res3.output
+      and sess.query(JobReplyModel).count() == 15)
+res4 = runner.invoke(main.cli, ["replies", "--dump", str(bad)])
+check("an unreadable dump exits 1 with a message", res4.exit_code == 1 and "failed" in res4.output)
+res5 = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--no-reply-weeks", "8"])
+sess.expire_all()
+check("--no-reply-weeks is applied (8 weeks: the 4-week no_reply marks go away)",
+      res5.exit_code == 0 and "no reply 8+ wks 0" in res5.output, res5.output.splitlines()[-1] if res5.output else "")
+res6 = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump)], env={"JOBO_REPLY_NO_REPLY_WEEKS": "4"})
+check("JOBO_REPLY_NO_REPLY_WEEKS sets the default", "no reply 4+ wks 3" in res6.output)
+res7 = runner.invoke(main.cli, ["funnel"])
+check("`jobo funnel` ends with the replies line", res7.exit_code == 0 and "replies: applied 8 -> heard back 4" in res7.output)
+res8 = runner.invoke(main.cli, ["--help"])
+check("`jobo --help` lists the command", "replies" in res8.output)
+sess.close()
+
+passed = sum(1 for _l, ok, _n in results if ok)
+print(f"\n{passed}/{len(results)} passed")
+sys.exit(0 if passed == len(results) else 1)

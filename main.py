@@ -552,12 +552,121 @@ def funnel(run_log: Path | None, since: str | None, until: str | None):
         start, end = run_window_from_log(run_log)
         result = compute_funnel(session, since=start, until=end + timedelta(seconds=1))
         click.echo(result.render(f"Funnel for run log {run_log}"))
+        _echo_reply_funnel()
         return
 
     since_dt = _parse_when(since) if since else datetime.now() - timedelta(days=7)
     until_dt = _parse_when(until) if until else datetime.now()
     result = compute_funnel(session, since=since_dt, until=until_dt)
     click.echo(result.render("Funnel for date range"))
+    _echo_reply_funnel()
+
+
+def _echo_reply_funnel() -> None:
+    """The after-apply line of `jobo funnel`; silent when it cannot be computed."""
+    from module5.funnel import safe_reply_funnel
+
+    f = safe_reply_funnel(get_session())
+    if f is not None:
+        click.echo("")
+        click.echo(f.render())
+
+
+@cli.command("replies")
+@click.option("--days", default=120, show_default=True, help="Look at mail from the past N days")
+@click.option(
+    "--no-reply-weeks",
+    type=click.IntRange(min=1),
+    default=4,
+    show_default=True,
+    envvar="JOBO_REPLY_NO_REPLY_WEEKS",
+    help="Mark an application with no reply after this many weeks",
+)
+@click.option(
+    "--llm",
+    is_flag=True,
+    help="Ask the LLM about mails the rules are unsure of (off by default; "
+    "at most JOBO_REPLY_LLM_MAX, default 20, per run)",
+)
+@click.option("--max-messages", default=1000, show_default=True, help="Cap on mails read per run")
+@click.option(
+    "--dump",
+    "dump_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Read mail from a local JSON dump instead of Gmail (format: module5/mail_source.py)",
+)
+@click.option(
+    "--own-address",
+    "own_addresses",
+    multiple=True,
+    help="With --dump: skip mail from this address (the user's own); repeatable",
+)
+@click.option("--print-queries", is_flag=True, help="Print the Gmail searches and exit")
+@click.option("--quiet", is_flag=True, help="Print only the summary and the funnel line")
+def replies(
+    days: int,
+    no_reply_weeks: int,
+    llm: bool,
+    max_messages: int,
+    dump_path: Path | None,
+    own_addresses: tuple[str, ...],
+    print_queries: bool,
+    quiet: bool,
+):
+    """Track employer replies to sent applications (read-only on the mailbox).
+
+    Reads mail with Gmail list/get only, matches each reply to an applied job,
+    classifies it (received / rejected / interview / assessment / offer),
+    stores the history and the latest outcome per job, and marks applications
+    with no reply after N weeks.
+    """
+    from db.models import JobModel
+    from module5.funnel import needs_look_rows, reply_funnel
+    from module5.mail_source import GmailApiSource, JsonDumpSource
+    from module5.query import build_queries
+    from module5.tracker import track_replies
+
+    init_db()
+    session = get_session()
+    if print_queries:
+        rows = session.query(JobModel).filter(JobModel.applied == True).all()  # noqa: E712
+        for q in build_queries(rows, datetime.utcnow() - timedelta(days=days)):
+            click.echo(q)
+        return
+
+    try:
+        source = (
+            JsonDumpSource(dump_path, own_addresses=own_addresses)
+            if dump_path
+            else GmailApiSource()
+        )
+        summary = track_replies(
+            session,
+            source,
+            days=days,
+            no_reply_weeks=no_reply_weeks,
+            llm=llm,
+            max_messages=max_messages,
+        )
+    except Exception as e:
+        click.echo(f"replies: failed: {type(e).__name__}: {e}", err=True)
+        sys.exit(1)
+
+    click.echo(summary.render())
+    click.echo(reply_funnel(session, no_reply_weeks=no_reply_weeks).render())
+    if quiet:
+        return
+    flagged = needs_look_rows(session, limit=15)
+    if flagged:
+        click.echo("")
+        click.echo(f"Needs a look (newest {len(flagged)}):")
+        for r in flagged:
+            domain = (r.from_addr or "?").rpartition("@")[2] or "?"
+            click.echo(
+                f"  {r.received_at:%Y-%m-%d}  {domain}  [{r.category}]  "
+                f"{(r.subject or '')[:80]}"
+            )
 
 
 @cli.command("run-report")

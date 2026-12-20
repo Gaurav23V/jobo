@@ -1,0 +1,349 @@
+"""Match one employer reply to the applied job it answers.
+
+Signals (see `match_mail`): the company's brand word in the sender's domain,
+the sender's display name, the subject (strong) or the body (medium); the ATS
+tenant read from the job URL; the job title's words; and, as support only,
+the sender being the same ATS vendor as the job URL. A match always needs at
+least one company or tenant signal: a vendor alone, or a title alone, never
+matches.
+
+Times: ReplyMail.received_at is UTC (aware, or naive meaning UTC). A job's
+`module4_submitted_at` / `last_seen_at` are naive local time (`datetime.now()`
+in module4/persist.py), so they are converted to UTC before comparing. A reply
+dated before the application was sent (minus 12 h of slack) cannot answer it.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
+from typing import Sequence
+
+from module4 import otp_lookup as otp
+from module5.mail_source import ReplyMail
+
+SUBMISSION_SLACK = timedelta(hours=12)
+
+SENIORITY = {
+    "senior", "sr", "junior", "jr", "lead", "staff", "principal", "associate",
+    "intern", "internship", "trainee", "entry", "level", "mid", "ii", "iii", "iv",
+}
+TITLE_STOP = {
+    "the", "and", "of", "for", "in", "at", "a", "an", "to", "with", "remote",
+    "hybrid", "onsite", "full", "time", "part", "contract", "m", "f", "d", "w", "x",
+}
+
+# ATS vendor -> mail domains it sends from; and URL hosts that mean that vendor.
+_VENDOR_MAIL_DOMAINS: dict[str, tuple[str, ...]] = {
+    "greenhouse": ("greenhouse.io", "greenhouse-mail.io"),
+    "lever": ("lever.co", "hire.lever.co"),
+    "ashby": ("ashbyhq.com",),
+    "workday": tuple(otp._WORKDAY_MAIL_DOMAINS),
+    "smartrecruiters": ("smartrecruiters.com",),
+    "icims": ("icims.com",),
+    "workable": ("workablemail.com", "workable.com"),
+    "taleo": ("taleo.net",),
+    "linkedin": ("linkedin.com",),
+}
+_VENDOR_URL_HOSTS: dict[str, tuple[str, ...]] = {
+    "greenhouse": ("greenhouse.io",),
+    "lever": ("lever.co",),
+    "ashby": ("ashbyhq.com",),
+    "workday": (*otp._WORKDAY_MAIL_DOMAINS, "myworkdaysite.com"),
+    "smartrecruiters": ("smartrecruiters.com",),
+    "icims": ("icims.com",),
+    "workable": ("workable.com",),
+    "taleo": ("taleo.net",),
+    "linkedin": ("linkedin.com",),
+}
+# Tenant in the URL path (employer_tenants covers the hostname-style ones).
+_PATH_TENANT_RES = (
+    re.compile(r"^(?:job-)?boards(?:\.[a-z]+)?\.greenhouse\.io/([a-z0-9_-]+)"),
+    re.compile(
+        r"^boards(?:\.[a-z]+)?\.greenhouse\.io/embed/job_app\?(?:[^#]*&)?for=([a-z0-9_-]+)"
+    ),
+    re.compile(r"^jobs(?:\.[a-z]+)?\.lever\.co/([a-z0-9_-]+)"),
+    re.compile(r"^jobs\.ashbyhq\.com/([a-z0-9_%-]+)"),
+    re.compile(r"^apply\.workable\.com/([a-z0-9_-]+)"),
+    re.compile(r"^(?:jobs|careers)\.smartrecruiters\.com/([a-z0-9_-]+)"),
+)
+_TENANT_SKIP = {"embed", "jobs", "job", "careers", "apply", "www"}
+
+
+@dataclass
+class JobInfo:
+    id: int
+    company: str
+    title: str
+    url: str
+    brands: tuple[str, ...]
+    tenants: tuple[str, ...]
+    vendor: str | None
+    title_words: tuple[str, ...]
+    submitted_utc: datetime  # naive UTC
+
+
+@dataclass
+class MatchResult:
+    job_id: int | None
+    confidence: str  # 'high' | 'medium' | 'low'
+    reason: str
+    candidate_ids: tuple[int, ...] = field(default_factory=tuple)
+
+
+# ------------------------------------------------------------------ times
+
+
+def to_utc_naive(dt: datetime) -> datetime:
+    """Aware -> UTC; naive is taken to be UTC already (mail times)."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def local_to_utc_naive(dt: datetime) -> datetime:
+    """A naive local timestamp (jobs table) -> naive UTC."""
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def submission_time(row) -> datetime | None:
+    """UTC time the application was sent: module4_submitted_at, else last_seen_at."""
+    dt = row.module4_submitted_at or row.last_seen_at
+    return local_to_utc_naive(dt) if dt else None
+
+
+# -------------------------------------------------------------- job index
+
+
+def _norm_word(w: str) -> str:
+    return w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+
+
+def title_words(title: str) -> tuple[str, ...]:
+    out = []
+    for w in otp._words(title or ""):
+        if w in SENIORITY or w in TITLE_STOP or w.isdigit():
+            continue
+        out.append(_norm_word(w))
+    return tuple(dict.fromkeys(out))
+
+
+def vendor_of_url(url: str) -> str | None:
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return None
+    for vendor, hosts in _VENDOR_URL_HOSTS.items():
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return vendor
+    return None
+
+
+def url_tenants(url: str) -> tuple[str, ...]:
+    out = list(otp.employer_tenants([url]))
+    bare = re.sub(r"^https?://", "", (url or "").lower())
+    for rx in _PATH_TENANT_RES:
+        m = rx.match(bare)
+        if not m:
+            continue
+        t = re.sub(r"[^a-z0-9]", "", m.group(1))
+        if (
+            len(t) >= 3
+            and not t.isdigit()
+            and t not in _TENANT_SKIP
+            and t not in otp._GENERIC_LABELS
+            and t not in otp._NOT_A_BRAND
+        ):
+            out.append(t)
+    return tuple(dict.fromkeys(out))
+
+
+def job_info(row) -> JobInfo | None:
+    sub = submission_time(row)
+    if sub is None:
+        return None
+    return JobInfo(
+        id=row.id,
+        company=row.company_name or "",
+        title=row.job_title or "",
+        url=row.job_url or "",
+        brands=otp.employer_brands(row.company_name or ""),
+        tenants=url_tenants(row.job_url or ""),
+        vendor=vendor_of_url(row.job_url or ""),
+        title_words=title_words(row.job_title or ""),
+        submitted_utc=sub,
+    )
+
+
+# ------------------------------------------------------------ mail views
+
+
+def _padded(words: Sequence[str]) -> str:
+    return " " + " ".join(words) + " "
+
+
+def _has(padded: str, phrase: str) -> bool:
+    return f" {phrase} " in padded
+
+
+class _MailView:
+    """The mail's searchable forms, built once and shared across jobs."""
+
+    def __init__(self, mail: ReplyMail):
+        self.mail = mail
+        self.subject = _padded(otp._words(mail.subject))
+        self.display = _padded(otp._display_words(mail.from_hdr))
+        self.body = _padded(otp._words(mail.text))
+        self.labels = otp._registrable_labels(mail.from_hdr)
+        addr = parseaddr(mail.from_hdr)[1].lower()
+        self.domain = addr.rpartition("@")[2]
+        self.domain_labels = {
+            re.sub(r"[^a-z0-9]", "", p) for p in self.domain.split(".") if p
+        }
+        self.sender_vendors = {
+            v
+            for v, doms in _VENDOR_MAIL_DOMAINS.items()
+            if any(self.domain == d or self.domain.endswith("." + d) for d in doms)
+        }
+        self.is_board = "linkedin" in self.sender_vendors
+        self.is_other_board = any(
+            self.domain == d or self.domain.endswith("." + d)
+            for d in otp.JOB_BOARD_DOMAINS
+            if d != "linkedin.com"
+        )
+        self.is_board = self.is_board or self.is_other_board
+
+
+def _title_hits(job: JobInfo, padded: str) -> bool:
+    if not job.title_words:
+        return False
+    need = max(1, math.ceil(0.6 * len(job.title_words)))
+    have = sum(1 for w in job.title_words if _has(padded, w) or _has(padded, w + "s"))
+    return have >= need
+
+
+@dataclass
+class _Score:
+    job: JobInfo
+    score: float = 0.0
+    strong_company: bool = False
+    body_company: bool = False
+    title_subject: bool = False
+    title_body: bool = False
+    signals: list[str] = field(default_factory=list)
+
+    @property
+    def has_company(self) -> bool:
+        return self.strong_company or self.body_company
+
+
+def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
+    s = _Score(job)
+    for brand in job.brands:
+        compact = brand.replace(" ", "")
+        if any(otp._label_is_brand(label, compact) for label in view.labels):
+            s.score += 3
+            s.strong_company = True
+            s.signals.append("company in sender domain")
+        if _has(view.display, brand):
+            s.score += 3
+            s.strong_company = True
+            s.signals.append("company in sender name")
+        if _has(view.subject, brand):
+            s.score += 3
+            s.strong_company = True
+            s.signals.append("company in subject")
+        if len(compact) >= 3 and _has(view.body, brand):
+            s.score += 1.5
+            s.body_company = True
+            s.signals.append("company in body")
+    for tenant in job.tenants:
+        if (
+            tenant in view.domain_labels
+            or _has(view.subject, tenant)
+            or _has(view.display, tenant)
+            # A job board's body names many employers; it proves nothing there.
+            or (not view.is_board and _has(view.body, tenant))
+        ):
+            s.score += 3
+            s.strong_company = True
+            s.signals.append(f"ATS tenant {tenant}")
+            break
+    if not s.has_company:
+        return None
+    # Job-board mail (not LinkedIn Easy Apply) is full of other companies' names:
+    # a body-only mention proves nothing there.
+    if view.is_other_board and not s.strong_company:
+        return None
+    if job.vendor and job.vendor in view.sender_vendors:
+        s.score += 1
+        s.signals.append(f"sender is {job.vendor}")
+    if _title_hits(job, view.subject):
+        s.score += 3
+        s.title_subject = True
+        s.signals.append("title in subject")
+    elif _title_hits(job, view.body):
+        s.score += 1.5
+        s.title_body = True
+        s.signals.append("title in body")
+    return s
+
+
+# ---------------------------------------------------------------- matching
+
+
+def match_mail(
+    mail: ReplyMail,
+    jobs: Sequence[JobInfo],
+    *,
+    now: datetime | None = None,
+    days: int | None = None,
+) -> MatchResult:
+    """Pick the one applied job this mail answers, or none."""
+    received = to_utc_naive(mail.received_at)
+    if (
+        days is not None
+        and now is not None
+        and received < to_utc_naive(now) - timedelta(days=days)
+    ):
+        return MatchResult(None, "low", f"older than {days} days")
+
+    view = _MailView(mail)
+    scored: list[_Score] = []
+    for job in jobs:
+        # A reply cannot predate the application it answers.
+        if received < job.submitted_utc - SUBMISSION_SLACK:
+            continue
+        sc = _score_job(job, view)
+        if sc is not None:
+            scored.append(sc)
+    if not scored:
+        return MatchResult(None, "low", "no applied job matches the sender or text")
+
+    cands = tuple(sorted(s.job.id for s in scored))
+    scored.sort(key=lambda s: (-s.score, -s.job.submitted_utc.timestamp(), s.job.id))
+    best = scored[0]
+    tied = [s for s in scored if s.score == best.score]
+
+    if len(tied) > 1:
+        before = [s for s in tied if s.job.submitted_utc <= received] or tied
+        pick = max(before, key=lambda s: (s.job.submitted_utc, s.job.id))
+        return MatchResult(
+            pick.job.id,
+            "low",
+            f"{len(tied)} jobs fit equally ({', '.join(pick.signals)}); "
+            "chose the latest application before the mail",
+            cands,
+        )
+
+    others_strong = any(s.strong_company for s in scored[1:])
+    if not others_strong:
+        conf = "high" if best.strong_company else "medium"
+    else:
+        conf = "high" if best.title_subject else "medium"
+    return MatchResult(best.job.id, conf, "; ".join(best.signals), cands)

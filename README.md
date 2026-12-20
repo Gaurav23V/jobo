@@ -163,7 +163,48 @@ opt-in and so far proven only on local test pages.
 
 `jobo funnel` reports, for a time window, the share of `should_apply` jobs whose
 listing was still open that were actually submitted, and where the others ended
-up.
+up. It ends with the after-apply line described next.
+
+### What happens after you apply (`jobo replies`)
+
+Without this stage you never learn what became of an application. `jobo replies`
+(`module5/`) reads employer mail from Gmail, matches each reply to the job you
+applied to, sorts it into **received** (confirmation), **rejected**,
+**interview**, **assessment**, **offer** or **other** (verification codes, job-alert
+digests, newsletters), and keeps the history in the `job_replies` table plus a
+latest outcome on each job (`reply_outcome`, `reply_outcome_at`, `reply_count`).
+An application sent more than 4 weeks ago (`--no-reply-weeks`,
+`JOBO_REPLY_NO_REPLY_WEEKS`) with no reply, or only a confirmation, is marked
+`no_reply`; a real reply later overrides that. Every run recomputes the outcomes
+from the stored history, so a rerun gives the same answer and a mail is only
+ever fetched once.
+
+```console
+$ uv run jobo replies                    # Gmail, last 120 days
+replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, rejected 8, assessments 2, no reply 4+ wks 15, needs a look 2)
+```
+
+- **Read-only on your mailbox.** The only Gmail calls are `messages.list` and
+  `messages.get`; the code refuses anything else (modify, trash, delete, send,
+  labels, drafts) and a test proves it. It searches for likely employer mail
+  only (hiring-platform senders, LinkedIn application mail, reply-shaped subjects,
+  and your applied companies' names), never the whole inbox. `jobo replies
+  --print-queries` shows the exact searches without reading any mail.
+- **Rules first.** A mail the rules are unsure of is flagged "needs a look" and
+  listed (newest 15) at the end of the run. `--llm` asks the model about those
+  that matched a job (off by default and in the daily pipeline; at most
+  `JOBO_REPLY_LLM_MAX`, default 20, per run; mail text is sent to the model).
+- **Daily pipeline.** The `replies` stage runs right after `collect-jobfound`;
+  `JOBO_REPLIES_ENABLED=0` turns it off. A failure is recorded but does not stop
+  the run. The same line is appended to `jobo funnel` and `jobo run-report`.
+- **Without Gmail.** `jobo replies --dump FILE.json` reads a local dump instead:
+  a JSON list of `{"id", "threadId", "internalDate" (epoch ms), "labelIds",
+  "headers": {"From", "To", "Subject", "Date"}, "text"}` objects (`text` is the
+  plain-text body). Only its `after:` date bound is applied; mail labelled SENT or
+  sent from an `--own-address` is skipped. Use it with `JOBO_DB_PATH=/tmp/x.db`
+  to try the tracker on a copy of your database.
+- **Tests:** `uv run python scripts/test_reply_classify.py` and
+  `scripts/test_reply_tracking.py` (synthetic mail only, no network).
 
 ### Where things live
 
@@ -172,6 +213,7 @@ up.
 | `main.py` | the `jobo` CLI (Click) |
 | `db/` | SQLAlchemy model of the `jobs` table and in-place SQLite migrations |
 | `module1/` … `module4/` | the four stages above |
+| `module5/` | after-apply reply tracking (`jobo replies`): Gmail read-only source, classifier, matcher, funnel |
 | `sources/` | the source seam: `JobCandidate`, URL normalization, the shared insert path with dedup, the jobfound.org collector (`docs/sources.md`) |
 | `policy/` | your personal config loader (`personal.py`), employer blocklist, paused sites |
 | `hermes_plugin/jobo-browser/` | the Hermes plugin used by the apply agent |
@@ -340,7 +382,8 @@ use most:
 | `jobo apply [--limit N] [--job-id ID] [--form-workers N]` | **submit real applications** |
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
 | `jobo apply --form-workers N --canary-only` | start the apply browsers, check the agent can attach to them, and stop: no job is claimed, nothing is applied |
-| `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted |
+| `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
+| `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--dump FILE] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes |
 | `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
 | `jobo doctor [--offline] [--json]` | check the machine |
 
@@ -353,7 +396,8 @@ on real forms; it only skips writing the result to the database. Use
 
 `scripts/daily_pipeline.sh` runs the stages in order: budget check,
 `collector --hours 168`, `collect-jobfound` (`JOBO_JOBFOUND_ENABLED=0` turns it
-off; a failure there does not stop the run), `enrich`, `prefilter`, budget
+off; a failure there does not stop the run), `replies` (`JOBO_REPLIES_ENABLED=0`
+turns it off), `enrich`, `prefilter`, budget
 check, `triage`, `apply
 --form-workers 3` (`JOBO_APPLY_FORM_WORKERS`). It writes a log per run to
 `data/logs/run_<YYYYMMDD_HHMM>.log` and one JSON verdict line per run to
