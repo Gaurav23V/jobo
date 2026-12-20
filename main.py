@@ -552,21 +552,25 @@ def funnel(run_log: Path | None, since: str | None, until: str | None):
         start, end = run_window_from_log(run_log)
         result = compute_funnel(session, since=start, until=end + timedelta(seconds=1))
         click.echo(result.render(f"Funnel for run log {run_log}"))
-        _echo_reply_funnel()
+        _echo_reply_funnel(session)
         return
 
     since_dt = _parse_when(since) if since else datetime.now() - timedelta(days=7)
     until_dt = _parse_when(until) if until else datetime.now()
     result = compute_funnel(session, since=since_dt, until=until_dt)
     click.echo(result.render("Funnel for date range"))
-    _echo_reply_funnel()
+    _echo_reply_funnel(session)
 
 
-def _echo_reply_funnel() -> None:
-    """The after-apply line of `jobo funnel`; silent when it cannot be computed."""
+def _echo_reply_funnel(session) -> None:
+    """The after-apply line of `jobo funnel`; silent when it cannot be computed.
+
+    Uses the caller's session. The "no reply N+ wks" label follows
+    JOBO_REPLY_NO_REPLY_WEEKS (default 4); `jobo replies` prints its own value.
+    """
     from module5.funnel import safe_reply_funnel
 
-    f = safe_reply_funnel(get_session())
+    f = safe_reply_funnel(session)
     if f is not None:
         click.echo("")
         click.echo(f.render())
@@ -602,7 +606,17 @@ def _echo_reply_funnel() -> None:
     multiple=True,
     help="With --dump: skip mail from this address (the user's own); repeatable",
 )
-@click.option("--print-queries", is_flag=True, help="Print the Gmail searches and exit")
+@click.option(
+    "--rebuild",
+    is_flag=True,
+    help="Re-read every saved mail by id, re-classify and re-match it, then recompute "
+    "outcomes (after the rules or matcher changed)",
+)
+@click.option(
+    "--print-queries",
+    is_flag=True,
+    help="Print the Gmail searches a run would send and exit (reads no mail, writes nothing)",
+)
 @click.option("--quiet", is_flag=True, help="Print only the summary and the funnel line")
 def replies(
     days: int,
@@ -611,6 +625,7 @@ def replies(
     max_messages: int,
     dump_path: Path | None,
     own_addresses: tuple[str, ...],
+    rebuild: bool,
     print_queries: bool,
     quiet: bool,
 ):
@@ -621,19 +636,43 @@ def replies(
     stores the history and the latest outcome per job, and marks applications
     with no reply after N weeks.
     """
-    from db.models import JobModel
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from db import database
     from module5.funnel import needs_look_rows, reply_funnel
     from module5.mail_source import GmailApiSource, JsonDumpSource
-    from module5.query import build_queries
-    from module5.tracker import track_replies
+    from module5.tracker import run_queries, track_replies, utc_now
+
+    if quiet:
+        logging.basicConfig(level=logging.WARNING)
+    else:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        )
+
+    if print_queries:
+        # Same planner as a real run, but read-only: no init_db / migrations, no
+        # new database file, and an unmigrated or empty database just has no jobs.
+        planned: list[str] = []
+        if database.DB_PATH.exists():
+            session = get_session()
+            try:
+                planned = run_queries(session, utc_now(), days)
+            except SQLAlchemyError:
+                planned = []
+            finally:
+                session.close()
+        if not planned:
+            from module5.query import base_query
+
+            planned = [base_query(utc_now() - timedelta(days=days))]
+        for q in planned:
+            click.echo(q)
+        return
 
     init_db()
     session = get_session()
-    if print_queries:
-        rows = session.query(JobModel).filter(JobModel.applied == True).all()  # noqa: E712
-        for q in build_queries(rows, datetime.utcnow() - timedelta(days=days)):
-            click.echo(q)
-        return
 
     try:
         source = (
@@ -648,6 +687,7 @@ def replies(
             no_reply_weeks=no_reply_weeks,
             llm=llm,
             max_messages=max_messages,
+            rebuild=rebuild,
         )
     except Exception as e:
         click.echo(f"replies: failed: {type(e).__name__}: {e}", err=True)

@@ -267,12 +267,17 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
             tenant in view.domain_labels
             or _has(view.subject, tenant)
             or _has(view.display, tenant)
-            # A job board's body names many employers; it proves nothing there.
-            or (not view.is_board and _has(view.body, tenant))
         ):
             s.score += 3
             s.strong_company = True
             s.signals.append(f"ATS tenant {tenant}")
+            break
+        # In the body only (e.g. a link) the tenant is a medium signal, and on a
+        # job board's mail, whose body names many employers, no signal at all.
+        if not view.is_board and _has(view.body, tenant):
+            s.score += 1.5
+            s.body_company = True
+            s.signals.append(f"ATS tenant {tenant} in body")
             break
     if not s.has_company:
         return None

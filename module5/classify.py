@@ -95,8 +95,13 @@ _REJECT_STRONG = _rx(
     r"\bdecided to (?:pursue|proceed with|move forward with|go with|continue with) "
     r"(?:other|another|different)\b",
     r"\b(?:chosen|choosing) to (?:pursue|proceed with|move forward with) (?:other|another)\b",
-    r"\bposition (?:has been|was|is now|is) (?:filled|closed)\b",
-    r"\b(?:role|position|vacancy) has been filled\b",
+    r"\b(?:role|position|vacancy|opening|requisition|job|posting)\b.{0,30}\b(?:has|have|had) been\b"
+    r".{0,15}\b(?:filled|closed|cancel+ed|withdrawn|eliminated|discontinued|put on hold|placed on hold)\b",
+    r"\b(?:role|position|vacancy|opening|requisition)\b.{0,20}\b(?:is|was) (?:now )?"
+    r"(?:filled|closed|cancel+ed|on hold)\b",
+    r"\bput (?:the|this) (?:role|position|search|hiring)\b.{0,15}\bon hold\b",
+    r"\bno longer (?:moving forward with (?:hiring|recruit\w*|filling)|hiring|recruiting|filling|"
+    r"accepting applications)\b",
     r"\bnot been selected\b",
     r"\bnot (?:been )?shortlisted\b",
     r"\bnot selected\b",
@@ -111,12 +116,37 @@ _REJECT_STRONG = _rx(
 )
 _UNFORTUNATELY_RE = re.compile(r"\bunfortunately\b", re.IGNORECASE)
 # What turns a bare "unfortunately" into a rejection.
+# "position"/"role"/"application" alone say nothing ("we need to reschedule your
+# interview for the Backend Engineer role"): a real rejection phrase is needed.
 _REJECT_CONTEXT = _rx(
-    r"\b(?:application|candidacy|candidature|profile|resume|cv)\b",
-    r"\b(?:position|role|vacancy)\b",
     r"\bother candidates?\b",
-    r"\bwe (?:are|have|will|can|were|do)\b.{0,40}\b(?:not|unable|decided|chosen|selected)\b",
-    r"\b(?:decided|decision|selected|proceed|progress|forward|consider)",
+    r"\bwe (?:are|have|will|can|were|do)\b.{0,30}\b(?:not|unable)\b.{0,30}"
+    r"\b(?:offer|proceed|move|progress|continue|consider|select|invite|advance|pursue|take)\b",
+    r"\bwe (?:have )?(?:decided|chosen)\b",
+    r"\bdecided (?:not|to (?:pursue|proceed|move forward|go with|continue with))\b",
+    r"\bdecision (?:not to|to (?:not|pursue|proceed|move forward))\b",
+    r"\b(?:application|candidacy|profile) (?:was|has been|is|will be) "
+    r"(?:not|unsuccessful|declined|rejected)\b",
+    r"\bunsuccessful\b",
+    r"\b(?:declin\w+|reject\w+) your (?:application|candidacy)\b",
+    r"\bnot (?:be )?(?:selected|considered|shortlisted|successful)\b",
+)
+
+# ----------------------------------------------- interview date/time changes
+# "we need to reschedule your interview" / "we have to cancel your interview":
+# the mail is about an interview that exists, whatever "unfortunately" says.
+_SCHED_NOUN = r"(?:interview|call|chat|conversation|meeting|screen|session)"
+_SCHED_CHANGE = _rx(
+    rf"\b(?:reschedul\w*|postpon\w*|cancel\w*|call(?:ing)? off)\b.{{0,50}}\b{_SCHED_NOUN}\b",
+    rf"\b{_SCHED_NOUN}\b.{{0,50}}\b(?:reschedul\w*|postpon\w*|cancel\w*|call(?:ed)? off)\b",
+    rf"\bmov(?:e|ing) (?:your|the) {_SCHED_NOUN}\b",
+)
+_RESCHEDULE_WORD = re.compile(r"\b(?:reschedul\w*|postpon\w*|mov(?:e|ing) (?:your|the))", re.IGNORECASE)
+# A way to book the new slot (so a cancel is really a reschedule).
+_NEW_SLOT = _rx(
+    r"\b(?:new|another|alternative|different) (?:time|slot|date|invite|invitation)\b",
+    r"\b(?:pick|select|choose|book) (?:a |another )?(?:time|slot|day)\b",
+    r"\byour availability\b", r"\bcalendly\.com\b", r"\bcal\.com/\b", r"\bgoodtime\b",
 )
 
 # ---------------------------------------------------------------- offer
@@ -132,6 +162,17 @@ _NEGATION_RE = _rx(
     r"\bnot\b", r"\bunable\b", r"\bunfortunately\b", r"\bregret\b", r"\bno longer\b",
     r"\bcan not\b", r"\bnever\b",
 )
+# Recruitment-fraud warnings, legal boilerplate and career advice mention offers
+# without making one.
+_OFFER_DISCLAIMER = _rx(
+    r"\bonly\b", r"\bfraud\w*", r"\bscam\w*", r"\bimpersonat\w*", r"\bphish\w*",
+    r"\bfake\b", r"\bbeware\b", r"\bfrom an? @", r"\bnever ask\b", r"\bwill never\b",
+    r"\brescind\w*", r"\bif made\b", r"\(if any\)", r"\bany offer\b", r"\bunless\b",
+    r"\bdo not (?:pay|send|share)\b", r"\bhow to\b", r"\btips?\b", r"\bnegotiat\w+",
+    r"\bwhen (?:you |an? )?(?:receive|get|extend|make)\b", r"\bshould you (?:receive|get)\b",
+)
+# An offer is made TO the candidate: the sentence must address them or attach it.
+_OFFER_ADDRESSED = _rx(r"\byou\b", r"\byour\b", r"\battached\b", r"\benclosed\b")
 
 # ----------------------------------------------------------- assessment
 _ASSESS_STRONG = _rx(
@@ -233,17 +274,27 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
 
     # Conditional sentences do not count for the forward-looking categories.
     cond_free = _strip_sentences(full, _CONDITIONAL)
-    # An offer is never "we are unable to extend an offer".
-    offer_text = _strip_sentences(cond_free, _NEGATION_RE)
+    # Interview date/time changes are a separate story from rejection and offer.
+    sched_sentences = [s for s in _SENTENCE_SPLIT.split(cond_free) if _SCHED_CHANGE.search(s)]
+    reject_text = _strip_sentences(cond_free, _SCHED_CHANGE)
 
     strong: dict[str, str] = {}
     weak: dict[str, str] = {}
 
-    if (hit := _first(_OFFER_STRONG, offer_text)):
-        strong["offer"] = hit
+    # An offer is addressed to the candidate and is never "we are unable to
+    # extend an offer" or a fraud warning.
+    for sentence in _SENTENCE_SPLIT.split(cond_free):
+        if (
+            _OFFER_STRONG.search(sentence)
+            and _OFFER_ADDRESSED.search(sentence)
+            and not _NEGATION_RE.search(sentence)
+            and not _OFFER_DISCLAIMER.search(sentence)
+        ):
+            strong["offer"] = _first(_OFFER_STRONG, sentence) or "offer"
+            break
     if (hit := _first(_REJECT_STRONG, cond_free)):
         strong["rejected"] = hit
-    for sentence in _SENTENCE_SPLIT.split(cond_free):
+    for sentence in _SENTENCE_SPLIT.split(reject_text):
         if _UNFORTUNATELY_RE.search(sentence):
             if _REJECT_CONTEXT.search(sentence):
                 strong.setdefault("rejected", "unfortunately + rejection context")
@@ -262,6 +313,16 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     elif _RECEIVED_WEAK.search(full):
         weak["received"] = "thank you for your interest"
     next_steps = bool(_NEXT_STEPS_WEAK.search(full))
+
+    if sched_sentences:
+        joined = " ".join(sched_sentences)
+        if _RESCHEDULE_WORD.search(joined) or _NEW_SLOT.search(cond_free):
+            # Rescheduled/moved/postponed with a way to rebook: the interview is on.
+            strong.setdefault("interview", "interview rescheduled")
+        elif not (set(strong) - {"received"}):
+            # Cancelled and no new time: not a rejection (no rejection phrase), not
+            # an invitation either. Low confidence so a matched mail gets a look.
+            return Classification("other", "low", "interview cancelled, no new time")
 
     # 1. Strong hits decide; precedence picks among them.
     for cat in PRECEDENCE:

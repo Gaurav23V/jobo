@@ -184,14 +184,26 @@ $ uv run jobo replies                    # Gmail, last 120 days
 replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, rejected 8, assessments 2, no reply 4+ wks 15, needs a look 2)
 ```
 
-- **Read-only on your mailbox.** The only Gmail calls are `messages.list` and
-  `messages.get`; the code refuses anything else (modify, trash, delete, send,
-  labels, drafts) and a test proves it. It searches for likely employer mail
-  only (hiring-platform senders, LinkedIn application mail, reply-shaped subjects,
-  and your applied companies' names), never the whole inbox. `jobo replies
-  --print-queries` shows the exact searches without reading any mail.
-- **Rules first.** A mail the rules are unsure of is flagged "needs a look" and
-  listed (newest 15) at the end of the run. `--llm` asks the model about those
+- **Read-only on your mailbox.** jobo's Gmail login (`credentials/token.json`)
+  has the `gmail.modify` scope, because the collector and the code-reading step
+  share it, so read-only is enforced by jobo's own call wrapper, not by Google:
+  the only Gmail methods this stage can reach are `messages.list` and
+  `messages.get` (anything else, such as modify, trash, delete, send, labels or
+  drafts, raises before a request is built) and a test proves it. It searches for
+  likely employer mail only (hiring-platform and coding-test senders, LinkedIn
+  application mail, application-shaped subjects, and your applied companies'
+  names; Spam included, Trash excluded), never the whole inbox. Very common or
+  short company names (for example "Apple" or "Data") are not searched by name.
+  `jobo replies --print-queries` prints the exact searches a run would send
+  (same code path), reads no mail and writes nothing, not even a migration.
+- **Rules first.** A mail the rules are unsure of, or that matched a job only
+  weakly, is flagged "needs a look" and listed (newest 15) at the end of the run.
+  Flagged mail never changes a job's outcome and is not counted in the funnel line
+  (so one newsletter cannot turn a rejection into an interview). Unmatched
+  reply-looking mail is re-tried against your applied jobs on later runs, and
+  `jobo replies --rebuild` re-reads every saved mail by id and re-classifies it
+  (after the rules changed). An application older than `--days` is never marked
+  `no_reply`, because its mail was never searched. `--llm` asks the model about those
   that matched a job (off by default and in the daily pipeline; at most
   `JOBO_REPLY_LLM_MAX`, default 20, per run; mail text is sent to the model).
 - **Daily pipeline.** The `replies` stage runs right after `collect-jobfound`;

@@ -11,6 +11,19 @@ substantive reply; `other` mail never sets it. An applied job that was sent
 more than N weeks ago and still has no outcome or only a confirmation becomes
 `no_reply` (a real reply later overrides it).
 
+Only CONFIDENT rows change an outcome: a row flagged `needs_review` (low match
+confidence, or low class confidence the LLM did not resolve, or unmatched) is
+shown in the "needs a look" list but never flips a job's outcome or counts in the
+funnel, so one newsletter cannot turn a rejection into an interview.
+
+Saved rows keep no mail text, so two paths re-read mail through the source's
+`get()` by saved id: `rebuild=True` (after the rules or matcher changed) redoes
+EVERY saved row, and every normal run retries unmatched reply-looking rows that
+now match a job on their saved sender and subject (a confirmation saved before
+its job counted as applied gets attached later), at most UNMATCHED_RETRY_CAP per
+run. Newsletters, codes (`other`) and mail that still matches nothing are never
+re-read.
+
 Times are naive UTC here (mail times); see module5/match.py for the job side.
 """
 
@@ -24,21 +37,24 @@ from email.utils import parseaddr
 from typing import Literal
 
 from pydantic import BaseModel
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from db.models import JobModel, JobReplyModel
 from module5.classify import CATEGORIES, PRECEDENCE, SUBSTANTIVE, Classification, classify
 from module5.mail_source import MailSource, ReadOnlyViolation, ReplyMail
 from module5.match import JobInfo, job_info, match_mail, submission_time, to_utc_naive
-from module5.query import build_queries
+from module5.query import applied_rows, plan_queries
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LLM_MAX = 20
 SUBJECT_MAX = 300
-# Brand words only for applications this much older than the window start:
-# an older application's reply could still land inside the window.
-BRAND_LOOKBACK_DAYS = 90
+# Unmatched reply-looking rows re-read per normal run (see module docstring).
+UNMATCHED_RETRY_CAP = 25
+# Listing ids is cheap; `max_messages` caps the (expensive) reads. Listing deeper
+# than the read cap lets repeated runs work through a backlog newest-first.
+LIST_CAP = 5000
 
 
 def llm_cap() -> int:
@@ -60,6 +76,9 @@ class TrackSummary:
     no_reply_marked: int = 0  # jobs newly marked no_reply
     queries: int = 0
     fetch_errors: int = 0
+    reprocessed: int = 0  # saved rows re-read (rebuild, or unmatched retry)
+    rematched: int = 0  # of those, unmatched rows that now match a job
+    duplicates: int = 0  # recorded by a concurrent run while this one worked
 
     def render(self) -> str:
         cats = ", ".join(
@@ -75,6 +94,12 @@ class TrackSummary:
         extra = []
         if self.llm_used:
             extra.append(f"LLM second opinion on {self.llm_used}")
+        if self.reprocessed:
+            extra.append(
+                f"re-read {self.reprocessed} saved mail(s), {self.rematched} newly matched"
+            )
+        if self.duplicates:
+            extra.append(f"{self.duplicates} recorded meanwhile by another run")
         if self.fetch_errors:
             extra.append(f"{self.fetch_errors} mail(s) could not be read")
         extra.append(f"newly marked no reply: {self.no_reply_marked}")
@@ -134,8 +159,7 @@ def _needs_review(job_id, category, class_conf, classifier, match_conf) -> int:
     return int(class_conf == "low" and classifier != "llm")
 
 
-def _record_mail(
-    session: Session,
+def _analyse(
     mail: ReplyMail,
     infos: list[JobInfo],
     by_id: dict[int, JobInfo],
@@ -144,7 +168,9 @@ def _record_mail(
     days: int,
     llm_budget: list[int],
     summary: TrackSummary,
-) -> None:
+    prior: JobReplyModel | None = None,
+) -> dict:
+    """Classify + match one mail -> the job_replies column values (no recorded_at)."""
     if mail.is_own_mail:
         cls = Classification("other", "high", "own mail")
         job_id, match_conf, match_reason = None, None, "own mail (sent/draft)"
@@ -156,7 +182,11 @@ def _record_mail(
             match_conf = None
 
     category, classifier = cls.category, "rules"
-    if cls.confidence == "low" and job_id is not None and llm_budget[0] > 0:
+    if cls.confidence == "low" and prior is not None and prior.classifier == "llm":
+        # The LLM was asked about exactly this kind of mail before: keep its answer
+        # rather than throw it away (and pay again) on a rebuild.
+        category, classifier = prior.category, "llm"
+    elif cls.confidence == "low" and job_id is not None and llm_budget[0] > 0:
         llm_budget[0] -= 1
         info = by_id[job_id]
         verdict = _llm_classify(mail, info.company, info.title)
@@ -164,29 +194,125 @@ def _record_mail(
             category, classifier = verdict[0], "llm"
             summary.llm_used += 1
 
-    session.add(
-        JobReplyModel(
-            message_id=mail.message_id,
-            thread_id=mail.thread_id or None,
-            job_id=job_id,
-            received_at=to_utc_naive(mail.received_at),
-            from_addr=parseaddr(mail.from_hdr)[1].lower() or None,
-            subject=(mail.subject or "")[:SUBJECT_MAX],
-            category=category,
-            classifier=classifier,
-            class_confidence=cls.confidence,
-            match_confidence=match_conf,
-            match_reason=match_reason,
-            needs_review=_needs_review(job_id, category, cls.confidence, classifier, match_conf),
-            recorded_at=now,
-        )
+    return {
+        "thread_id": mail.thread_id or None,
+        "job_id": job_id,
+        "received_at": to_utc_naive(mail.received_at),
+        "from_addr": parseaddr(mail.from_hdr)[1].lower() or None,
+        "subject": (mail.subject or "")[:SUBJECT_MAX],
+        "category": category,
+        "classifier": classifier,
+        "class_confidence": cls.confidence,
+        "match_confidence": match_conf,
+        "match_reason": match_reason,
+        "needs_review": _needs_review(job_id, category, cls.confidence, classifier, match_conf),
+    }
+
+
+def _insert_reply(session: Session, message_id: str, values: dict, now: datetime) -> bool:
+    """INSERT OR IGNORE: False when another run recorded this id first."""
+    stmt = (
+        sqlite_insert(JobReplyModel.__table__)
+        .values(message_id=message_id, recorded_at=now, **values)
+        .on_conflict_do_nothing(index_elements=["message_id"])
     )
+    return session.execute(stmt).rowcount == 1
+
+
+def _record_mail(
+    session: Session,
+    mail: ReplyMail,
+    infos: list[JobInfo],
+    by_id: dict[int, JobInfo],
+    *,
+    now: datetime,
+    days: int,
+    llm_budget: list[int],
+    summary: TrackSummary,
+) -> bool:
+    values = _analyse(
+        mail, infos, by_id, now=now, days=days, llm_budget=llm_budget, summary=summary
+    )
+    if not _insert_reply(session, mail.message_id, values, now):
+        summary.duplicates += 1
+        return False
     summary.new += 1
-    summary.per_category[category] = summary.per_category.get(category, 0) + 1
-    if job_id is not None:
+    cat = values["category"]
+    summary.per_category[cat] = summary.per_category.get(cat, 0) + 1
+    if values["job_id"] is not None:
         summary.matched += 1
-    elif category != "other":
+    elif cat != "other":
         summary.unmatched_flagged += 1
+    return True
+
+
+def _reprocess(
+    session: Session,
+    source: MailSource,
+    saved: list[JobReplyModel],
+    infos: list[JobInfo],
+    by_id: dict[int, JobInfo],
+    *,
+    now: datetime,
+    days: int,
+    llm_budget: list[int],
+    summary: TrackSummary,
+) -> None:
+    """Re-read saved rows by id, re-classify and re-match them, update in place."""
+    for row in saved:
+        try:
+            mail = source.get(row.message_id)
+        except ReadOnlyViolation:
+            raise
+        except Exception as e:
+            logger.warning("reply tracking: could not re-read %s: %s", row.message_id, e)
+            summary.fetch_errors += 1
+            continue
+        if mail is None:  # deleted from the mailbox / absent from the dump: keep as is
+            continue
+        values = _analyse(
+            mail, infos, by_id, now=now, days=days,
+            llm_budget=llm_budget, summary=summary, prior=row,
+        )
+        was_unmatched = row.job_id is None
+        for key, val in values.items():
+            setattr(row, key, val)
+        summary.reprocessed += 1
+        if was_unmatched and row.job_id is not None:
+            summary.rematched += 1
+
+
+def _retry_candidates(
+    session: Session, infos: list[JobInfo], now: datetime, days: int, since: datetime
+) -> list[JobReplyModel]:
+    """Saved unmatched reply-looking rows that could match a job NOW.
+
+    Saved rows keep the sender address and subject but no body, so each is first
+    tried against the applied jobs on those alone (free, no mailbox read); only a
+    row that matches is re-read through the source, newest first, capped.
+    """
+    unmatched = (
+        session.query(JobReplyModel)
+        .filter(
+            JobReplyModel.job_id.is_(None),
+            JobReplyModel.category != "other",
+            JobReplyModel.received_at >= since,
+        )
+        .order_by(JobReplyModel.received_at.desc(), JobReplyModel.message_id)
+        .limit(2000)
+        .all()
+    )
+    picked = []
+    for row in unmatched:
+        stub = ReplyMail(
+            message_id=row.message_id, thread_id="", received_at=row.received_at,
+            from_hdr=row.from_addr or "", to_hdr="", subject=row.subject or "", text="",
+        )
+        if match_mail(stub, infos, now=now, days=days).job_id is not None:
+            picked.append(row)
+            if len(picked) >= UNMATCHED_RETRY_CAP:
+                break
+    return picked
 
 
 # -------------------------------------------------------------- outcomes
@@ -197,7 +323,8 @@ def compute_outcome(
 ) -> tuple[str | None, datetime | None, int]:
     """(outcome, outcome_at, reply_count) from [(received_at, category, message_id)].
 
-    Deterministic: ties on time break by precedence, then message id.
+    Deterministic: ties on time break by precedence, then message id. Callers pass
+    only confident rows (see recompute_outcomes).
     """
     counted = [r for r in replies if r[1] != "other"]
     rank = {c: i for i, c in enumerate(reversed(PRECEDENCE))}
@@ -210,17 +337,27 @@ def compute_outcome(
 
 
 def recompute_outcomes(
-    session: Session, rows: list[JobModel], *, no_reply_weeks: int, now: datetime
+    session: Session,
+    rows: list[JobModel],
+    *,
+    no_reply_weeks: int,
+    now: datetime,
+    since: datetime | None = None,
 ) -> int:
     """Rewrite every applied job's reply columns from job_replies. Returns the
-    number of jobs newly marked no_reply."""
+    number of jobs newly marked no_reply.
+
+    Only rows that are not flagged `needs_review` count. A job submitted before
+    `since` (the search window) is never marked no_reply: its mail was never
+    searched, so silence proves nothing; it keeps what it had.
+    """
     by_job: dict[int, list[tuple[datetime, str, str]]] = {}
     for jid, at, cat, mid in session.query(
         JobReplyModel.job_id,
         JobReplyModel.received_at,
         JobReplyModel.category,
         JobReplyModel.message_id,
-    ).filter(JobReplyModel.job_id.isnot(None)):
+    ).filter(JobReplyModel.job_id.isnot(None), JobReplyModel.needs_review == 0):
         by_job.setdefault(jid, []).append((at, cat, mid))
 
     cutoff = now - timedelta(weeks=no_reply_weeks)
@@ -229,7 +366,12 @@ def recompute_outcomes(
         outcome, at, count = compute_outcome(by_job.get(row.id, []))
         sub = submission_time(row)
         if outcome in (None, "received") and sub is not None and sub < cutoff:
-            outcome, at = "no_reply", sub + timedelta(weeks=no_reply_weeks)
+            if since is not None and sub < since:
+                # Outside the window: leave an earlier no_reply as it was.
+                if row.reply_outcome == "no_reply":
+                    outcome, at = "no_reply", row.reply_outcome_at
+            else:
+                outcome, at = "no_reply", sub + timedelta(weeks=no_reply_weeks)
         if outcome == "no_reply" and row.reply_outcome != "no_reply":
             marked += 1
         row.reply_outcome = outcome
@@ -242,6 +384,15 @@ def recompute_outcomes(
 # ----------------------------------------------------------------- runner
 
 
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def run_queries(session: Session, now: datetime, days: int) -> list[str]:
+    """The searches a run sends (and `--print-queries` prints): one code path."""
+    return plan_queries(applied_rows(session), now, days)
+
+
 def track_replies(
     session: Session,
     source: MailSource,
@@ -251,13 +402,10 @@ def track_replies(
     llm: bool = False,
     llm_max: int | None = None,
     max_messages: int = 1000,
+    rebuild: bool = False,
     now: datetime | None = None,
 ) -> TrackSummary:
-    now_utc = (
-        to_utc_naive(now)
-        if now is not None
-        else datetime.now(timezone.utc).replace(tzinfo=None)
-    )
+    now_utc = to_utc_naive(now) if now is not None else utc_now()
     since = now_utc - timedelta(days=days)
     summary = TrackSummary()
 
@@ -266,23 +414,32 @@ def track_replies(
     by_id = {i.id: i for i in infos}
 
     if infos:
-        recent = [
-            r
-            for r in rows
-            if (sub := submission_time(r)) is not None
-            and sub >= since - timedelta(days=BRAND_LOOKBACK_DAYS)
-        ]
-        queries = build_queries(recent, since)
+        queries = run_queries(session, now_utc, days)
         summary.queries = len(queries)
+        llm_budget = [(llm_cap() if llm_max is None else llm_max) if llm else 0]
+        common = {"now": now_utc, "days": days, "llm_budget": llm_budget, "summary": summary}
+
+        # Saved rows first: all of them on a rebuild, else the newest few
+        # unmatched reply-looking ones.
+        if rebuild:
+            saved = (
+                session.query(JobReplyModel)
+                .order_by(JobReplyModel.received_at.desc(), JobReplyModel.message_id)
+                .limit(max_messages)
+                .all()
+            )
+        else:
+            saved = _retry_candidates(session, infos, now_utc, days, since)
+        _reprocess(session, source, saved, infos, by_id, **common)
+        session.flush()
 
         listed: dict[str, None] = {}
         for q in queries:
-            for mid in source.list_ids(q, max_messages):
+            for mid in source.list_ids(q, max(max_messages, LIST_CAP)):
                 listed.setdefault(mid, None)
         summary.fetched = len(listed)
 
         known = {mid for (mid,) in session.query(JobReplyModel.message_id)}
-        llm_budget = [(llm_cap() if llm_max is None else llm_max) if llm else 0]
         for mid in listed:
             if mid in known:
                 summary.skipped_known += 1
@@ -300,15 +457,12 @@ def track_replies(
             if mail is None:
                 summary.fetch_errors += 1
                 continue
-            _record_mail(
-                session, mail, infos, by_id,
-                now=now_utc, days=days, llm_budget=llm_budget, summary=summary,
-            )
+            _record_mail(session, mail, infos, by_id, **common)
             known.add(mid)
         session.flush()
 
     summary.no_reply_marked = recompute_outcomes(
-        session, rows, no_reply_weeks=no_reply_weeks, now=now_utc
+        session, rows, no_reply_weeks=no_reply_weeks, now=now_utc, since=since
     )
     session.commit()
     return summary

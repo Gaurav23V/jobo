@@ -51,7 +51,7 @@ from module5.mail_source import (  # noqa: E402
     ReplyMail,
 )
 from module5.match import job_info, match_mail  # noqa: E402
-from module5.query import build_queries  # noqa: E402
+from module5.query import base_query, build_queries  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
 
@@ -318,6 +318,11 @@ tenant_only = mail("v3", T0 + timedelta(days=4), "Workday <no-reply@myworkday.co
 r = match_mail(as_mail(tenant_only), infos)
 check("ATS tenant from the job URL matches a Workday mail that never says the company name",
       r.job_id == ids["j4"], r.reason)
+check("  ... but a tenant found only in the body is a medium signal, not high", r.confidence == "medium", r.reason)
+tenant_subject = mail("v3b", T0 + timedelta(days=4), "Workday <no-reply@myworkday.com>", "wingtip: application received",
+                      "We received your application.")
+check("a tenant in the subject is a strong signal",
+      match_mail(as_mail(tenant_subject), infos).confidence == "high")
 gh_tenant = mail("v4", T0 + timedelta(days=2), "Greenhouse <no-reply@us.greenhouse-mail.io>", "Application update",
                  "Your application via https://boards.greenhouse.io/treyco/jobs/101 was received.")
 check("Greenhouse board tenant in the body matches", match_mail(as_mail(gh_tenant), infos).job_id == ids["j1"])
@@ -396,7 +401,8 @@ eq("Adatum: interview then rejection -> rejected (latest wins)",
 eq("Litware frontend: title-matched rejection", R["j6"].reply_outcome, "rejected")
 eq("Wingtip: confirmation only, 4+ weeks old -> no_reply", (R["j4"].reply_outcome, R["j4"].reply_count), ("no_reply", 1))
 eq("Proseware (LinkedIn): confirmation only -> no_reply", R["j5"].reply_outcome, "no_reply")
-eq("Litware backend: tie-broken confirmation only -> no_reply", R["j7"].reply_outcome, "no_reply")
+eq("Litware backend: only a flagged (low-confidence) confirmation -> it does not count; no_reply",
+   (R["j7"].reply_outcome, R["j7"].reply_count), ("no_reply", 0))
 eq("recent job with no mail: outcome stays empty", (R["j9"].reply_outcome, R["j9"].reply_count), (None, 0))
 check("an application that was never sent (applied=0) is left alone",
       R["j8"].reply_outcome is None and R["j8"].reply_last_checked_at is None)
@@ -595,11 +601,14 @@ eq("the same outcomes as the dump run", [rows_by_id(sg, idg)[k].reply_outcome fo
 n_get = names.count("get")
 fake.calls.clear()
 sm = tracker.track_replies(sg, GmailApiSource(fake), days=120, now=NOW)
-check("second run lists again but does NOT re-get any known mail", "get" not in call_names(fake) and "list" in call_names(fake))
+regot = {c[1]["id"] for c in fake.calls if c[0] == "get"}
+check("second run lists again and re-reads nothing: the unmatched mails (a stranger, a reply from before "
+      "the application) still match no job, and newsletters/codes are never re-read",
+      "list" in call_names(fake) and regot == set(), str(regot))
 eq("  ... summary: nothing new", (sm.new, sm.skipped_known), (0, 16))
 qs = [c[1]["q"] for c in fake.calls if c[0] == "list"]
 check("every list call carries a date-bounded query that excludes sent mail",
-      all(re.match(r"after:\d{4}/\d{2}/\d{2} -in:sent", q) for q in qs))
+      all(re.match(r"after:\d{4}/\d{2}/\d{2} in:anywhere -in:trash -in:sent", q) for q in qs))
 
 ro = GmailApiSource(FakeGmail([]))
 svc = ro._gmail()
@@ -621,7 +630,11 @@ for label, fn in [
     except ReadOnlyViolation:
         check(f"proxy refuses {label}", True)
 check("the allow-list is exactly list + get", ALLOWED_GMAIL_CALLS == {"list", "get"})
-src_text = "\n".join(p.read_text() for p in Path("module5").glob("*.py"))
+MODULE5 = Path(__file__).resolve().parent.parent / "module5"
+m5_files = sorted(MODULE5.glob("*.py"))
+check("the read-only source scan found the module5 files (relative to this test, not the cwd)",
+      len(m5_files) >= 6, str(len(m5_files)))
+src_text = "\n".join(p.read_text() for p in m5_files)
 forbidden = re.findall(r"\.(modify|batchModify|trash|untrash|delete|batchDelete|send|insert|import_|"
                        r"labels|drafts|watch|stop)\(", src_text)
 check("no module5 source file calls a mutating Gmail method", not forbidden, str(forbidden))
@@ -656,11 +669,20 @@ sq = make_session("query.db")
 add_jobs(sq)
 rows = sq.query(JobModel).filter(JobModel.applied == True).all()  # noqa: E712
 qs = build_queries(rows, datetime(2026, 8, 1))
-check("first query is the shared one, date-bounded, excluding sent/chats/drafts/job-alert digests",
-      qs[0].startswith("after:2026/08/01 -in:sent -in:chats -in:drafts -from:jobalerts-noreply -from:jobs-listings"))
-check("  ... with the ATS vendors, LinkedIn application mail and reply-shaped subjects",
-      all(w in qs[0] for w in ("greenhouse.io", "hire.lever.co", "myworkdayjobs.com", "teamtailor",
-                               "from:linkedin.com", '"thank you for applying"', '"offer letter"')))
+q0 = qs[0]
+check("first query is the shared one: date-bounded, spam included, sent/chats/drafts/job-alert digests excluded",
+      q0.startswith("after:2026/08/01 in:anywhere -in:trash -in:sent -in:chats -in:drafts "
+                    "-from:jobalerts-noreply -from:jobs-listings"))
+check("  ... with the ATS vendors, LinkedIn application mail and application-shaped subjects",
+      all(w in q0 for w in ("greenhouse.io", "hire.lever.co", "myworkdayjobs.com", "teamtailor",
+                            "from:linkedin.com", '"thank you for applying"', '"application status"',
+                            '"application update"', '"interview invitation"', '"invitation to interview"',
+                            '"thank you for your application"')))
+check("  ... and the assessment/scheduling platforms as senders",
+      all(w in q0 for w in ("hackerrank.com", "codility.com", "codesignal.com", "testgorilla.com",
+                            "hackerearth.com", "mettl.com", "imocha.io", "calendly.com", "goodtime.io")))
+check("  ... but no bare subject words that newsletters and alerts also use",
+      not any(w in q0 for w in (" OR interview", "OR assessment", '"next steps"', "candidacy", '"offer letter"')))
 joined = " ".join(qs[1:])
 check("later queries name each applied company's brand word, not unapplied-only ones",
       all(w in joined for w in ("treyco", "northwind", "adatum", "wingtip", "proseware", "litware")))
@@ -679,11 +701,12 @@ check("before any run the funnel says it has not checked yet", not reply_funnel(
       and "not checked yet" in reply_funnel(sf).render())
 tracker.track_replies(sf, JsonDumpSource(dump, own_addresses=[ME]), days=120, no_reply_weeks=4, now=NOW)
 f = reply_funnel(sf, no_reply_weeks=4)
-eq("funnel counts", (f.applied, f.confirmed, f.heard_back, f.assessment, f.interview, f.offer, f.rejected,
-                      f.no_reply, f.needs_look), (8, 4, 4, 1, 1, 1, 3, 3, 3))
+eq("funnel counts (flagged rows do not count)",
+   (f.applied, f.confirmed, f.heard_back, f.assessment, f.interview, f.offer, f.rejected,
+    f.no_reply, f.needs_look), (8, 3, 4, 1, 1, 1, 3, 3, 3))
 eq("funnel line", f.render(),
    "replies: applied 8 -> heard back 4 -> interviews 1 -> offers 1 "
-   "(confirmed 4, rejected 3, assessments 1, no reply 4+ wks 3, needs a look 3)")
+   "(confirmed 3, rejected 3, assessments 1, no reply 4+ wks 3, needs a look 3)")
 check("a job rejected after an interview still counts as interviewed (history, not latest)",
       f.interview == 1 and sf.get(JobModel, idf["j3"]).reply_outcome == "rejected")
 f_since = reply_funnel(sf, since=T0 + timedelta(days=30))
@@ -692,6 +715,7 @@ eq("to_json round-trips through ReplyFunnel", ReplyFunnel(**f.to_json()).render(
 
 print("\n11. Migration of an old database, and robustness without the columns")
 from db import database  # noqa: E402
+import main  # noqa: E402
 
 database.init_db()
 with database.engine.begin() as conn:
@@ -705,6 +729,12 @@ with database.engine.begin() as conn:
 cols = {c["name"] for c in inspect(database.engine).get_columns("jobs")}
 check("old database lacks the reply columns and table", "reply_outcome" not in cols
       and not inspect(database.engine).has_table("job_replies"))
+runner0 = CliRunner()
+res_pq = runner0.invoke(main.cli, ["replies", "--print-queries"])
+cols_pq = {c["name"] for c in inspect(database.engine).get_columns("jobs")}
+check("--print-queries works on an unmigrated database and migrates nothing (no columns, no table)",
+      res_pq.exit_code == 0 and "after:" in res_pq.output and "reply_outcome" not in cols_pq
+      and not inspect(database.engine).has_table("job_replies"), res_pq.output[:80])
 sess = database.get_session()
 check("the funnel is None (not an error) on the old schema", safe_reply_funnel(sess) is None)
 from module4 import run_report as rr  # noqa: E402
@@ -741,8 +771,6 @@ check("report JSON keeps a 'replies' key", "replies" in report.to_json())
 sess.close()
 
 print("\n12. `jobo replies` CLI")
-import main  # noqa: E402
-
 sess = database.get_session()
 sess.query(JobModel).delete()
 sess.commit()
@@ -771,6 +799,41 @@ res3 = runner.invoke(main.cli, ["replies", "--print-queries"])
 check("--print-queries prints the searches and reads no mail",
       res3.exit_code == 0 and res3.output.count("after:") >= 2 and "treyco" in res3.output
       and sess.query(JobReplyModel).count() == 15)
+import hashlib  # noqa: E402
+
+
+class RecordingDump(JsonDumpSource):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.queries: list[str] = []
+
+    def list_ids(self, query, max_messages):
+        self.queries.append(query)
+        return super().list_ids(query, max_messages)
+
+
+db_bytes = lambda: hashlib.sha256(Path(os.environ["JOBO_DB_PATH"]).read_bytes()).hexdigest()  # noqa: E731
+h_before = db_bytes()
+res3b = runner.invoke(main.cli, ["replies", "--print-queries"])
+check("--print-queries leaves the database file byte-identical", db_bytes() == h_before and res3b.exit_code == 0)
+printed = [ln for ln in res3b.output.splitlines() if ln.startswith("after:")]
+rec = RecordingDump(cli_dump, own_addresses=[ME])
+sess_rec = database.get_session()
+tracker.track_replies(sess_rec, rec)  # real clock, default --days
+sess_rec.close()
+check("--print-queries prints exactly the queries the run sent (same planner)", printed == rec.queries and len(printed) >= 2,
+      f"{len(printed)} printed vs {len(rec.queries)} sent")
+orig_path = database.DB_PATH
+database.DB_PATH = TMP / "does-not-exist.db"
+res_nodb = runner.invoke(main.cli, ["replies", "--print-queries"])
+database.DB_PATH = orig_path
+check("--print-queries on a missing database prints the shared query and creates no file",
+      res_nodb.exit_code == 0 and len(res_nodb.output.strip().splitlines()) == 1
+      and not (TMP / "does-not-exist.db").exists())
+res_rb = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--own-address", ME, "--rebuild"])
+check("--rebuild re-reads every saved mail and still ends in the funnel line",
+      res_rb.exit_code == 0 and "re-read 15 saved mail(s)" in res_rb.output
+      and "replies: applied 8 -> heard back 4" in res_rb.output, res_rb.output[:160])
 res4 = runner.invoke(main.cli, ["replies", "--dump", str(bad)])
 check("an unreadable dump exits 1 with a message", res4.exit_code == 1 and "failed" in res4.output)
 res5 = runner.invoke(main.cli, ["replies", "--dump", str(cli_dump), "--no-reply-weeks", "8"])
@@ -783,6 +846,212 @@ res7 = runner.invoke(main.cli, ["funnel"])
 check("`jobo funnel` ends with the replies line", res7.exit_code == 0 and "replies: applied 8 -> heard back 4" in res7.output)
 res8 = runner.invoke(main.cli, ["--help"])
 check("`jobo --help` lists the command", "replies" in res8.output)
+sess.close()
+
+print("\n13. Review follow-ups")
+from module5.classify import Classification  # noqa: E402
+from module5.query import is_safe_brand  # noqa: E402
+
+# --- a newsletter must not flip a rejected job
+sn = make_session("flip.db")
+idn = add_jobs(sn)
+nl = mail("nl1", T0 + timedelta(days=30), LEVER, "Northwind interview prep webinar",
+          "Join our webinar: interview tips for engineers.")
+flip_dump = write_dump("flip.json", [M["m2"], nl])
+tracker.track_replies(sn, JsonDumpSource(flip_dump), now=NOW)
+sn.expire_all()
+j2 = sn.get(JobModel, idn["j2"])
+row_nl = reply(sn, "nl1")
+check("a newsletter-like mail that matches the job is classified, flagged, and recorded",
+      row_nl.job_id == idn["j2"] and row_nl.category == "interview" and row_nl.class_confidence == "low"
+      and row_nl.needs_review == 1)
+check("... but it does NOT flip the rejected job to interview (only confident rows set an outcome)",
+      j2.reply_outcome == "rejected" and j2.reply_count == 1, f"{j2.reply_outcome} {j2.reply_count}")
+fl = reply_funnel(sn)
+check("... nor does it count in the funnel", fl.interview == 0 and fl.heard_back == 1 and fl.needs_look == 1)
+tracker._llm_classify = lambda m_, c, t: ("interview", "invites a call")
+try:
+    sn2 = make_session("flip2.db")
+    idn2 = add_jobs(sn2)
+    tracker.track_replies(sn2, JsonDumpSource(flip_dump), now=NOW, llm=True)
+    sn2.expire_all()
+    check("an LLM-resolved row is confident and does count",
+          sn2.get(JobModel, idn2["j2"]).reply_outcome == "interview")
+finally:
+    tracker._llm_classify = real_llm
+
+# --- no-reply only inside the search window
+sw = make_session("window.db")
+def job_at(sess_, company, days_ago, outcome=None):
+    sub = NOW - timedelta(days=days_ago)
+    row = JobModel(company_name=company, job_title="Engineer", job_url=f"https://example.com/{company}",
+                   applied=True, module4_submitted_at=sub, first_seen_at=sub, last_seen_at=sub,
+                   reply_outcome=outcome, reply_outcome_at=sub if outcome else None)
+    sess_.add(row)
+    sess_.commit()
+    return row.id
+w_old = job_at(sw, "Oldco", 200)
+w_prior = job_at(sw, "Priorco", 300, "no_reply")
+w_in = job_at(sw, "Inco", 40)
+sm_w = tracker.track_replies(sw, JsonDumpSource(write_dump("none.json", [])), days=120, no_reply_weeks=4, now=NOW)
+sw.expire_all()
+check("an application older than the --days window is not marked no_reply (its mail was never searched)",
+      sw.get(JobModel, w_old).reply_outcome is None)
+check("  ... one already marked on an earlier, wider run keeps its mark",
+      sw.get(JobModel, w_prior).reply_outcome == "no_reply")
+check("  ... one inside the window and overdue is marked", sw.get(JobModel, w_in).reply_outcome == "no_reply")
+eq("  ... and only that one counts as newly marked", sm_w.no_reply_marked, 1)
+
+# --- duplicate inserts (a concurrent run recorded the same id first)
+sd = make_session("dup.db")
+add_jobs(sd)
+engine_d = create_engine(f"sqlite:///{TMP / 'dup.db'}")
+other = sessionmaker(bind=engine_d)()
+
+
+class RacingDump(JsonDumpSource):
+    raced = False
+
+    def get(self, message_id):
+        mail_ = super().get(message_id)
+        if not RacingDump.raced and mail_ is not None:
+            RacingDump.raced = True  # another run records this very mail first
+            other.add(JobReplyModel(message_id=message_id, job_id=None, received_at=T0, category="other",
+                                    classifier="rules", needs_review=0, recorded_at=T0))
+            other.commit()
+        return mail_
+
+
+try:
+    sm_d = tracker.track_replies(sd, RacingDump(dump, own_addresses=[ME]), now=NOW)
+    check("a mail recorded by a concurrent run does not crash the run", True)
+    eq("  ... it is counted once, as a duplicate, and the rest are recorded", (sm_d.duplicates, sm_d.new), (1, 14))
+    eq("  ... one row per message id", sd.query(JobReplyModel).count(), 15)
+except Exception as e:  # noqa: BLE001
+    check("a mail recorded by a concurrent run does not crash the run", False, repr(e))
+other.close()
+check("_insert_reply is INSERT OR IGNORE (True, then False for the same id)",
+      tracker._insert_reply(sd, "dup-x", {"received_at": T0, "category": "other", "classifier": "rules",
+                                          "needs_review": 0}, T0) is True
+      and tracker._insert_reply(sd, "dup-x", {"received_at": T0, "category": "other", "classifier": "rules",
+                                              "needs_review": 0}, T0) is False)
+sd.rollback()
+
+# --- --max-messages caps the reads and repeated runs work through the backlog
+sc = make_session("cap.db")
+add_jobs(sc)
+counts = []
+for _ in range(3):
+    tracker.track_replies(sc, JsonDumpSource(dump, own_addresses=[ME]), now=NOW, max_messages=5)
+    counts.append(sc.query(JobReplyModel).count())
+eq("--max-messages 5 reads at most 5 new mails per run, newest first, and later runs continue", counts, [5, 10, 15])
+
+# --- saved unmatched mail is retried; rebuild re-reads everything
+su = make_session("rematch.db")
+idu = add_jobs(su)
+su.get(JobModel, idu["j1"]).applied = False
+su.commit()
+zen = [mail(f"z{i:02d}", T0 + timedelta(days=2, minutes=i), "Mia Park <mia@zenith.example.com>", "Quick call?",
+            "I'd like to schedule a call to discuss a role at Zenith Robotics.") for i in range(5)]
+backlog = [mail(f"t{i:02d}", T0 + timedelta(hours=2, minutes=i), GH, "Thank you for applying to Treyco",
+                "Thank you for applying to Treyco.") for i in range(30)]
+late_world = [M["m1"], M["m12"]] + zen + backlog
+
+
+class GetLog(JsonDumpSource):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.gets: list[str] = []
+
+    def get(self, message_id):
+        self.gets.append(message_id)
+        return super().get(message_id)
+
+
+late_dump = write_dump("late.json", late_world)
+tracker.track_replies(su, GetLog(late_dump), now=T0 + timedelta(days=10))
+check("confirmations for a job that is not applied yet are saved unmatched and flagged",
+      reply(su, "m1").job_id is None and reply(su, "m1").needs_review == 1)
+su.get(JobModel, idu["j1"]).applied = True
+su.commit()
+g = GetLog(late_dump)
+sm_u = tracker.track_replies(su, g, now=T0 + timedelta(days=10))
+su.expire_all()
+check("once the job counts as applied, a saved confirmation is re-read and attached",
+      reply(su, "t29").job_id == idu["j1"], f"rematched={sm_u.rematched}")
+check("  ... newsletters/codes ('other') and mail that still matches no job are never re-read",
+      "m12" not in g.gets and not any(x.startswith("z") for x in g.gets), str(g.gets[:3]))
+eq("  ... the retry is capped per run", (len(g.gets), sm_u.rematched), (tracker.UNMATCHED_RETRY_CAP,) * 2)
+sm_u2 = tracker.track_replies(su, GetLog(late_dump), now=T0 + timedelta(days=10))
+su.expire_all()
+eq("  ... and the next run attaches the rest", sm_u2.rematched, 31 - tracker.UNMATCHED_RETRY_CAP)
+j1u = su.get(JobModel, idu["j1"])
+check("  ... the job's outcome follows", j1u.reply_outcome == "received" and j1u.reply_count == 31,
+      f"{j1u.reply_outcome} {j1u.reply_count}")
+
+sr = make_session("rebuild.db")
+idr = add_jobs(sr)
+real_classify = tracker.classify
+tracker.classify = lambda subject, text, frm="": Classification("other", "high", "stub")
+try:
+    tracker.track_replies(sr, JsonDumpSource(dump, own_addresses=[ME]), now=NOW)
+finally:
+    tracker.classify = real_classify
+check("(setup) rows saved with a stale classifier are all 'other'",
+      {r.category for r in sr.query(JobReplyModel)} == {"other"})
+tracker.track_replies(sr, JsonDumpSource(dump, own_addresses=[ME]), now=NOW)
+check("a normal run does not touch them", {r.category for r in sr.query(JobReplyModel)} == {"other"})
+sr.add(JobReplyModel(message_id="ghost", job_id=idr["j1"], received_at=T0, category="received",
+                     classifier="rules", class_confidence="high", match_confidence="high", needs_review=0,
+                     recorded_at=T0))
+sr.commit()
+sm_r = tracker.track_replies(sr, JsonDumpSource(dump, own_addresses=[ME]), now=NOW, rebuild=True)
+sr.expire_all()
+eq("rebuild re-reads the saved mail that is still in the source", sm_r.reprocessed, 15)
+check("  ... re-classifies and re-matches it (categories are back)",
+      reply(sr, "m1c").category == "offer" and reply(sr, "m2").category == "rejected"
+      and reply(sr, "m1c").job_id == idr["j1"])
+eq("  ... and recomputes outcomes", sr.get(JobModel, idr["j1"]).reply_outcome, "offer")
+check("  ... a saved row whose mail is gone from the source is left as it was",
+      reply(sr, "ghost").category == "received" and reply(sr, "ghost").job_id == idr["j1"])
+tracker._llm_classify = stub
+try:
+    sl = make_session("rebuild-llm.db")
+    add_jobs(sl)
+    tracker.track_replies(sl, JsonDumpSource(amb_dump), now=NOW, llm=True)
+finally:
+    tracker._llm_classify = real_llm
+tracker.track_replies(sl, JsonDumpSource(amb_dump), now=NOW, rebuild=True)
+sl.expire_all()
+check("rebuild keeps an earlier LLM verdict for a mail the rules are still unsure about",
+      reply(sl, "a1").classifier == "llm" and reply(sl, "a1").category == "interview")
+
+# --- brand words in the searches
+check("short and common single words are never bare from: terms",
+      not any(is_safe_brand(w) for w in ("one", "data", "meta", "apple", "amazon", "visa", "delta", "target",
+                                          "square", "block", "scale", "notion", "open", "true", "aba")))
+check("a specific brand, a tenant and a multi-word brand are searchable",
+      all(is_safe_brand(w) for w in ("treyco", "northwind", "harbor point")) and not is_safe_brand("open data"))
+common_rows = [JobModel(company_name=c, job_title="Engineer", job_url="https://example.com/x", applied=True,
+                        module4_submitted_at=T0, first_seen_at=T0, last_seen_at=T0)
+               for c in ("Apple", "Data Labs", "Block Inc", "One", "Meta", "Harbor Point", "Open Data Systems",
+                         "Treyco", "Zq")]
+bq = build_queries(common_rows, datetime(2026, 8, 1))
+brand_part = " ".join(bq[1:])
+check("a company called Apple/Data/Block/One/Meta/Zq adds no from: term, the safe ones do",
+      len(bq) == 2 and 'from:("harbor point" OR treyco)' in brand_part, brand_part)
+check("the shared query still covers those companies through the ATS/application clauses",
+      "greenhouse.io" in bq[0] and '"your application"' in bq[0])
+
+# --- run-report wiring (build_report -> replies)
+run_log = TMP / "run_x.log"
+run_log.write_text("[2026-09-01 10:00:00] === pipeline starting ===\n[2026-09-01 10:30:00] === run complete ===\n")
+sess = database.get_session()
+rep_ = rr.build_report(sess, run_log, verdicts_path=TMP / "none.jsonl", update_ledger=False)
+check("build_report fills the 'replies' section from the database",
+      isinstance(rep_.replies, dict) and rep_.replies["applied"] == 8, str(rep_.replies))
+check("  ... the JSON report carries it and the text report prints the line",
+      rep_.to_json()["replies"]["applied"] == 8 and "replies: applied 8 -> heard back 4" in rr.render_text(rep_))
 sess.close()
 
 passed = sum(1 for _l, ok, _n in results if ok)

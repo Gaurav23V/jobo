@@ -75,8 +75,9 @@ def reply_funnel(
     ids = {r.id for r in rows}
 
     ever: dict[int, set[str]] = {}
+    # Confident rows only, the same ones that decide a job's outcome.
     for jid, cat in session.query(JobReplyModel.job_id, JobReplyModel.category).filter(
-        JobReplyModel.job_id.isnot(None)
+        JobReplyModel.job_id.isnot(None), JobReplyModel.needs_review == 0
     ):
         if jid in ids:
             ever.setdefault(jid, set()).add(cat)
@@ -113,12 +114,14 @@ def reply_schema_ready(session: Session) -> bool:
     return REPLY_COLUMNS <= {c["name"] for c in insp.get_columns("jobs")}
 
 
-def safe_reply_funnel(session: Session, since: datetime | None = None) -> ReplyFunnel | None:
+def safe_reply_funnel(
+    session: Session, since: datetime | None = None, *, no_reply_weeks: int | None = None
+) -> ReplyFunnel | None:
     """reply_funnel, or None when the columns/table are missing (old database)."""
     try:
         if not reply_schema_ready(session):
             return None
-        return reply_funnel(session, since)
+        return reply_funnel(session, since, no_reply_weeks=no_reply_weeks)
     except SQLAlchemyError:
         return None
 

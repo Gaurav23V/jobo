@@ -277,7 +277,105 @@ expect(
     "Treyco <jobs@treyco.example.com>", "other", "low",
 )
 
-print("\n5. Contract")
+print("\n5. Interview date changes are not rejections")
+expect(
+    "'Unfortunately we need to reschedule your interview for the ... role' -> interview",
+    "Update on your interview",
+    "Unfortunately we need to reschedule your interview for the Backend Engineer role. "
+    "Please pick a new time: https://calendly.com/example-recruiter/30min",
+    GH, "interview", "high",
+)
+expect(
+    "reschedule without a link is still about an interview that is on",
+    "Interview time change",
+    "Unfortunately we need to reschedule your interview for the Backend Engineer role. We will "
+    "send a new invite shortly.",
+    GH, "interview", "high",
+)
+expect(
+    "'postponed' interview -> interview",
+    "Your interview",
+    "Unfortunately your interview with the platform team has been postponed.",
+    GH, "interview", "high",
+)
+expect(
+    "cancelled interview with no new time -> other, low (needs a look; no rejection phrase)",
+    "Your interview",
+    "Unfortunately we have to cancel your interview for the Backend Engineer role.",
+    GH, "other", "low",
+)
+expect(
+    "cancelled interview AND a real rejection phrase -> rejected",
+    "Your interview",
+    "We are cancelling your interview. We have decided to pursue other candidates for the role.",
+    GH, "rejected", "high",
+)
+expect(
+    "'unfortunately' next to 'role' alone is not a rejection (weak, low)",
+    "A note about the role",
+    "Unfortunately, the Backend Engineer role page has moved. Here is the new link.",
+    "Treyco <jobs@treyco.example.com>", "rejected", "low",
+)
+expect(
+    "'position' alone is not rejection context either",
+    "Update",
+    "Unfortunately the position description in our last mail had a typo.",
+    "Treyco <jobs@treyco.example.com>", "rejected", "low",
+)
+
+print("\n6. A closed role is a dead application")
+expect(
+    "'no longer moving forward with hiring for this position' -> rejected",
+    "Update on your application",
+    "We are no longer moving forward with hiring for this position.",
+    GH, "rejected", "high",
+)
+expect("'position has been closed' -> rejected", "Your application",
+       "Thank you for applying. The position has been closed.", GH, "rejected", "high")
+expect("'role has been cancelled' -> rejected", "Your application",
+       "The role has been cancelled.", GH, "rejected", "high")
+expect("'position has been put on hold' -> rejected", "Your application",
+       "We have put the position on hold.", GH, "rejected", "high")
+expect("'we are no longer hiring for this role' -> rejected", "Your application",
+       "We are no longer hiring for this role.", GH, "rejected", "high")
+
+print("\n7. Offer wording must be an offer to the candidate")
+expect(
+    "recruitment-fraud warning is not an offer",
+    "Stay safe while job hunting",
+    "Beware of recruitment fraud. Treyco will only email you an offer letter from an "
+    "@treyco.example.com address. Scammers impersonate our recruiters and send you a fake job "
+    "offer. Any offer, if made, will be sent in writing.",
+    "Treyco <jobs@treyco.example.com>", "other", None,
+)
+expect(
+    "an application confirmation with a fraud footer stays a confirmation",
+    "Thank you for applying to Treyco",
+    "We have received your application.\n\nNotice: scammers impersonate recruiters and send a "
+    "fake job offer. We never ask for money. A job offer from us comes only from our careers domain.",
+    GH, "received", "high",
+)
+expect(
+    "a real offer next to a fraud warning is still an offer",
+    "Your offer letter from Treyco",
+    "We are delighted to offer you the position of Backend Engineer. Offer letter attached.\n\n"
+    "Beware of fraud: we will only contact you from an @treyco.example.com address.",
+    "Treyco People <people@treyco.example.com>", "offer", "high",
+)
+expect(
+    "career advice about offers is not an offer",
+    "How to negotiate your job offer",
+    "Tips for candidates: how to compare a job offer and negotiate your salary.",
+    "Northwind <news@northwind.example.com>", "other", None,
+)
+expect(
+    "an offer sentence that is not addressed to the candidate is not an offer",
+    "About hiring at Northwind",
+    "Our job offer process takes about a week and starts after the last interview round.",
+    "Northwind <hello@northwind.example.com>", "interview", "low",
+)
+
+print("\n8. Contract")
 got = classify("Thank you for applying", "x", GH)
 check("categories are exactly the six", set(CATEGORIES) == {
     "received", "rejected", "interview", "assessment", "offer", "other"})
