@@ -47,6 +47,7 @@ from module4 import (
     prompts,
     query,
     routing,
+    sent_park,
     submission_audit,
     upload_names,
 )
@@ -309,6 +310,9 @@ class Module4Result:
     # (module4/address_wall.py): kept in the queue, no attempt charged,
     # skipped by later runs until G's answer is in the facts.
     address_parked: int = 0
+    # A job cut off by a model quota error after the agent had acted on the page
+    # (module4/sent_park.py): parked, no attempt charged, not replayed without a person.
+    sent_parked: int = 0
     # Mailto-only postings (module4/email_apply.py): applications sent by
     # email (also counted in `submitted`), and drafts parked for the
     # candidate to read first (no attempt charged).
@@ -1287,6 +1291,20 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         except Exception as e:
             outcome = agent_driver.ApplyOutcome(status="stuck", detail=str(e)[:200])
 
+        # The model ran out of usage AFTER the agent had acted (clicked, pressed a key,
+        # used the slider or an upload): the application may already be out. Park the job
+        # before anything else decides its fate, so no later run sends it a second time.
+        # The outcome is still an uncharged infrastructure failure below (and still stops
+        # the stage when both models are out).
+        if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
+            persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
+            result.sent_parked += 1
+            result.details.append(
+                f"job_id={jid}: PARKED, the model ran out of usage after the agent had acted; "
+                "it may already have been sent (attempt not counted): check the employer's confirmation, "
+                "then re-run with --job-id")
+            logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
+
         # The read-only feed probe for an agent-reported LinkedIn sign-out
         # (not on a form worker, whose browser is never signed in).
         signout_confirmed = None
@@ -1633,7 +1651,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
     logger.info(
         "Apply stage totals: attempted=%d SUBMITTED=%d closed=%d already_applied=%d "
         "failed=%d dropped=%d (not retryable=%d) paused=%d google_signin_parked=%d "
-        "captcha_parked=%d address_parked=%d circuit_broken=%d preflight_closed=%d",
+        "captcha_parked=%d address_parked=%d sent_parked=%d circuit_broken=%d preflight_closed=%d",
         result.attempted,
         result.submitted,
         result.closed,
@@ -1645,6 +1663,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         result.google_signin_parked,
         result.captcha_parked,
         result.address_parked,
+        result.sent_parked,
         result.circuit_broken,
         result.preflight_closed,
     )

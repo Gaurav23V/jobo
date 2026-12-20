@@ -27,14 +27,18 @@ Models
   JOBO_APPLY_MODEL           default claude-agent/sonnet (the Claude subscription)
   JOBO_APPLY_FALLBACK_MODEL  default opencode-go/deepseek-v4.1-flash
   A `provider.quota` error is the model account being out of usage, not the job's
-  fault: the job is not charged. On the primary model it writes
-  data/claude_blocked_until (later jobs start on the fallback until it passes) and
-  the job is re-run on the fallback unless the tool server recorded a submit-like
-  click (a half-sent application must not be sent twice). A quota error on the
-  fallback too ends with the "hit your usage limit" wording runner._is_usage_limit
-  reads, so the existing stop path ends the stage. `provider.rate-limit` makes
-  opencode retry forever; the deadline ends it as an infrastructure failure
-  ("agent produced no verdict"), also not charged.
+  fault: the job is not charged. It writes data/claude_blocked_until (per model; later
+  jobs skip a blocked model while it lasts) and the job is re-run on the fallback ONLY
+  if the primary model did nothing that could have sent the application: no click,
+  no key press, no slider or upload, no key or mouse press sent by set_field's widget
+  driver (the tool server counts these, see tool_server.ACTION_TOOLS). Typing alone does
+  not count. A job that did act is never replayed; it is parked as
+  `may_have_been_sent:` (module4/sent_park.py) for a human to check, uncharged. A quota
+  error on the fallback too ends with the "hit your usage limit" wording
+  runner._is_usage_limit reads, so the existing stop path ends the stage (the job is
+  parked first if the fallback had acted). `provider.rate-limit` makes opencode retry
+  forever; the deadline ends it as an infrastructure failure ("agent produced no
+  verdict"), also not charged.
 """
 
 from __future__ import annotations
@@ -68,6 +72,7 @@ DEFAULT_BLOCK_SEC = 3600
 # After the verdict file appears the process should exit on its own; this much
 # longer, then the group is killed so no run lingers on a final chat message.
 FINISH_GRACE_SEC = 20
+SERVER_TERM_GRACE_SEC = 2
 KILL_GRACE_SEC = 3
 QUOTA_ERROR = "provider.quota"
 RATE_LIMIT_ERROR = "provider.rate-limit"
@@ -107,51 +112,83 @@ def event_log_dir() -> Path:
     return Path(raw) if raw else REPO / "data" / "logs" / "opencode"
 
 
-# --- the primary model's "blocked until" file -----------------------------------
+# --- the "blocked until" file (data/claude_blocked_until, keyed by model) ------------------
 
 
-def blocked_until(now: datetime | None = None) -> datetime | None:
-    """When the primary model may be tried again, or None when it is not blocked."""
+def _read_blocked() -> dict:
     try:
         data = json.loads((state_dir() / BLOCKED_FILE).read_text(encoding="utf-8"))
-        until = datetime.fromisoformat(str(data["until"]))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
+        return {}
+    models = data.get("models") if isinstance(data, dict) else None
+    return models if isinstance(models, dict) else {}
+
+
+def blocked_until(model: str | None = None, now: datetime | None = None) -> datetime | None:
+    """When `model` (default: the primary) may be tried again, or None when it is not blocked."""
+    entry = _read_blocked().get(model or primary_model())
+    try:
+        until = datetime.fromisoformat(str((entry or {})["until"]))
+    except (KeyError, ValueError, TypeError):
         return None
     if until.tzinfo is None:
         until = until.replace(tzinfo=timezone.utc)
     return until if until > (now or datetime.now(timezone.utc)) else None
 
 
-def block_primary(model: str, reason: str, *, seconds: int | None = None) -> datetime:
-    sec = seconds if seconds is not None else int(os.environ.get("JOBO_CLAUDE_BLOCK_SEC", "") or DEFAULT_BLOCK_SEC)
+def block_seconds() -> int:
+    """JOBO_CLAUDE_BLOCK_SEC, or the default (logged) when it is not a positive number.
+    A typo in a setting must never crash the job that just hit a quota error."""
+    raw = os.environ.get("JOBO_CLAUDE_BLOCK_SEC", "").strip()
+    if not raw:
+        return DEFAULT_BLOCK_SEC
+    try:
+        value = int(float(raw))
+        if value <= 0:
+            raise ValueError(raw)
+        return value
+    except (ValueError, OverflowError):
+        logger.warning("JOBO_CLAUDE_BLOCK_SEC=%r is not a positive number of seconds; using %d.", raw, DEFAULT_BLOCK_SEC)
+        return DEFAULT_BLOCK_SEC
+
+
+def block_model(model: str, reason: str, *, seconds: int | None = None) -> datetime:
+    sec = seconds if seconds is not None else block_seconds()
     until = datetime.now(timezone.utc) + timedelta(seconds=max(60, sec))
+    models = {m: e for m, e in _read_blocked().items() if blocked_until(m)}
+    models[model] = {"until": until.isoformat(), "reason": reason[:300],
+                     "written_at": datetime.now(timezone.utc).isoformat()}
     try:
         path = state_dir() / BLOCKED_FILE
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"until": until.isoformat(), "model": model, "reason": reason[:300],
-                                    "written_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"models": models}), encoding="utf-8")
+        os.replace(tmp, path)
     except OSError as e:
         logger.warning("Could not write %s: %s", BLOCKED_FILE, e)
     return until
 
 
 def choose_model(now: datetime | None = None) -> str:
-    """The model the next job starts on: the primary one, unless it is blocked."""
+    """The model the next job starts on: the primary one, unless it is blocked. When both
+    are blocked, whichever comes back first (the job then stops the stage cheaply)."""
     primary, fallback = primary_model(), fallback_model()
-    if primary != fallback and blocked_until(now):
-        return fallback
-    return primary
+    p_until = blocked_until(primary, now)
+    if primary == fallback or not p_until:
+        return primary
+    f_until = blocked_until(fallback, now)
+    return primary if f_until and f_until > p_until else fallback
 
 
-def should_rerun_on_fallback(*, model: str, quota_hit: bool, submit_like_clicks: int,
+def should_rerun_on_fallback(*, model: str, quota_hit: bool, actions: int,
                              time_left: float, steps_left: int) -> bool:
     """After a quota error: run the same job again on the fallback model?
 
-    Only from the primary model, only when the tool server recorded no
-    submit-like click (a job that may have been sent is never replayed), and only
-    with budget left."""
+    Only from the primary model, only when the tool server counted no action at all
+    (clicks, key presses, slider, upload, keys sent by set_field: anything that could
+    have sent the application), and only with budget left."""
     return (quota_hit and model == primary_model() and model != fallback_model()
-            and submit_like_clicks == 0 and time_left > 30 and steps_left > 0)
+            and actions == 0 and time_left > 30 and steps_left > 0)
 
 
 # --- the per-job opencode config --------------------------------------------------
@@ -175,7 +212,7 @@ def build_config(*, tool_env: dict[str, str], command: list[str] | None = None) 
 
 def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path: str | None,
                      result_path: Path, state_path: Path, log_path: Path, guard_file: str,
-                     source_url: str, company: str) -> dict[str, str]:
+                     source_url: str, company: str, stop_path: Path | None = None) -> dict[str, str]:
     env = {
         "JOBO_TOOL_CDP_URL": cdp_url, "JOBO_TOOL_JOB_ID": str(int(job_id)),
         "JOBO_TOOL_RESUME": resume_path or "", "JOBO_TOOL_RESULT": str(result_path),
@@ -185,6 +222,8 @@ def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path:
     }
     if cover_path:
         env["JOBO_TOOL_COVER"] = cover_path
+    if stop_path:
+        env["JOBO_TOOL_STOP"] = str(stop_path)
     # Settings the tool server must see exactly as the driver does.
     for name in ("JOBO_PERSONAL_DIR", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS"):
         if os.environ.get(name, "").strip():
@@ -242,6 +281,10 @@ class OpenCodeProcess:
             return None
 
     def kill_group(self) -> None:
+        """Kill `opencode run` and whatever shares its process group. That is NOT the whole
+        tree: opencode starts `opencode serve --stdio` in a session of its own, and that
+        starts the MCP tool server in another, so none of them is in this group. The tool
+        server is stopped separately (kill_tool_server) and by the stop file."""
         try:
             os.killpg(self.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -253,7 +296,6 @@ class OpenCodeProcess:
                 os.killpg(self.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        # Any child that outlived its leader (the MCP server) goes with the group.
         try:
             os.killpg(self.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -265,6 +307,61 @@ class OpenCodeProcess:
         except subprocess.TimeoutExpired:
             self.kill_group()
         self._err.close()
+
+
+def _ps_command(pid: int) -> tuple[int, str]:
+    """(parent pid, command line) of a process, or (0, "") when it is gone."""
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(int(pid))], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0, ""
+    ppid, _, command = out.partition(" ")
+    return (int(ppid), command.strip()) if ppid.isdigit() else (0, "")
+
+
+def kill_tool_server(pid: int | None) -> bool:
+    """Stop the job's tool server (and the `opencode serve --stdio` that started it).
+
+    Only a process whose command line is jobo's tool_server.py is touched: the pid comes
+    from a file a model could not write, but a recycled pid must never be killed."""
+    if not pid or int(pid) <= 1:
+        return False
+    ppid, command = _ps_command(int(pid))
+    if "tool_server.py" not in command:
+        return False
+    targets = [int(pid)]
+    parent_cmd = _ps_command(ppid)[1] if ppid > 1 else ""
+    if "opencode" in parent_cmd and "serve" in parent_cmd:
+        targets.append(ppid)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive = []
+        for t in targets:
+            try:
+                os.kill(t, sig)
+                alive.append(t)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if not alive:
+            break
+        deadline = time.monotonic() + SERVER_TERM_GRACE_SEC
+        while time.monotonic() < deadline and any(_pid_alive(t) for t in alive):
+            time.sleep(0.05)
+        targets = [t for t in alive if _pid_alive(t)]
+        if not targets:
+            break
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie answers kill(0) until its parent reaps it
+    return bool(_ps_command(pid)[1]) and "<defunct>" not in _ps_command(pid)[1]
 
 
 def spawn(cmd: list[str], env: dict[str, str], cwd: Path, stderr_path: Path) -> OpenCodeProcess:
@@ -295,6 +392,11 @@ class RunReport:
     @property
     def quota_hit(self) -> bool:
         return self.error_type == QUOTA_ERROR
+
+    @property
+    def actions(self) -> int:
+        """How many things the tool server did that could have sent the application."""
+        return int((self.state or {}).get("action_total") or 0)
 
 
 def _read_json(path: Path) -> dict | None:
@@ -343,12 +445,13 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
     cwd.mkdir(exist_ok=True)
     config_dir.mkdir(exist_ok=True)
     result_path, state_path = work_dir / f"{tag}.result.json", work_dir / f"{tag}.state.json"
-    for stale in (result_path, state_path):
+    stop_path = work_dir / f"{tag}.stop"
+    for stale in (result_path, state_path, stop_path):
         stale.unlink(missing_ok=True)
     tool_env = tool_environment(
         cdp_url=cdp_url, job_id=job_id, resume_path=resume_path, cover_path=cover_path,
         result_path=result_path, state_path=state_path, log_path=work_dir / f"{tag}.tools.log",
-        guard_file=guard_file, source_url=source_url, company=company)
+        guard_file=guard_file, source_url=source_url, company=company, stop_path=stop_path)
     config = build_config(tool_env=tool_env)
     events_dir = event_log_dir()
     events_dir.mkdir(parents=True, exist_ok=True)
@@ -380,11 +483,14 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                 if line is _EOF:
                     report.ended = "finished" if finish_seen_at is not None else "eof"
                     break
-                log.write(line if line.endswith("\n") else line + "\n")
                 try:
                     event = json.loads(line)
                 except ValueError:
+                    log.write(submission_audit.scrub_passwords(line.rstrip("\n")) + "\n")
                     continue
+                # The model's own tool arguments land in this file: scrub the parsed values
+                # (a password with a quote or backslash no longer matches once JSON-escaped).
+                log.write(json.dumps(submission_audit.scrub_obj(event), ensure_ascii=False) + "\n")
                 if isinstance(event, dict):
                     apply_event(report, event)
                     if event.get("type") == "step_finish" and report.steps >= step_limit + extra_steps \
@@ -396,9 +502,17 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                         report.ended = "eof"
                         break
     finally:
+        # Stop file first: the tool server refuses every call from now on, even if it
+        # outlives the kills below (it is not in opencode run's process group).
+        try:
+            stop_path.write_text("stop", encoding="utf-8")
+        except OSError:
+            pass
         if report.ended in ("deadline", "step_budget", "finished") or finish_seen_at is not None:
             proc.kill_group()
         proc.close()
+        pid = (_read_json(state_path) or {}).get("pid")
+        kill_tool_server(pid if isinstance(pid, int) else None)
     report.result = _read_json(result_path)
     report.state = _read_json(state_path) or {}
     try:  # keep the tool server's call log next to the event log (the work dir is deleted)
@@ -413,6 +527,11 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
 
 
 # --- verdict -----------------------------------------------------------------------
+
+
+def _action_summary(state: dict) -> str:
+    acts = (state or {}).get("actions") or {}
+    return ", ".join(f"{k.replace('_', ' ')} x{v}" for k, v in sorted(acts.items()) if v > 0) or "acted"
 
 
 def _model_note(report: RunReport, quota_from: str = "") -> str:
@@ -569,25 +688,29 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
             if report.result or not report.quota_hit:
                 break
             # Out of quota. Never the job's fault.
-            if model == primary_model():
-                until = block_primary(model, report.error_message)
-                logger.warning("[%s] %s is out of quota; blocked until %s.", job_id, model, until.isoformat())
-            clicks = int((report.state or {}).get("submit_like_clicks") or 0)
-            if should_rerun_on_fallback(model=model, quota_hit=True, submit_like_clicks=clicks,
+            until = block_model(model, report.error_message)
+            logger.warning("[%s] %s is out of quota; blocked until %s.", job_id, model, until.isoformat())
+            if should_rerun_on_fallback(model=model, quota_hit=True, actions=report.actions,
                                         time_left=deadline - time.monotonic(),
                                         steps_left=base_budget - steps_used):
                 quota_from, model = model, fallback_model()
                 continue
-            if model == primary_model() and model != fallback_model() and clicks:
+            if report.actions and model == primary_model() and model != fallback_model():
                 outcome = agent_driver.ApplyOutcome(
                     "stuck", "agent produced no verdict; model provider quota reached on "
-                             f"{model} after a submit-like click, so the job was not re-run on the "
-                             "fallback model (it may already have been sent)" + _model_note(report))
+                             f"{model} after the agent had acted on the page ({_action_summary(report.state)}), "
+                             "so the job was not re-run on the fallback model (it may already have been "
+                             "sent)" + _model_note(report))
                 outcome.model = model
+                outcome.may_have_been_sent = True
                 return outcome
             break
         outcome = outcome_from_report(report, base_budget=base_budget, timeout_sec=timeout_sec,
                                       quota_from=quota_from if report.model != quota_from else "")
+        if report.quota_hit and not report.result and report.actions:
+            # The model that ran out had already acted on the page (the fallback after a
+            # clean primary, or a run that started on the fallback): a human decides.
+            outcome.may_have_been_sent = True
         if outcome.status != "submitted":
             agent_driver._dump_debug_transcript(job_id, json.dumps(
                 {"detail": outcome.detail, "events": report.events_path, "stderr": report.stderr_tail,

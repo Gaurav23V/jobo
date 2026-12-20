@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import address_wall, application_caps, blockers, captcha_walls, circuit_breaker, constants, preflight, query, routing
+from module4 import address_wall, application_caps, blockers, captcha_walls, circuit_breaker, constants, preflight, query, routing, sent_park
 from policy import employer_blocklist, paused_sites
 
 WORKER_LINKEDIN_ROUTES = "linkedin worker (routes the listing)"
@@ -75,6 +75,8 @@ def _filtered_reason(job: JobModel) -> str:
         return "parked: form requires a street address / postal code (needs G)"
     if application_caps.is_parked(job.module4_last_status):
         return "parked while the site's application cap cools down"
+    if sent_park.is_parked(job.module4_last_status):
+        return "parked: may already have been sent (check the employer's confirmation, then --job-id/--force)"
     return "filtered by the apply queue"
 
 

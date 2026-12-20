@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import address_wall, application_caps, captcha_walls, email_apply, persist
+from module4 import address_wall, application_caps, captcha_walls, email_apply, persist, sent_park
 from policy import employer_blocklist, paused_sites
 
 
@@ -73,6 +73,9 @@ def list_jobs_to_apply(
             # A required street address / postal code (address_wall.py).
             and not address_wall.is_parked(r.module4_last_status)
             and not application_caps.is_parked(r.module4_last_status)
+            # Cut off by a model quota error after the agent had acted: it may already
+            # have been sent, so it is not replayed without a person (sent_park.py).
+            and not sent_park.is_parked(r.module4_last_status)
             # A parked email draft waits for draft mode to end (email_apply.py).
             and not (email_apply.is_parked(r.module4_last_status) and email_apply.mode() != "send")
         ]

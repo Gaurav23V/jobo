@@ -425,6 +425,11 @@ def apply(
                 f"  Address required:   {result.address_parked} "
                 "(module4/address_wall.py; parked for G, no attempt charged)"
             )
+        if result.sent_parked:
+            click.echo(
+                f"  May have been sent: {result.sent_parked} "
+                "(module4/sent_park.py; model quota ran out mid-job, parked, check then --job-id)"
+            )
         if result.emailed or result.email_drafted:
             click.echo(
                 f"  By email:           {result.emailed} sent, {result.email_drafted} "

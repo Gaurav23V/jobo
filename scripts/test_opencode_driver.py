@@ -42,8 +42,16 @@ os.environ["JOBO_OPENCODE_EVENT_DIR"] = str(TMP / "events")
 for _var in ("JOBO_APPLY_MODEL", "JOBO_APPLY_FALLBACK_MODEL", "JOBO_APPLY_RUNNER", "JOBO_APPLY_MAX_TURNS"):
     os.environ.pop(_var, None)
 
-from module4 import agent_driver, opencode_driver as od, prompts_tools, runner  # noqa: E402
+from module4 import agent_driver, browser_session, opencode_driver as od, prompts_tools, runner  # noqa: E402
 from policy import personal  # noqa: E402
+
+def _never_launch_a_browser(*args, **kwargs):
+    raise AssertionError("tests must never launch or recover the production browser (port 9333)")
+
+
+# form_filler._ensure_browser would otherwise "recover" an unreachable CDP URL by starting Chrome on
+# the production port with the default profile ($HOME/jobo-linkedin-profile).
+browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 FIXTURES = REPO / "scripts" / "fixtures" / "opencode_events"
 PRIMARY, FALLBACK = od.DEFAULT_MODEL, od.DEFAULT_FALLBACK_MODEL
@@ -100,7 +108,8 @@ class FakeProcess:
         self.killed = True
 
     def close(self):
-        pass
+        # the driver writes the stop file BEFORE it kills or closes anything
+        self.stop_file_at_close = self.result_path.with_name(self.result_path.name.replace(".result.json", ".stop")).exists()
 
 
 class Spawner:
@@ -126,8 +135,16 @@ class Spawner:
 
 FINISH_OK = {"status": "submitted", "detail": "Submitted; the page said Application submitted.",
              "fields_filled": {"Full name": "Alex Example"}, "mailto": ""}
-STATE_OK = {"submit_like_clicks": 1, "captcha": {"active": False}, "extra_steps": 0, "extra_sec": 0,
+STATE_OK = {"submit_like_clicks": 1, "actions": {"click_button": 1}, "action_total": 1,
+            "captcha": {"active": False}, "extra_steps": 0, "extra_sec": 0,
             "resume": {"upload_name": "x.pdf", "uploads_ok": 1}}
+NO_ACTIONS = {"submit_like_clicks": 0, "actions": {}, "action_total": 0, "captcha": {"active": False},
+              "extra_steps": 0, "extra_sec": 0}
+
+
+def acted(**counts):
+    """A tool-server state file after the model did these things."""
+    return dict(NO_ACTIONS, actions=dict(counts), action_total=sum(counts.values()))
 
 
 def finish_index(lines) -> int:
@@ -314,51 +331,80 @@ def test_quota_and_fallback():
     ok_run = {"lines": normal, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(normal)}
 
     unblock()
-    spawner = Spawner({"lines": quota}, ok_run)
+    spawner = Spawner({"lines": quota, "state": NO_ACTIONS}, ok_run)
     out = run_job(spawner, job_id=88030)
     check("quota on the primary re-runs the same job on the fallback", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
     check("the fallback's verdict is the job's outcome", out.status == "submitted" and out.model == FALLBACK, str(out))
     check("the detail says which model ran and why", f"[model: {FALLBACK}; {PRIMARY} was out of quota" in out.detail, out.detail)
+    check("a clean re-run is not parked", not out.may_have_been_sent)
     blocked = od.blocked_until()
     check("claude_blocked_until was written, in the future", blocked is not None and blocked > datetime.now(timezone.utc))
     data = json.loads((Path(os.environ["JOBO_OPENCODE_STATE_DIR"]) / od.BLOCKED_FILE).read_text())
-    check("... naming the model and the reason", data["model"] == PRIMARY and "quota" in data["reason"].lower(), str(data))
+    entry = data["models"][PRIMARY]
+    check("... keyed by model, with the reason", "quota" in entry["reason"].lower(), str(data))
+    check("... and the fallback is not blocked", od.blocked_until(FALLBACK) is None)
 
     spawner = Spawner(ok_run)
     out = run_job(spawner, job_id=88031)
     check("while blocked, the next job starts directly on the fallback", spawner.models == [FALLBACK], str(spawner.models))
     check("... and says so", out.model == FALLBACK and PRIMARY in out.detail, out.detail)
 
+    # B1: anything the model did that could have sent the application forbids the re-run.
+    cases = {
+        "click on Next/Confirm/Done/Review/Complete": acted(click=1),
+        "click_button (Confirm / Done / Complete)": acted(click_button=1),
+        "click_button 'Submit application'": dict(acted(click_button=1), submit_like_clicks=1),
+        "Enter pressed before anything was typed": acted(press_key=1),
+        "Space pressed on a focused submit button": acted(press_key=1),
+        "slider solved": acted(solve_slider=1),
+        "file uploaded": acted(upload_file=1),
+        "a key sent by set_field's widget driver": acted(helper_key=2),
+        "a mouse press sent by set_field's widget driver": acted(helper_mouse=1),
+    }
+    for n, (what, state) in enumerate(cases.items()):
+        unblock()
+        spawner = Spawner({"lines": quota, "state": state}, ok_run)
+        out = run_job(spawner, job_id=88040 + n)
+        check(f"quota after {what}: NOT re-run on the fallback", spawner.models == [PRIMARY], str(spawner.models))
+        check("... flagged may_have_been_sent, uncharged infra outcome, not a stage stop",
+              out.may_have_been_sent and runner._is_infra_failure(out.detail) and not runner._is_usage_limit(out.detail)
+              and "may already have been sent" in out.detail, out.detail)
+        check("... and the primary is still blocked for later jobs", od.blocked_until() is not None)
     unblock()
-    clicked = dict(STATE_OK, submit_like_clicks=1)
-    spawner = Spawner({"lines": quota, "state": clicked}, ok_run)
-    out = run_job(spawner, job_id=88032)
-    check("quota after a submit-like click: NOT re-run on the fallback", spawner.models == [PRIMARY], str(spawner.models))
-    check("... uncharged infra outcome that names the reason",
-          runner._is_infra_failure(out.detail) and "submit-like click" in out.detail and not runner._is_usage_limit(out.detail), out.detail)
-    check("... but the primary is still blocked for later jobs", od.blocked_until() is not None)
+    spawner = Spawner({"lines": quota, "state": acted(type_text=0)}, ok_run)
+    run_job(spawner, job_id=88060)
+    check("plain typing alone does not forbid the re-run (zero actions)", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
 
+    # S1: the fallback acted and then ran out too: stop the stage, but park this job first.
     unblock()
-    spawner = Spawner({"lines": quota}, {"lines": quota})
-    out = run_job(spawner, job_id=88033)
+    spawner = Spawner({"lines": quota, "state": NO_ACTIONS}, {"lines": quota, "state": acted(click_button=1)})
+    out = run_job(spawner, job_id=88061)
     check("quota on the fallback too: both were tried", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
     check("... the outcome stops the stage through the existing usage-limit path",
           runner._is_usage_limit(out.detail) and runner._is_infra_failure(out.detail), out.detail)
+    check("... and the fallback had acted, so the job is flagged for parking", out.may_have_been_sent, out.detail)
+    check("... the fallback's block is recorded too", od.blocked_until(FALLBACK) is not None)
 
     unblock()
-    spawner = Spawner({"lines": quota})
-    out = run_job(spawner, job_id=88034, JOBO_APPLY_MODEL=FALLBACK)
-    check("with the fallback as the only model there is no second run", spawner.models == [FALLBACK] and runner._is_usage_limit(out.detail),
-          out.detail)
+    spawner = Spawner({"lines": quota, "state": NO_ACTIONS}, {"lines": quota, "state": NO_ACTIONS})
+    out = run_job(spawner, job_id=88062)
+    check("both out of quota with nothing done: stop the stage, nothing to park",
+          runner._is_usage_limit(out.detail) and not out.may_have_been_sent, out.detail)
+
+    unblock()
+    spawner = Spawner({"lines": quota, "state": acted(click=1)})
+    out = run_job(spawner, job_id=88063, JOBO_APPLY_MODEL=FALLBACK)
+    check("with the fallback as the only model there is no second run, and it is parked after acting",
+          spawner.models == [FALLBACK] and runner._is_usage_limit(out.detail) and out.may_have_been_sent, out.detail)
     unblock()
 
 
 def test_fallback_decision():
-    print("\n[7] should_rerun_on_fallback")
+    print("\n[7] should_rerun_on_fallback, choose_model, block file")
     f = od.should_rerun_on_fallback
-    base = dict(model=PRIMARY, quota_hit=True, submit_like_clicks=0, time_left=300, steps_left=50)
-    check("primary + quota + no submit-like click -> re-run", f(**base))
-    check("a submit-like click forbids the re-run", not f(**{**base, "submit_like_clicks": 1}))
+    base = dict(model=PRIMARY, quota_hit=True, actions=0, time_left=300, steps_left=50)
+    check("primary + quota + no action -> re-run", f(**base))
+    check("any counted action forbids the re-run", not f(**{**base, "actions": 1}))
     check("no quota error -> no re-run", not f(**{**base, "quota_hit": False}))
     check("the fallback model itself is never re-run", not f(**{**base, "model": FALLBACK}))
     check("no time left -> no re-run", not f(**{**base, "time_left": 5}))
@@ -367,12 +413,28 @@ def test_fallback_decision():
         check("primary == fallback -> no re-run", not f(**base))
     unblock()
     check("choose_model: primary when nothing is blocked", od.choose_model() == PRIMARY)
-    od.block_primary(PRIMARY, "test", seconds=600)
-    check("choose_model: fallback while blocked", od.choose_model() == FALLBACK)
+    od.block_model(PRIMARY, "test", seconds=600)
+    check("choose_model: fallback while the primary is blocked", od.choose_model() == FALLBACK)
     check("choose_model: primary again once the block passed",
           od.choose_model(datetime.now(timezone.utc) + timedelta(hours=2)) == PRIMARY)
+    od.block_model(FALLBACK, "test", seconds=3600)
+    check("choose_model: both blocked -> the one that comes back first", od.choose_model() == PRIMARY)
+    check("blocking a second model keeps the first", od.blocked_until(PRIMARY) is not None and od.blocked_until(FALLBACK) is not None)
     with patch.dict(os.environ, {"JOBO_APPLY_MODEL": "claude-agent/opus"}):
         check("JOBO_APPLY_MODEL picks the primary", od.primary_model() == "claude-agent/opus")
+    unblock()
+
+    # N2: a bad JOBO_CLAUDE_BLOCK_SEC never crashes the job that hit the quota error
+    for bad in ("soon", "-5", "0", "1e999999", "nan"):
+        with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": bad}):
+            check(f"JOBO_CLAUDE_BLOCK_SEC={bad!r} falls back to the default", od.block_seconds() == od.DEFAULT_BLOCK_SEC)
+    with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": "120"}):
+        check("a good JOBO_CLAUDE_BLOCK_SEC is used", od.block_seconds() == 120)
+    with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": "soon"}):
+        out = run_job(Spawner({"lines": fixture("quota"), "state": NO_ACTIONS},
+                              {"lines": fixture("normal"), "result": FINISH_OK, "state": STATE_OK,
+                               "result_at": finish_index(fixture("normal"))}), job_id=88070)
+        check("a bad value does not crash or charge a quota-hit job", out.status == "submitted")
     unblock()
 
 
@@ -504,11 +566,208 @@ def test_runner_switch():
     session.close()
 
 
-# --- [10] real opencode against a fake provider (skipped without opencode) ------------------------
+# --- [10] parking a job that may have been sent ----------------------------------------------
+
+
+def test_sent_park():
+    print("\n[10] a job cut off after the agent acted is parked: uncharged, skipped by the queue")
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from db.models import Base, JobModel
+    from module4 import budget_guard, preflight, query, sent_park
+    from module4.outcome_taxonomy import classify_outcome
+
+    pdf = TMP / "r3.pdf"
+    pdf.write_bytes(b"%PDF-fake")
+    engine = create_engine(f"sqlite:///{TMP / 'jobs_park.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, autoflush=False)()
+
+    def add(jid, score):
+        session.add(JobModel(
+            id=jid, company_name=f"Co{jid}", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
+            applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
+            module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=score,
+            module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
+            module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
+        session.commit()
+
+    def stage(outcomes: dict):
+        asked = []
+
+        def fake_oc(**kw):
+            jid = kw["job_id"]
+            asked.append(jid)
+            return outcomes[jid]
+
+        with ExitStack() as st:
+            st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "opencode", "JOBO_OPENCODE_BIN": sys.executable}))
+            st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://cdp"))
+            st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://cdp"))
+            st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
+            st.enter_context(patch.object(runner.linkedin_session, "check_session",
+                                          return_value=runner.linkedin_session.SessionState("signed_in", "ok")))
+            st.enter_context(patch.object(runner.google_forms, "page_urls", return_value=[]))
+            st.enter_context(patch.object(runner.preflight, "check_job_open",
+                                          return_value=preflight.PreflightResult(closed=False, reason="open", checked=True)))
+            st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
+            st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
+            st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
+            st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
+            st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
+            st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
+            st.enter_context(patch.object(od, "run_apply_agent", side_effect=fake_oc))
+            result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+        return result, asked
+
+    quota_detail = ("agent produced no verdict; model provider quota reached on claude-agent/sonnet after the agent "
+                    "had acted on the page (click_button x1), so the job was not re-run on the fallback model "
+                    "(it may already have been sent) [model: claude-agent/sonnet]")
+    both_out = ("agent produced no verdict; the model provider says the account is out of quota (hit your usage "
+                "limit) on opencode-go/deepseek-v4.1-flash: usage limit reached [model: opencode-go/deepseek-v4.1-flash]")
+
+    # (a) primary out of quota after acting: parked, the next job still runs
+    add(601, 5)
+    add(602, 4)
+    parked = agent_driver.ApplyOutcome("stuck", quota_detail, model=PRIMARY, may_have_been_sent=True)
+    done = agent_driver.ApplyOutcome("closed", "posting closed", model=FALLBACK)
+    result, asked = stage({601: parked, 602: done})
+    job = session.get(JobModel, 601)
+    check("(a) the job that may have been sent is parked", sent_park.is_parked(job.module4_last_status), str(job.module4_last_status))
+    check("(a) ... the park status carries the detail", "may already have been sent" in (job.module4_last_status or ""))
+    check("(a) ... no attempt was charged", (job.module4_attempts or 0) == 0 and not job.applied)
+    check("(a) ... counted and listed in the run details", result.sent_parked == 1 and any("PARKED" in d and "601" in d for d in result.details))
+    check("(a) ... the stage went on to the next job (primary-only quota is not a stage stop)", asked == [601, 602], str(asked))
+    check("(a) ... it is an 'uncharged' outcome bucket: stuck, never submitted", job.module4_outcome == "stuck" and result.submitted == 0)
+
+    # (b) skipped by the queue; --job-id and --force still reach it
+    ids = lambda **kw: [j.id for j in query.list_jobs_to_apply(session, **kw)]  # noqa: E731
+    session.get(JobModel, 602).should_apply = False  # only 601 is in play
+    session.commit()
+    check("(b) list_jobs_to_apply skips a parked job", 601 not in ids(), str(ids()))
+    check("(b) --job-id reaches it", ids(job_id=601) == [601])
+    check("(b) --force reaches it", 601 in ids(force=True))
+    from module4 import plan
+    check("(b) `jobo plan` says why it is not queued", "may already have been sent" in plan._filtered_reason(job))
+
+    # (c) the fallback acted and ran out too: the stage stops, the job is parked first
+    session.query(JobModel).delete()
+    session.commit()
+    add(611, 5)
+    add(612, 4)
+    both = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK, may_have_been_sent=True)
+    result, asked = stage({611: both, 612: done})
+    job = session.get(JobModel, 611)
+    check("(c) both models out: the stage stopped before the next job", asked == [611] and any("model usage limit" in d for d in result.details),
+          f"{asked} {result.details}")
+    check("(c) ... but the job was parked first", sent_park.is_parked(job.module4_last_status) and (job.module4_attempts or 0) == 0,
+          str(job.module4_last_status))
+    check("(c) ... and the untouched job kept its attempts", (session.get(JobModel, 612).module4_attempts or 0) == 0)
+
+    # (d) both out with nothing done: stop, nothing parked
+    session.query(JobModel).delete()
+    session.commit()
+    add(621, 5)
+    clean = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK)
+    result, asked = stage({621: clean})
+    job = session.get(JobModel, 621)
+    check("(d) both out, nothing done: stage stops and the job is not parked",
+          not sent_park.is_parked(job.module4_last_status) and result.sent_parked == 0 and asked == [621], str(job.module4_last_status))
+    session.close()
+
+
+# --- [11] hardening: the tool server's process, logs and scrubbing -----------------------------
+
+
+def test_driver_hardening():
+    print("\n[11] stop file, tool server kill, scrubbed event log")
+    import subprocess
+
+    # S5: kill_tool_server touches only jobo's tool server, by its pid
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    server = subprocess.Popen(sleeper + ["module4/tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stranger = subprocess.Popen(sleeper, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        check("kill_tool_server stops a process running tool_server.py", od.kill_tool_server(server.pid) is True)
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("... it is gone", server.poll() is not None)
+        check("a pid that is not jobo's tool server is left alone", od.kill_tool_server(stranger.pid) is False and stranger.poll() is None)
+        check("no pid, pid 1 or a dead pid are no-ops",
+              od.kill_tool_server(None) is False and od.kill_tool_server(1) is False and od.kill_tool_server(server.pid) is False)
+    finally:
+        for proc in (server, stranger):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    # the run kills the server named in the state file and writes the stop file first
+    victim = subprocess.Popen(sleeper + ["tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        lines = fixture("normal")
+        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": dict(STATE_OK, pid=victim.pid),
+                           "result_at": finish_index(lines), "hang": True})
+        with patch.object(od, "FINISH_GRACE_SEC", 0.2):
+            run_job(spawner, job_id=88080)
+        try:
+            victim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("the run ended: the tool server from the state file was killed", victim.poll() is not None)
+        check("the stop file existed before the process group was closed", spawner.procs[0].stop_file_at_close)
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+        victim.wait()
+
+    # N1: the event log is scrubbed after parsing (a quote or backslash in the password is escaped in raw JSON)
+    pw = 'Zq"9\\x!Pw'
+    ev = [json.dumps({"type": "tool_use", "part": {"tool": "jobo_type_text", "state": {"input": {"ref": "e1", "text": pw}}}}),
+          json.dumps({"type": "step_finish", "part": {"type": "step-finish"}}), "not json " + pw]
+    with patch.object(od.submission_audit, "_known_passwords", return_value=[pw]):
+        run_job(Spawner({"lines": ev}), job_id=88081)
+    log = next((TMP / "events").glob("job88081_*.events.jsonl")).read_text()
+    check("a password in a model's tool arguments never reaches events.jsonl",
+          pw not in log and json.dumps(pw)[1:-1] not in log and "[redacted]" in log, log[:300])
+    check("... a non-JSON line is scrubbed too", "not json [redacted]" in log, log)
+
+
+def test_doctor():
+    print("\n[12] jobo doctor checks for opencode only when the runner is opencode")
+    from jobo_setup import doctor
+
+    root = TMP / "doctor_root"
+    root.mkdir()
+    home = TMP / "doctor_home"
+    home.mkdir()
+    probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", ollama_tags=lambda host: [], home=lambda: home)
+
+    def names(**env):
+        with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_OPENCODE_BIN": "", **env}):
+            return {c.name: c for c in doctor.run_checks(root, offline=True, probe=probe)}
+
+    check("default runner: no opencode check", "opencode (apply agent)" not in names())
+    got = names(JOBO_APPLY_RUNNER="opencode")
+    check("runner=opencode and no binary: MISSING with a fix",
+          got["opencode (apply agent)"].status == doctor.MISSING and got["opencode (apply agent)"].hint)
+    got = names(JOBO_APPLY_RUNNER="opencode", JOBO_OPENCODE_BIN=sys.executable)
+    check("runner=opencode with JOBO_OPENCODE_BIN: OK", got["opencode (apply agent)"].status == doctor.OK)
+    guess = home / ".opencode" / "bin"
+    guess.mkdir(parents=True)
+    (guess / "opencode").write_text("#!/bin/sh\n")
+    check("runner=opencode with ~/.opencode/bin/opencode: OK",
+          names(JOBO_APPLY_RUNNER="opencode")["opencode (apply agent)"].status == doctor.OK)
+
+
+# --- [13] real opencode against a fake provider (skipped without opencode) ------------------------
 
 
 def test_fake_provider_events():
-    print("\n[10] real opencode + a fake provider: the error events the driver relies on")
+    print("\n[13] real opencode + a fake provider: the error events the driver relies on")
     global SKIP
     binary = od.opencode_binary()
     if not binary:
@@ -580,7 +839,7 @@ def main() -> int:
     try:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
-                   test_runner_switch, test_fake_provider_events):
+                   test_runner_switch, test_sent_park, test_driver_hardening, test_doctor, test_fake_provider_events):
             fn()
     finally:
         agent_driver._JOB = agent_driver._JobContext()
