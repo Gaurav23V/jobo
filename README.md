@@ -134,13 +134,14 @@ opt-in and so far proven only on local test pages.
 - Models: `JOBO_APPLY_MODEL` (default `claude-agent/sonnet`) and
   `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). When a
   model reports it is out of usage, the job is not charged and
-  `data/claude_blocked_until` (per model, `JOBO_CLAUDE_BLOCK_SEC` seconds, default
+  `data/claude_blocked_until` (per model, `JOBO_MODEL_BLOCK_SEC` seconds, default
   an hour) sends the next jobs to the other one. The same job is re-run on the
   fallback only if the first model had done nothing that could send the
   application: no click, key press, slider, upload, or key sent by a field
   setter (typing alone is fine). Otherwise the job is parked as
   `may_have_been_sent:` (skipped by the queue until you check the employer's
-  confirmation and run it with `--job-id`/`--force`). Both models out of usage
+  confirmation and run it with `--job-id`/`--force`; `jobo apply --plan` and
+  `jobo run-report` list it as parked, needing you). Both models out of usage
   stops the stage. Each outcome records which model ran it (audit record and
   detail).
 - No account password is ever given to the model: password inputs are refused
@@ -439,7 +440,7 @@ the wizard sets. The main keys:
 | `JOBO_HERMES_PROFILE` | `jobo` | Hermes profile for the apply agent |
 | `JOBO_APPLY_RUNNER` | `hermes` | `hermes` or `opencode` (see the OpenCode runner above) |
 | `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the OpenCode runner |
-| `JOBO_CLAUDE_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped (OpenCode runner) |
+| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped (OpenCode runner) |
 | `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
 | `JOBO_MAIL_TOOLS` | `0` | `1` offers the emailed-code tool to the OpenCode agent |
 | `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one OpenCode job may make |

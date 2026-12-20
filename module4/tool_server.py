@@ -79,10 +79,10 @@ INPUT_TOOLS = {"click", "type_text", "press_key", "set_field", "upload_file", "c
                "solve_slider", "get_email_code"}
 
 
-# Tools whose call can change what the site has received. The driver re-runs a job on
-# another model after a quota error ONLY when none of these ran, so every one is
-# counted before it acts (a crash mid-action still counts).
-ACTION_TOOLS = ("click", "click_button", "press_key", "solve_slider", "upload_file")
+# Every action that could have changed what the site has received is counted, before it runs, in
+# self.actions (click, click_button, press_key, solve_slider, upload_file, and the keys and mouse presses
+# set_field's helpers send). The driver re-runs a job on another model after a quota error ONLY when
+# the total is zero (module4/opencode_driver.should_rerun_on_fallback).
 
 _ACTIVE: list = []  # the ToolServer whose set_field/upload calls the CDP hook reports to
 
@@ -297,8 +297,7 @@ class ToolServer:
         self.counts: dict[str, int] = {}
         self.finished = False
         self.stopped = False
-        self.submit_like = 0
-        # Everything counted toward "this job may already have been sent" (see ACTION_TOOLS).
+        # Everything counted toward "this job may already have been sent".
         self.actions: dict[str, int] = {}
         self._input_events = 0
         self.captcha: dict = {"active": False, "kind": "", "host": "", "seen": False}
@@ -447,7 +446,7 @@ class ToolServer:
                 text = submission_audit.scrub_passwords(tool_words(str(item.get("text", ""))))
                 # A lone surrogate in page text cannot be written as UTF-8 (and a JSON
                 # parser on the other side may refuse it): replace it.
-                text = text.encode("utf-8", "replace").decode("utf-8")
+                text = submission_audit.safe_text(text)
                 limit = MAX_FULL_CHARS if len(text) > MAX_REPLY_CHARS and "[full view]" in text[:80] else MAX_REPLY_CHARS
                 if len(text) > limit:
                     text = text[:limit] + f"\n[... reply cut at {limit} characters ...]"
@@ -475,7 +474,7 @@ class ToolServer:
         job = agent_driver._JOB
         return {
             "job_id": self.job_id, "pid": os.getpid(), "calls": self.calls, "tool_counts": dict(self.counts),
-            "finished": self.finished, "submit_like_clicks": self.submit_like,
+            "finished": self.finished,
             "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
             "last_url": self.last_url,
@@ -637,19 +636,6 @@ class ToolServer:
         self._need_browser()
         return _text(self.page_view(full=bool(a.get("full"))))
 
-    def _form_activity(self) -> bool:
-        """Has the agent put anything into a form yet (typed, set, uploaded)?"""
-        return any(self.counts.get(n) for n in ("type_text", "set_field", "upload_file"))
-
-    def _is_submit_like(self, label: str) -> bool:
-        """Could a click on `label` send the application? Recorded so that a model
-        switch after a quota error never re-runs a job that may have been sent.
-        A bare "Apply" only counts once the form has been touched: on a listing
-        page it just opens the form."""
-        if re.search(r"^\s*$|\bsubmit\b|\bsend\b|\bfinish\b", label or "", re.I):
-            return True
-        return bool(agent_driver._SUBMITISH_CLICK_RE.search(label or "")) and self._form_activity()
-
     def _live_ref(self, ref) -> tuple[str, str, str]:
         """(role, label, ref text) read from the element as it is NOW, and the guards' label
         map updated to it: a control can change between the view and the action."""
@@ -666,8 +652,6 @@ class ToolServer:
         blocked = self._gate("browser_click", {"ref": ref_text})
         if blocked:
             return _error(blocked)
-        if self._is_submit_like(label):
-            self.submit_like += 1
         self.note_action("click")
         self._write_state()  # recorded BEFORE the click: a crash mid-click still counts
         note = self.browser.click(ref)
@@ -713,8 +697,6 @@ class ToolServer:
         blocked = self._gate("browser_press", {"key": key})
         if blocked:
             return _error(blocked)
-        if key.strip().lower() in ("enter", "return", "numpadenter") and self._form_activity():
-            self.submit_like += 1
         self.note_action("press_key")  # ANY key: Space on a focused button and Enter in a field submit too
         self._write_state()
         self.browser.press(key)
@@ -872,15 +854,12 @@ class ToolServer:
             return _error("No further clicks of this kind can be performed for this job (request limit "
                           "reached). Call finish now.")
         self.click_rounds += 1
-        if self._is_submit_like(label):
-            self.submit_like += 1
         self.note_action("click_button")
         self._write_state()  # before the click: a crash mid-click still counts
         reply = agent_driver._resolve_click(f"NEED_CLICK: {label}", cdp_url=self.cdp_url, job_id=self.job_id)
         if "Submit refused" in reply and self.refunds["resume"] < agent_driver.MAX_RESUME_REFUSALS:
             self.click_rounds -= 1
             self.refunds["resume"] += 1
-            self.submit_like = max(0, self.submit_like - 1)  # refused: no click was sent
             self.note_action("click_button", -1)
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):
             reply += self._grant_account_budget()
@@ -943,13 +922,15 @@ class ToolServer:
             except ValueError:
                 fields = {}
         fields = fields if isinstance(fields, dict) else {}
-        scrub = submission_audit.scrub_passwords
+        # scrub the passwords, then make every string storable: a lone surrogate in the detail
+        # would otherwise reach the database layer and end the whole stage.
+        clean = lambda v: submission_audit.safe_text(submission_audit.scrub_passwords(str(v)))  # noqa: E731
         result = {
             "status": status,
-            "detail": scrub(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip()),
+            "detail": clean(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip()),
             # keys too: a model that labels a field with the password it typed
-            "fields_filled": {scrub(str(k)): scrub(str(v)) for k, v in fields.items()},
-            "mailto": scrub(str(a.get("mailto") or "").strip()),
+            "fields_filled": {clean(k): clean(v) for k, v in fields.items()},
+            "mailto": clean(str(a.get("mailto") or "").strip()),
             "job_id": self.job_id, "calls": self.calls,
             "finished_at": datetime.now(timezone.utc).isoformat(),
         }

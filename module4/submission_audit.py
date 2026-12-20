@@ -80,6 +80,24 @@ def scrub_passwords(text: str) -> str:
     return text
 
 
+def safe_text(text: str) -> str:
+    """Text that can be written as UTF-8 and stored: a lone surrogate (a half of an emoji
+    cut apart, or one a page or a model produced) becomes "?". Left in, it raises in
+    `str.encode`, in the audit/log writers and in the database layer."""
+    return text.encode("utf-8", "replace").decode("utf-8") if isinstance(text, str) else text
+
+
+def safe_obj(value):
+    """safe_text over every string (and dict key) inside a JSON-like value."""
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, dict):
+        return {safe_text(str(k)): safe_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [safe_obj(v) for v in value]
+    return value
+
+
 def scrub_obj(value):
     """scrub_passwords over every string (and dict key) inside a JSON-like value.
     Scrub BEFORE serializing: in a JSON string a quote or backslash of the

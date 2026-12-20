@@ -31,7 +31,7 @@ Models
   jobs skip a blocked model while it lasts) and the job is re-run on the fallback ONLY
   if the primary model did nothing that could have sent the application: no click,
   no key press, no slider or upload, no key or mouse press sent by set_field's widget
-  driver (the tool server counts these, see tool_server.ACTION_TOOLS). Typing alone does
+  driver (the tool server counts these in its `actions`). Typing alone does
   not count. A job that did act is never replayed; it is parked as
   `may_have_been_sent:` (module4/sent_park.py) for a human to check, uncharged. A quota
   error on the fallback too ends with the "hit your usage limit" wording
@@ -69,6 +69,7 @@ DEFAULT_FALLBACK_MODEL = "opencode-go/deepseek-v4.1-flash"
 MCP_TIMEOUT_MS = 600_000
 BLOCKED_FILE = "claude_blocked_until"
 DEFAULT_BLOCK_SEC = 3600
+MAX_BLOCK_SEC = 7 * 24 * 3600  # a typo like 1e12 must not overflow datetime
 # After the verdict file appears the process should exit on its own; this much
 # longer, then the group is killed so no run lingers on a final chat message.
 FINISH_GRACE_SEC = 20
@@ -137,24 +138,27 @@ def blocked_until(model: str | None = None, now: datetime | None = None) -> date
 
 
 def block_seconds() -> int:
-    """JOBO_CLAUDE_BLOCK_SEC, or the default (logged) when it is not a positive number.
+    """JOBO_MODEL_BLOCK_SEC, or the default (logged) when it is not a positive number.
     A typo in a setting must never crash the job that just hit a quota error."""
-    raw = os.environ.get("JOBO_CLAUDE_BLOCK_SEC", "").strip()
+    raw = os.environ.get("JOBO_MODEL_BLOCK_SEC", "").strip()
     if not raw:
         return DEFAULT_BLOCK_SEC
     try:
         value = int(float(raw))
         if value <= 0:
             raise ValueError(raw)
+        if value > MAX_BLOCK_SEC:
+            logger.warning("JOBO_MODEL_BLOCK_SEC=%r is more than a week; using %d.", raw, MAX_BLOCK_SEC)
+            return MAX_BLOCK_SEC
         return value
     except (ValueError, OverflowError):
-        logger.warning("JOBO_CLAUDE_BLOCK_SEC=%r is not a positive number of seconds; using %d.", raw, DEFAULT_BLOCK_SEC)
+        logger.warning("JOBO_MODEL_BLOCK_SEC=%r is not a positive number of seconds; using %d.", raw, DEFAULT_BLOCK_SEC)
         return DEFAULT_BLOCK_SEC
 
 
 def block_model(model: str, reason: str, *, seconds: int | None = None) -> datetime:
     sec = seconds if seconds is not None else block_seconds()
-    until = datetime.now(timezone.utc) + timedelta(seconds=max(60, sec))
+    until = datetime.now(timezone.utc) + timedelta(seconds=min(max(60, sec), MAX_BLOCK_SEC))
     models = {m: e for m, e in _read_blocked().items() if blocked_until(m)}
     models[model] = {"until": until.isoformat(), "reason": reason[:300],
                      "written_at": datetime.now(timezone.utc).isoformat()}
@@ -194,13 +198,20 @@ def should_rerun_on_fallback(*, model: str, quota_hit: bool, actions: int,
 # --- the per-job opencode config --------------------------------------------------
 
 
+def tool_server_command(state_path: Path | str) -> list[str]:
+    """How opencode starts the tool server. The extra argument is ignored by the server; it
+    puts this job's own state-file path on the process's command line, which is what
+    kill_tool_server checks before it kills anything."""
+    return [sys.executable, str(TOOL_SERVER), "--job-state", str(state_path)]
+
+
 def build_config(*, tool_env: dict[str, str], command: list[str] | None = None) -> dict:
     """The OPENCODE_CONFIG_CONTENT document. Nothing secret goes in it."""
     return {
         "$schema": "https://opencode.ai/config.json",
         "mcp": {"jobo": {
             "type": "local",
-            "command": command or [sys.executable, str(TOOL_SERVER)],
+            "command": command or tool_server_command(tool_env.get("JOBO_TOOL_STATE", "")),
             "enabled": True,
             "codemode": False,
             "timeout": MCP_TIMEOUT_MS,
@@ -261,7 +272,8 @@ class OpenCodeProcess:
         self._err = open(stderr_path, "wb")
         self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=self._err,
-                                     start_new_session=True, text=True, bufsize=1)
+                                     start_new_session=True, text=True, bufsize=1,
+                                     encoding="utf-8", errors="replace")
         self.pid = self.proc.pid
         self._q: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
@@ -310,9 +322,9 @@ class OpenCodeProcess:
 
 
 def _ps_command(pid: int) -> tuple[int, str]:
-    """(parent pid, command line) of a process, or (0, "") when it is gone."""
+    """(parent pid, full command line) of a process, or (0, "") when it is gone."""
     try:
-        out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(int(pid))], capture_output=True,
+        out = subprocess.run(["ps", "-ww", "-o", "ppid=,command=", "-p", str(int(pid))], capture_output=True,
                              text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError, ValueError):
         return 0, ""
@@ -320,15 +332,16 @@ def _ps_command(pid: int) -> tuple[int, str]:
     return (int(ppid), command.strip()) if ppid.isdigit() else (0, "")
 
 
-def kill_tool_server(pid: int | None) -> bool:
+def kill_tool_server(pid: int | None, marker: str | Path = "") -> bool:
     """Stop the job's tool server (and the `opencode serve --stdio` that started it).
 
-    Only a process whose command line is jobo's tool_server.py is touched: the pid comes
-    from a file a model could not write, but a recycled pid must never be killed."""
-    if not pid or int(pid) <= 1:
+    The pid comes from the state file, and pids get recycled: a process is touched only
+    if its full command line names jobo's tool_server.py AND this job's own state-file
+    path (`marker`, put there by tool_server_command). Without a marker nothing is killed."""
+    if not pid or int(pid) <= 1 or not str(marker):
         return False
     ppid, command = _ps_command(int(pid))
-    if "tool_server.py" not in command:
+    if "tool_server.py" not in command or str(marker) not in command:
         return False
     targets = [int(pid)]
     parent_cmd = _ps_command(ppid)[1] if ppid > 1 else ""
@@ -404,7 +417,7 @@ def _read_json(path: Path) -> dict | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    return submission_audit.safe_obj(data) if isinstance(data, dict) else None
 
 
 def apply_event(report: RunReport, event: dict) -> None:
@@ -462,7 +475,7 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
     finish_seen_at: float | None = None
     extra_steps = extra_sec = 0
     try:
-        with open(events_path, "w", encoding="utf-8") as log:
+        with open(events_path, "w", encoding="utf-8", errors="replace") as log:
             while True:
                 now = time.monotonic()
                 limit = deadline + extra_sec
@@ -486,13 +499,17 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                 try:
                     event = json.loads(line)
                 except ValueError:
-                    log.write(submission_audit.scrub_passwords(line.rstrip("\n")) + "\n")
+                    log.write(submission_audit.safe_text(submission_audit.scrub_passwords(line.rstrip("\n"))) + "\n")
                     continue
                 # The model's own tool arguments land in this file: scrub the parsed values
                 # (a password with a quote or backslash no longer matches once JSON-escaped).
-                log.write(json.dumps(submission_audit.scrub_obj(event), ensure_ascii=False) + "\n")
+                # ensure_ascii: a lone surrogate (valid inside a JSON string) cannot be written as UTF-8.
+                log.write(json.dumps(submission_audit.scrub_obj(event)) + "\n")
                 if isinstance(event, dict):
-                    apply_event(report, event)
+                    try:
+                        apply_event(report, event)
+                    except (AttributeError, TypeError, ValueError):
+                        continue  # an event of a shape we do not know: ignore it, keep the run
                     if event.get("type") == "step_finish" and report.steps >= step_limit + extra_steps \
                             and finish_seen_at is None and not result_path.exists():
                         report.ended = "step_budget"
@@ -512,7 +529,7 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
             proc.kill_group()
         proc.close()
         pid = (_read_json(state_path) or {}).get("pid")
-        kill_tool_server(pid if isinstance(pid, int) else None)
+        kill_tool_server(pid if isinstance(pid, int) else None, state_path)
     report.result = _read_json(result_path)
     report.state = _read_json(state_path) or {}
     try:  # keep the tool server's call log next to the event log (the work dir is deleted)
@@ -601,7 +618,10 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
         outcome = agent_driver.ApplyOutcome(
             "stuck", (f"agent produced no verdict; last output: {tail}" if tail
                       else "agent produced no output and no verdict") + note)
-    outcome.detail = submission_audit.scrub_passwords(outcome.detail)
+    # Storable text only: a lone surrogate here would raise in persist/audit and end the stage.
+    outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
+    outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
+    outcome.email_mailto = submission_audit.safe_text(outcome.email_mailto)
     outcome.model = report.model
     return outcome
 
