@@ -49,8 +49,9 @@ job link as a row in `data/jobs.db`. Links already in the database are skipped.
 The OAuth scope is `gmail.modify`: jobo reads job-alert mail and marks it read;
 it never sends or deletes mail.
 
-**2. Read (`module2/`, `jobo enrich`).** Opens each new job page with
-Playwright, keeps only the page text that matters (title, company, location,
+**2. Read (`module2/`, `jobo enrich`).** Opens each new LinkedIn job page with
+Playwright (other links get one plain HTTP request, no browser), keeps only the
+page text that matters (title, company, location,
 description). If the page embeds a schema.org JobPosting (JSON-LD), plain code
 reads it and Ollama is skipped; otherwise a small local model in
 [Ollama](https://ollama.com/) (`OLLAMA_MODEL`; `./setup.sh` sets `qwen2.5:3b`)

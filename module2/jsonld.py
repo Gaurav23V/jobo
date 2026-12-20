@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -155,12 +156,14 @@ class StructuredJob:
         ):
             if value:
                 meta[key] = value
-        meta[FACTS_KEY] = {
+        facts = {
             "job_type": job_type,
             "categories": [],
             "salary": self.salary_lpa,
             "experience": self.experience_years,
         }
+        if job_type or self.salary_lpa or self.experience_years:
+            meta[FACTS_KEY] = facts  # no fact value: write none, so an old _facts is not kept alive
         return EnrichmentOutput(
             company_name=self.company,
             job_title=self.title,
@@ -263,16 +266,19 @@ def _iso_date(value: Any) -> Optional[str]:
 
 
 def _num(value: Any) -> Optional[float]:
+    """A finite number from a JSON number or numeric string; None for anything else."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value.replace(",", "").strip())
-        except ValueError:
+    try:
+        if isinstance(value, (int, float)):
+            n = float(value)  # OverflowError for a 400-digit int
+        elif isinstance(value, str):
+            n = float(value.replace(",", "").strip())
+        else:
             return None
-    return None
+    except (ValueError, OverflowError):
+        return None
+    return n if math.isfinite(n) else None
 
 
 def _fmt(n: float, places: int = 2, *, group: bool = True) -> str:
@@ -312,12 +318,18 @@ def _salary(posting: dict) -> tuple[Optional[str], Optional[str]]:
     human = " ".join(p for p in (currency, rng, f"per {unit.lower()}" if unit else "") if p)
     lpa = None
     factor = _PER_YEAR.get(unit)
-    # Both ends are needed: a one-sided range does not say what the top is.
+    # Both ends are needed: a one-sided range does not say what the top is. Yearly amounts
+    # under 1 lakh are not rupees ("6"-"8" is more likely lakhs already): no fact then.
     if currency == "INR" and factor and lo is not None and hi is not None:
-        a, b = lo * factor / 100000.0, hi * factor / 100000.0
-        lpa = f"{_fmt(a, group=False)} LPA" if round(a, 2) == round(b, 2) else (
-            f"{_fmt(a, group=False)}-{_fmt(b, group=False)} LPA"
-        )
+        try:
+            if min(lo, hi) * factor >= 100000.0:
+                a, b = lo * factor / 100000.0, hi * factor / 100000.0
+                if math.isfinite(a) and math.isfinite(b):
+                    lpa = f"{_fmt(a, group=False)} LPA" if round(a, 2) == round(b, 2) else (
+                        f"{_fmt(a, group=False)}-{_fmt(b, group=False)} LPA"
+                    )
+        except (ValueError, OverflowError):
+            lpa = None
     return human, lpa
 
 

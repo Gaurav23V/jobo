@@ -69,8 +69,10 @@ def save_enrichment_result(
     """Persist Module 2 outcome.
 
     Success: ``metadata_json`` is replaced with the job-only ``job_metadata`` object
-    as JSON, keeping the old ``_``-prefixed bookkeeping keys (``_sources``; an old ``_facts`` only when
-    the new metadata has none); sets ``module2_enriched_at``, ``module2_model``, clears
+    as JSON, keeping the old ``_``-prefixed bookkeeping keys (``_sources``, ``_jobfound``) except ``_facts``:
+    that is always the new enrichment's own, or absent when it has none (sources/store.py only
+    writes ``_facts`` for new jobfound rows, which module 2 never selects, so an old one here
+    came from an earlier module 2 run and would be stale); sets ``module2_enriched_at``, ``module2_model``, clears
     ``module2_last_error``.
 
     Failure: leaves ``metadata_json`` unchanged; sets ``module2_last_error``;
@@ -88,8 +90,7 @@ def save_enrichment_result(
         return
 
     old = _bookkeeping_keys(job.metadata_json)
-    if FACTS_KEY in enrichment.job_metadata:
-        old.pop(FACTS_KEY, None)  # freshly read facts replace the old ones; other ``_`` keys stay
+    old.pop(FACTS_KEY, None)  # replaced by the new facts, or dropped when there are none
     job.metadata_json = json.dumps(
         {**enrichment.job_metadata, **old},
         default=str,

@@ -73,14 +73,14 @@ Using **company name, job id, or similar** from Module 1 to skip opening some UR
 ## Pipeline (high level)
 
 1. **Query** – Select every row where `module2_attempted` is false (full pending set; no `source_platform` or limit clause).
-2. **Browser** – Open `job_url` with Playwright (Python). Session handling (persistent Chromium profile, CDP attach to running browser, headless vs headed) is **implementation detail to be tuned**; see “Browser” below.
+2. **Browser** – Open a LinkedIn `job_url` with Playwright (Python); a batch with no LinkedIn row never starts the browser, and any other URL is read with one plain HTTP GET (step 4a). Session handling (persistent Chromium profile, CDP attach to running browser, headless vs headed) is **implementation detail to be tuned**; see “Browser” below.
 3. **Extract (LinkedIn-specific)** – Pull only the text (and minimal structure if needed) from regions of the page where title, company, location, and description live. **Do not** send full HTML to the LLM.
 4. **Normalize** – Single plain-text bundle (or a few labeled sections as text) suitable for the model context window.
-4a. **JSON-LD first** – If the page HTML embeds a schema.org `JobPosting` (`<script type="application/ld+json">`, also inside `@graph`/lists), `module2/jsonld.py` maps it to title, company, location, date, employment type, salary, experience and description with code. Lever/Ashby-style boards and jobfound have it; LinkedIn's guest and logged-out pages do not (checked), so LinkedIn rows mostly still use Ollama. A non-LinkedIn `job_url` is read with one plain HTTP GET (no browser).
+4a. **JSON-LD first** – If the page HTML embeds a schema.org `JobPosting` (`<script type="application/ld+json">`, also inside `@graph`/lists), `module2/jsonld.py` maps it to title, company, location, date, employment type, salary, experience and description with code. Lever/Ashby-style boards and jobfound have it; LinkedIn's guest and logged-out pages do not (checked), so LinkedIn rows mostly still use Ollama. A non-LinkedIn `job_url` is read with one plain HTTP GET (`page_fetch.py`: no browser, cookies or login, UTF-8 first; a redirect to another path or an `error=` query means the posting is gone). One bad URL fails only its own row.
    - Complete (title + company + description): **Ollama is skipped**, `module2_model = 'jsonld'`.
-   - Partial: Ollama runs, JSON-LD values win for company/title/location/date and the metadata keys it carries, `module2_model = 'jsonld+<ollama model>'`. If Ollama fails but JSON-LD has a title and description, the JSON-LD result is saved.
+   - Partial: Ollama runs, JSON-LD values win for company/title/location/date and the metadata keys it carries, `module2_model = 'jsonld+<ollama model>'`. If Ollama fails but JSON-LD (or the page scrape) gives a title, a company and a description, the JSON-LD result is saved.
    - Absent: unchanged, Ollama only (`module2_model` = model name).
-   - Salary is kept as text; `_facts.salary` is set only for INR per year/month (as `N-M LPA`), `_facts.experience` from `monthsOfExperience` (as `N+ years`), `_facts.job_type` from `employmentType`, so the prefilter can use them. A fresh `_facts` replaces an old one on re-enrich.
+   - Salary is kept as text; `_facts.salary` is set only for INR per year/month (as `N-M LPA`), `_facts.experience` from `monthsOfExperience` (as `N+ years`), `_facts.job_type` from `employmentType` (INR amounts under 1 lakh a year are not read as rupees), so the prefilter can use them. `_facts` is written only when at least one of them has a value; in the partial path a missing `job_type` is filled from Ollama's `employment_type` (an internship type only, as the prefilter does for rows without `_facts`). Each module 2 save replaces `_facts` with its own or removes it; other `_` keys stay.
 5. **LLM** – Prompt + desired JSON shape; model returns JSON (local **Ollama**), only when step 4a did not complete the row.
 6. **Validate** – Parse JSON with Pydantic; on failure, **one** retry via Ollama with a short “fix JSON” follow-up.
 7. **Persist** – Map into `company_name`, `job_title`, `location`, `date_released`, `metadata_json`, etc.; set **`module2_attempted = true`**; commit.
@@ -127,7 +127,8 @@ Using **company name, job id, or similar** from Module 1 to skip opening some UR
 | Situation | Direction |
 |-----------|-----------|
 | HTTP error, timeout, login wall | Record minimal details in `metadata_json` if useful; set **`module2_attempted = true`**; do not infinite-loop. (With **`--dry-run`**, skip any DB updates.) |
-| Ollama down or unreachable | With JSON-LD (title + description) on the page the row is still saved (`module2_model = 'jsonld'`); without it the row fails as before. |
+| Ollama down or unreachable | With JSON-LD (or scrape) giving title, company and description the row is still saved (`module2_model = 'jsonld'`); without them the row fails as before. |
+| Plain-fetch failures (`page_fetch.py`) | `fetch_failed: <error>` (network error, malformed URL), `http_<status>`, `posting_not_found_404`, `posting_closed` (redirected to another path or an `error=` URL; a legitimate cross-path redirect is also reported closed), `empty_page` (no readable text). Saved as `scrape: <code>`, row marked attempted. |
 | Partial JSON from LLM | Retry policy + validation; avoid writing junk into typed columns without clear rules. |
 | Page removed / 404 | Set **`module2_attempted = true`**; no automatic repeat unless `--force` (or equivalent) exists. |
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -57,23 +57,62 @@ def _page_text_and_title(page_html: str) -> tuple[str, Optional[str]]:
     return html_to_text(str(body))[:MAX_BODY_CHARS], title
 
 
+def _final_url(r: httpx.Response, requested: str) -> str:
+    try:
+        return str(r.url)
+    except RuntimeError:  # a response built without its request (tests)
+        return requested
+
+
+def _redirected_away(requested: str, final: str) -> bool:
+    """True when the GET ended on a different page: another path, or an ``error=`` query.
+
+    Greenhouse answers a dead job id with the board listing (200, ``?error=true``).
+    A legitimate cross-path redirect (a careers link forwarding to an ATS) is reported
+    closed too: it fails safe, revisit when company-board sources land.
+    """
+    req, fin = urlsplit(requested), urlsplit(final)
+    if "error" in parse_qs(fin.query):
+        return True
+    rp, fp = req.path.rstrip("/"), fin.path.rstrip("/")
+    return bool(rp) and rp not in fp
+
+
+def _decode(r: httpx.Response) -> str:
+    """UTF-8 when the bytes are valid UTF-8 (job boards lie about charset), else httpx's guess."""
+    try:
+        return r.content.decode("utf-8")
+    except UnicodeDecodeError:
+        return r.text
+
+
 def extract_job_page(
     job_url: str, *, get: Callable[[str], httpx.Response] = _http_get
 ) -> ExtractedPageText:
     """JSON-LD fields when the page has a JobPosting, else the page text; ``error`` on failure."""
+    logger.info(f"plain fetch starting url={job_url}")
     try:
         r = get(job_url)
     except httpx.HTTPError as e:
+        logger.warning(f"plain fetch failed url={job_url}: {e}")
         return ExtractedPageText(error=f"fetch_failed: {e}")
     if r.status_code == 404:
+        logger.warning(f"plain fetch: 404 url={job_url}")
         return ExtractedPageText(error="posting_not_found_404")
     if r.status_code != 200:
+        logger.warning(f"plain fetch: HTTP {r.status_code} url={job_url}")
         return ExtractedPageText(error=f"http_{r.status_code}")
+    final = _final_url(r, job_url)
+    if _redirected_away(job_url, final):
+        logger.warning(f"plain fetch: redirected away, posting closed url={job_url} -> {final}")
+        return ExtractedPageText(error="posting_closed")
 
-    sj: Optional[StructuredJob] = structured_from_html(r.text)
-    text, page_title = _page_text_and_title(r.text)
+    body = _decode(r)
+    sj: Optional[StructuredJob] = structured_from_html(body)
+    text, page_title = _page_text_and_title(body)
     description = (sj.description if sj and sj.description else None) or text
     if len(description or "") < MIN_BODY_CHARS and not (sj and sj.is_complete()):
+        logger.warning(f"plain fetch: page has no readable posting url={job_url}")
         return ExtractedPageText(error="empty_page", structured=sj)
     return ExtractedPageText(
         title=(sj.title if sj else None) or page_title,

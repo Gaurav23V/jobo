@@ -1,3 +1,5 @@
+import contextlib
+import json
 import logging
 import os
 import queue
@@ -20,6 +22,8 @@ from module2.ollama_client import generate_json_enrichment_with_retry, get_ollam
 from module2.page_fetch import extract_job_page, is_linkedin_url
 from module2.persist import save_enrichment_result
 from module2.query import list_jobs_for_enrichment
+from policy import job_filters
+from sources.base import FACTS_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +95,27 @@ class Enriched:
     raw: Optional[str] = None
 
 
-def build_enrichment(ext: ExtractedPageText) -> Enriched:
+def _ollama_job_type(job_metadata: dict) -> Optional[str]:
+    """The job type a row without ``_facts`` would get from Ollama's employment_type
+    (the prefilter's own rule: only an exact internship type counts)."""
+    et = job_metadata.get("employment_type")
+    if not isinstance(et, str):
+        return None
+    return job_filters.facts_from_row(None, json.dumps({"employment_type": et})).job_type
+
+
+def _merge_facts(meta: dict, ollama_meta: dict) -> None:
+    """Partial path: when JSON-LD gave ``_facts``, fill a missing job_type from Ollama.
+
+    Without JSON-LD facts there is no ``_facts`` at all, and the prefilter reads Ollama's
+    employment_type from the metadata itself. With ``_facts`` it ignores that key, hence the fill.
+    """
+    facts = meta.get(FACTS_KEY)
+    if facts and not facts.get("job_type"):
+        meta[FACTS_KEY] = {**facts, "job_type": _ollama_job_type(ollama_meta)}
+
+
+def build_enrichment(ext: ExtractedPageText, log_prefix: str = "") -> Enriched:
     """JSON-LD first, Ollama only for what it cannot give.
 
     * complete JSON-LD (title, company, description): no Ollama call at all;
@@ -104,6 +128,7 @@ def build_enrichment(ext: ExtractedPageText) -> Enriched:
     """
     sj = ext.structured
     structured = sj.to_enrichment() if sj is not None else None
+    pre = f"{log_prefix} " if log_prefix else ""
 
     if sj is not None and sj.is_complete():
         enrichment, model = structured, JSONLD_MODEL
@@ -113,17 +138,20 @@ def build_enrichment(ext: ExtractedPageText) -> Enriched:
             "Put the entire Description body into job_metadata without dropping content.\n\n"
             + ext.to_llm_blob()
         )
-        logger.info(f"Ollama enrichment starting model={get_ollama_model()}")
+        logger.info(f"{pre}Ollama enrichment starting model={get_ollama_model()}")
         enrichment, llm_err, raw = generate_json_enrichment_with_retry(SYSTEM_PROMPT, user)
         if llm_err:
-            if sj is None or not (sj.title and sj.description):
+            if sj is None or not (sj.title and sj.description and (sj.company or ext.company)):
+                logger.warning(f"{pre}Ollama failed — {llm_err}")
                 return Enriched(error=str(llm_err), raw=raw)
-            logger.warning(f"Ollama failed ({llm_err}); saving the JSON-LD fields only")
+            logger.warning(f"{pre}Ollama failed ({llm_err}); saving the JSON-LD fields only")
             enrichment, model = structured, JSONLD_MODEL
         elif structured is not None:
             for name in ("company_name", "job_title", "location", "date_released"):
                 setattr(enrichment, name, getattr(structured, name) or getattr(enrichment, name))
-            enrichment.job_metadata = {**enrichment.job_metadata, **structured.job_metadata}
+            ollama_meta = enrichment.job_metadata
+            enrichment.job_metadata = {**ollama_meta, **structured.job_metadata}
+            _merge_facts(enrichment.job_metadata, ollama_meta)
             model = f"{JSONLD_MODEL}+{get_ollama_model()}"
         else:
             model = get_ollama_model()
@@ -145,16 +173,35 @@ def _extract(context, job_url: str) -> ExtractedPageText:
     return extract_job_page(job_url)
 
 
-def _producer(q: "queue.Queue", jobs: list[JobModel]) -> None:
-    """Owns Playwright exclusively (sync API is thread-bound). Pushes scrape results."""
+def _is_linkedin(job_url: str) -> bool:
     try:
-        with playwright_browser_context() as context:
+        return is_linkedin_url(job_url)
+    except ValueError:  # malformed URL: not LinkedIn; _extract reports it for its own row
+        return False
+
+
+def _safe_extract(context, job: JobModel) -> ExtractedPageText:
+    """One bad row (malformed URL, unexpected error) must not stop the rows after it."""
+    try:
+        return _extract(context, job.job_url)
+    except Exception as e:
+        logger.warning(f"job_id={job.id} extraction failed url={job.job_url}: {e}")
+        return ExtractedPageText(error=f"fetch_failed: {e}")
+
+
+def _producer(q: "queue.Queue", jobs: list[JobModel]) -> None:
+    """Owns Playwright exclusively (sync API is thread-bound). Pushes scrape results.
+
+    The browser is opened only when the batch has a LinkedIn row."""
+    try:
+        needs_browser = any(_is_linkedin(j.job_url) for j in jobs)
+        with (playwright_browser_context() if needs_browser else contextlib.nullcontext()) as context:
             for job in jobs:
                 enrich_delay_jitter()
                 logger.info(
-                    f"job_id={job.id} browser extraction starting url={job.job_url}",
+                    f"job_id={job.id} extraction starting url={job.job_url}",
                 )
-                ext = _extract(context, job.job_url)
+                ext = _safe_extract(context, job)
                 q.put((job.id, ext))
         logger.info("Producer: all pages scraped")
     except Exception as e:
@@ -212,10 +259,9 @@ def _worker(
                 + ("complete" if ext.structured and ext.structured.is_complete()
                    else "partial" if ext.structured else "none"),
             )
-            out = build_enrichment(ext)
+            out = build_enrichment(ext, log_prefix=f"[w{worker_id}] job_id={job.id}")
             if out.error:
                 msg = f"job_id={job.id} url={job.job_url} llm: {out.error}"
-                logger.warning(f"[w{worker_id}] Ollama failed — {out.error}")
                 with lock:
                     result.failed += 1
                     result.errors.append(msg)
