@@ -544,11 +544,132 @@ expect("'we have selected another candidate' -> rejected", "Your application",
 expect("'unfortunately ... we wish you the best in your search' -> rejected",
        "Your application", "Unfortunately this was not a match. We wish you the best in your search.",
        GH, "rejected", "high")
-expect("'we wish you the best' alone is only a weak cue", "Your application",
-       "Thanks for applying. We wish you the best in your search.", GH, "rejected", "low")
+expect("'we wish you the best' alone is no cue at all (a plain confirmation stays one)", "Your application",
+       "Thanks for applying. We wish you the best in your search.", GH, "received", "high")
 expect("a confirmation 'will reach out if your qualifications align' stays a confirmation",
        "Application received", "We appreciate you taking the time to apply. Our team is currently reviewing all "
        "applications and will reach out if your qualifications align.", GH, "received", "high")
+
+print("\n14. Review round 3: farewell next to 'unfortunately'")
+def not_high_rejection(label, subject, text, sender):
+    got = classify(subject, text, sender)
+    ok = not (got.category == "rejected" and got.confidence == "high")
+    check(label, ok, "" if ok else f"got {got.category}/{got.confidence} ({got.rule})")
+
+not_high_rejection("'unfortunately the interviewer is ill ... Sam will take the call ... all the best' is no rejection",
+                   "Interview on Thursday",
+                   "Unfortunately the interviewer is ill on Thursday, so Sam will take the call instead. "
+                   "We wish you all the best.", GH)
+not_high_rejection("'your interview is confirmed. unfortunately I will not be able to join ...' is no rejection",
+                   "Your interview is confirmed",
+                   "Your interview is confirmed. Unfortunately I will not be able to join the whole session. "
+                   "We wish you all the best.", GH)
+not_high_rejection("a resent broken assessment link is no rejection", "Assessment link",
+                   "Unfortunately the assessment link we sent was broken. Here is a new link. "
+                   "We wish you all the best.", GH)
+expect("'unfortunately we are unable to provide feedback to every applicant' in a confirmation stays received",
+       "Application received", "Thank you for applying. Unfortunately we are unable to provide feedback to every "
+       "applicant. We wish you all the best.", GH, "received", None)
+expect("the farewell must be in the same or the next sentence", "Your application",
+       "Unfortunately this was not a match. Please keep an eye on our careers page. Meanwhile, "
+       "we wish you the best in your search.", GH, "rejected", "low")
+expect("'unfortunately this was not a match. we wish you the best' stays a rejection", "Your application",
+       "Unfortunately this was not a match. We wish you the best in your search.", GH, "rejected", "high")
+
+print("\n15. Review round 3: soft cues obey promise / receipt / positive guards")
+for label, subj, body in [
+    ("'once we have had a chance to review your application, we will be in touch'", "Your application",
+     "Once we have had a chance to review your application, we will be in touch."),
+    ("'wish you the best of luck in your job search' alone", "Your application",
+     "We wish you the best of luck in your job search."),
+    ("'although we receive many applications, we review each candidate's experience'", "Your application",
+     "Although we receive many applications, we review each candidate's experience carefully."),
+    ("'while your profile is being reviewed'", "Your application",
+     "While your profile is being reviewed, you can update it online."),
+    ("'has reviewed your application and would like to move you forward to the next stage'", "Your application",
+     "Treyco has reviewed your application and would like to move you forward to the next stage."),
+    ("'selected for an assessment'", "Your application",
+     "We have reviewed your application and you have been selected for an assessment."),
+    ("subject 'Application update' + 'moved to next stage'", "Application update",
+     "Your application has moved to next stage."),
+    ("subject 'Application update' + 'now under review'", "Application update",
+     "Your application is now under review."),
+    ("subject 'Application update' + 'status changed to In Review'", "Application update",
+     "Status changed to In Review."),
+]:
+    got = classify(subj, body, GH)
+    check(f"no rejection cue: {label}", got.category != "rejected", f"got {got.category}/{got.confidence} ({got.rule})")
+expect("... and with a thank-you the confirmation stays a confirmation", "Application update",
+       "Thank you for applying. Your application is now under review.", GH, "received", "high")
+expect("'although your qualifications are impressive, ...' still is a weak rejection", "Your application",
+       "Thank you for your interest. Although your qualifications are impressive, we have no opening.",
+       GH, "rejected", "low")
+expect("past-tense 'we have reviewed your application and considered your qualifications' still is one",
+       "Application update", "Thank you for applying. We have reviewed your application and carefully "
+       "considered your qualifications.", GH, "rejected", "low")
+
+print("\n16. Review round 3: the LinkedIn template needs an empty or cut-off body")
+ZW = "\u034f " * 40
+TPL = "Your application to Backend Engineer at Treyco"
+expect("template + cut-off body (invisible padding only) -> weak rejection", TPL, TPL + " " + ZW, LI, "rejected", "low")
+expect("template + 'was viewed' -> not a rejection", TPL + " was viewed", TPL + " was viewed " + ZW, LI, "other", None)
+expect("template + 'your application was viewed' body -> not a rejection", TPL,
+       TPL + ". Your application was viewed by the hiring team.", LI, "received", "high")
+expect("template + 'was sent' body -> not a rejection", TPL, TPL + ". Your application was sent to Treyco.", LI,
+       "received", "high")
+expect("template + 'being reviewed' body -> not a rejection", TPL, TPL + ". Your application is being reviewed.", LI,
+       "other", None)
+expect("template + a real body sentence that is not a rejection -> not a rejection", TPL,
+       TPL + ". Treyco is hiring more engineers. See similar jobs on our careers page today.", LI, "other", None)
+expect("template + a volume/quality cue in the body -> weak rejection", TPL,
+       TPL + ". Given the quality of candidates this round, other applicants moved ahead.", LI, "rejected", "low")
+
+print("\n17. Review round 3: gate a rejection phrase only by its OWN sentence")
+expect("post-interview rejection: 'thank you for interviewing ... after careful consideration ... not to take "
+       "your application further' -> rejected, high", "Update on your application",
+       "Thank you for taking the time to interview with our team. After careful consideration, we have decided "
+       "not to take your application further.", GH, "rejected", "high")
+expect("'will not be scheduling further interviews ... a different direction' -> rejected, high", "Update",
+       "We enjoyed speaking with you. We will not be scheduling further interviews for this role, as we have "
+       "decided to go in a different direction.", GH, "rejected", "high")
+expect("a rejection after a scheduled interview mentions the call but keeps its own sentence clean", "Update",
+       "Thank you for the call with Sam on Tuesday. We have decided to move forward with other candidates.",
+       GH, "rejected", "high")
+expect("an invitation sentence still shields its own rejection-looking phrase", "Next steps",
+       "After careful consideration, we would like to invite you to an interview.", GH, "interview", "high")
+
+print("\n18. Review round 3: nudges, future closing and event mail")
+for label, subj, body in [
+    ("'finish your draft application ... before the role closes'", "Finish your draft application",
+     "Finish your draft application for Backend Engineer at Treyco before the role closes."),
+    ("'your application is incomplete ... before the position closes'", "Your application is incomplete",
+     "Your application is incomplete. Complete it before the position closes on Friday."),
+    ("'complete your application' naming a closing date", "Complete your application",
+     "The posting will close on Friday. Complete your application today."),
+]:
+    expect(f"nudge beats the closing wording: {label}", subj, body, GH, "other", "high")
+expect("a nudge with an explicit rejection phrase is still a rejection", "Complete your application",
+       "We have decided not to proceed with your application. Complete your profile for future roles.",
+       GH, "rejected", "high")
+for label, body in [
+    ("'before it closes'", "Apply soon, before it closes, and we will look at your profile."),
+    ("'will close on'", "The posting will close on Friday."),
+    ("'if the position is no longer available'", "If the position is no longer available, we will let you know."),
+]:
+    got = classify("Hello", body, GH)
+    check(f"future/conditional closing is never a rejection: {label}", got.category != "rejected",
+          f"got {got.category}/{got.confidence} ({got.rule})")
+expect("'Registration status' mail about an event -> other", "Registration status",
+       "Your registration status for the Treyco hiring webinar: waitlisted. Unfortunately the session is full.",
+       GH, "other", "high")
+expect("a webinar mail -> other", "Join our engineering webinar",
+       "Unfortunately we can not hold the session on Tuesday.", GH, "other", "high")
+expect("event registration in the body only, no job words -> other", "Hello",
+       "Your registration status for the summer meetup: confirmed. Unfortunately parking is limited.",
+       GH, "other", "high")
+expect("an interview invitation with 'workshop' in the subject is still an interview",
+       "Technical workshop interview", "We would like to invite you to an interview. Please book a time: "
+       "https://calendly.com/example-recruiter/30min", GH, "interview", "high")
 
 print("\n10. Contract")
 got = classify("Thank you for applying", "x", GH)

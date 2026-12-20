@@ -30,7 +30,7 @@ SUBMISSION_SLACK = timedelta(hours=12)
 # Ordinary words and giant brands: never enough on their own to identify an employer
 # (a sender domain "block.com" is not proof of "Block Party Events").
 COMMON_BRAND_WORDS = frozenset({
-    "one", "data", "meta", "apple", "amazon", "visa", "delta", "target", "square",
+    "one", "box", "data", "meta", "apple", "amazon", "visa", "delta", "target", "square",
     "block", "scale", "notion", "open", "true", "google", "microsoft", "oracle",
     "adobe", "cisco", "intel", "stripe", "slack", "zoom", "uber", "lyft", "shell",
     "point", "base", "core", "link", "flow", "loop", "wave", "spark", "signal",
@@ -99,6 +99,10 @@ class JobInfo:
     submitted_utc: datetime  # naive UTC
     acronyms: tuple[str, ...] = ()  # all-caps 2-3 letter words of the company name
     job_ids: frozenset[str] = frozenset()  # requisition / job numbers (R12345, 3000001)
+    # One-word company that employer_brands drops (it is on the white-label ATS list,
+    # e.g. a vendor that is also an employer): its plain name, for matching only
+    # (sender name / subject / sender domain), never for query building.
+    name_brand: str = ""
 
 
 @dataclass
@@ -205,6 +209,11 @@ def job_info(row) -> JobInfo | None:
     if sub is None:
         return None
     brands = otp.employer_brands(row.company_name or "")
+    name_brand = ""
+    if not brands:
+        words = otp._words(row.company_name or "")
+        if len(words) == 1 and len(words[0]) >= 4 and not words[0].isdigit():
+            name_brand = words[0]
     return JobInfo(
         id=row.id,
         company=row.company_name or "",
@@ -217,6 +226,7 @@ def job_info(row) -> JobInfo | None:
         submitted_utc=sub,
         acronyms=company_acronyms(row.company_name or "", brands),
         job_ids=extract_ids(f"{row.job_title or ''} {row.job_url or ''}"),
+        name_brand=name_brand,
     )
 
 
@@ -305,7 +315,7 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
             # exactly ("zub" from talent@zub.example), or an all-caps acronym of the
             # company name as a whole word in the sender's display name or the
             # subject. Never the body (too many unrelated hits).
-            if any(label == compact for label in view.labels):
+            if compact not in _generic_words() and any(label == compact for label in view.labels):
                 # The sender's registrable domain IS the short name ("zub.example").
                 s.score += 3
                 s.strong_company = True
@@ -349,6 +359,12 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
             s.score += 1.5
             s.body_company = True
             s.signals.append("company in body")
+    if job.name_brand:
+        nb = job.name_brand
+        if nb in view.labels or _has(view.display, nb) or _has(view.subject, nb):
+            s.score += 3
+            s.strong_company = True
+            s.signals.append("company name (sender or subject)")
     for tenant in job.tenants:
         if (
             tenant in view.domain_labels

@@ -50,7 +50,7 @@ from module5.mail_source import (  # noqa: E402
     ReadOnlyViolation,
     ReplyMail,
 )
-from module5.match import job_info, match_mail  # noqa: E402
+from module5.match import COMMON_BRAND_WORDS, job_info, match_mail  # noqa: E402
 from module5.query import base_query, build_queries  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -856,7 +856,7 @@ from module5.query import is_safe_brand  # noqa: E402
 # --- a newsletter must not flip a rejected job
 sn = make_session("flip.db")
 idn = add_jobs(sn)
-nl = mail("nl1", T0 + timedelta(days=30), LEVER, "Northwind interview prep webinar",
+nl = mail("nl1", T0 + timedelta(days=30), LEVER, "Northwind interview prep guide",
           "Join our webinar: interview tips for engineers.")
 flip_dump = write_dump("flip.json", [M["m2"], nl])
 tracker.track_replies(sn, JsonDumpSource(flip_dump), now=NOW)
@@ -1087,7 +1087,7 @@ risk = mail("w2", T0 + timedelta(days=16), "Zenith <news@zenith.example.com>", "
             "A risk assessment of cloud costs.")
 strong_un = mail("w3", T0 + timedelta(days=17), "Mia Park <mia@zenith.example.com>", "Quick call?",
                  "I'd like to schedule a call to discuss a role.")
-weak_matched = mail("w4", T0 + timedelta(days=18), LEVER, "Northwind interview prep webinar", "Interview tips inside.")
+weak_matched = mail("w4", T0 + timedelta(days=18), LEVER, "Northwind interview prep guide", "Interview tips inside.")
 interest = mail("w5", T0 + timedelta(days=19), LEVER, "Your interest in Northwind", "Thank you for your interest in Northwind.")
 tracker.track_replies(sx, JsonDumpSource(write_dump("review.json", [newsletter, risk, strong_un, weak_matched, interest])),
                       now=T0 + timedelta(days=22))
@@ -1309,6 +1309,58 @@ sm0 = tracker.track_replies(sz0, rec0, now=NOW)
 check("with zero applied jobs the run sends no search and reads nothing",
       rec0.queries == [] and sm0.queries == 0 and sm0.fetched == 0)
 eq("... and the planner returns no queries", tracker.run_queries(sz0, NOW, 120), [])
+
+print("\n16. Review round 3: matching")
+s6 = make_session("r3.db")
+jone = add_job(s6, "One Ltd", "Support Engineer", "https://careers.example.com/one", T0)
+jbox = add_job(s6, "Box Inc", "Support Engineer", "https://careers.example.com/box", T0)
+jorc = add_job(s6, "Oracle", "Support Engineer", "https://careers.example.com/orc", T0)
+jzed = add_job(s6, "Zub", "Support Engineer", "https://careers.example.com/zub", T0)
+infos6 = [job_info(r) for r in s6.query(JobModel)]
+def m6(frm, subj, body="Thanks."):
+    return match_mail(as_mail(mail("r3" + str(abs(hash((frm, subj)))), T0 + timedelta(days=2), frm, subj, body)), infos6)
+r = m6("Billing <support@one.example>", "Your invoice")
+check("'One Ltd' does not match billing mail from a sender whose domain is just 'one'", r.job_id is None, r.reason)
+r = m6("Billing <billing@box.example>", "Your receipt")
+check("'Box Inc' does not match a billing mail from a sender whose domain is just 'box'", r.job_id is None, r.reason)
+r = m6("Talent <talent@zub.example>", "Hello")
+check("(control) a short, uncommon name still matches by its exact sender domain", r.job_id == jzed, r.reason)
+check("the common-word list keeps 'one' and 'box' out of exact-domain matching",
+      "one" in COMMON_BRAND_WORDS and "box" in COMMON_BRAND_WORDS)
+
+check("employer_brands drops 'Oracle' (white-label list), so job_info has no brands but a name_brand",
+      infos6[2].brands == () and infos6[2].name_brand == "oracle", str((infos6[2].brands, infos6[2].name_brand)))
+r = m6("Oracle Recruiting <jobs@oracle.example>", "Application received")
+check("a one-word company that employer_brands drops matches by its sender domain", r.job_id == jorc, r.reason)
+r = m6("Oracle Careers <noreply@mailer.example>", "Application received")
+check("  ... by the sender display name", r.job_id == jorc, r.reason)
+r = m6("Careers <noreply@mailer.example>", "Your application to Oracle")
+check("  ... by the subject", r.job_id == jorc, r.reason)
+r = m6("Careers <noreply@mailer.example>", "Application received", "Thanks. We also work with Oracle partners.")
+check("  ... but never by the body alone", r.job_id is None, r.reason)
+check("  ... and the fallback name is never used to build queries",
+      "oracle" not in " ".join(build_queries([s6.get(JobModel, jorc)], datetime(2026, 8, 1))[1:]))
+check("a multi-word or unusual company does not get a name_brand", infos6[0].name_brand == "" and infos6[3].name_brand == "")
+
+print("\n17. Review round 3: flags and outcomes for the new rules")
+s7 = make_session("r3b.db")
+id7 = add_jobs(s7)
+mixed = [
+    M["m2"],
+    mail("q1", T0 + timedelta(days=22), LEVER, "Interview on Thursday",
+         "Unfortunately the interviewer is ill on Thursday, so Sam will take the call instead. We wish you all the best."),
+    mail("q2", T0 + timedelta(days=23), LEVER, "Update on your application",
+         "Thank you for taking the time to interview with our team. After careful consideration, we have decided "
+         "not to take your application further."),
+]
+tracker.track_replies(s7, JsonDumpSource(write_dump("r3b.json", mixed)), now=NOW)
+s7.expire_all()
+check("a post-interview rejection is a confident rejection that counts",
+      reply(s7, "q2").category == "rejected" and reply(s7, "q2").class_confidence == "high"
+      and reply(s7, "q2").needs_review == 0 and s7.get(JobModel, id7["j2"]).reply_outcome == "rejected"
+      and s7.get(JobModel, id7["j2"]).reply_count == 2)
+check("a farewell after 'unfortunately' in an interview mail is not confident, and flagged for a look",
+      reply(s7, "q1").class_confidence == "low" and reply(s7, "q1").needs_review == 1)
 
 passed = sum(1 for _l, ok, _n in results if ok)
 print(f"\n{passed}/{len(results)} passed")

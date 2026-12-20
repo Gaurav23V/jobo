@@ -193,7 +193,9 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
   likely employer mail only (hiring-platform and coding-test senders, LinkedIn
   application mail, application-shaped subjects, and your applied companies'
   names; Spam included, Trash excluded), never the whole inbox. Very common or
-  short company names (for example "Apple" or "Data") are not searched by name.
+  short company names and big consumer brands (for example "Apple" or "Data") are kept
+  out of bare `from:` search terms, so their mail is found only through the hiring-site
+  senders and application-phrase subjects.
   `jobo replies --print-queries` prints the exact searches a run would send
   (same code path), reads no mail and writes nothing, not even a migration (with no applied jobs it
   prints `no applied jobs - nothing to search`, and a run sends nothing).
