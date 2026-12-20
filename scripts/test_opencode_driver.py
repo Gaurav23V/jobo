@@ -60,6 +60,11 @@ PASSWORDS = [pw for pw in (personal.account_password(), agent_driver.submission_
 PASS = FAIL = SKIP = 0
 
 
+def summary_line() -> str:
+    """The last line of a run. `N/M passed` is the form scripts/run_isolated_regressions.py counts."""
+    return f"{PASS}/{PASS + FAIL} passed" + (f", {FAIL} FAILED" if FAIL else "") + (f", {SKIP} skipped" if SKIP else "")
+
+
 def check(label: str, cond: bool, extra: str = "") -> None:
     global PASS, FAIL
     if cond:
@@ -67,7 +72,7 @@ def check(label: str, cond: bool, extra: str = "") -> None:
         print(f"  ok   {label}")
     else:
         FAIL += 1
-        print(f"  FAIL {label} {extra}")
+        print(f"  FAIL {label} {extra}".encode("utf-8", "replace").decode("utf-8"))
 
 
 def fixture(name: str) -> list[str]:
@@ -80,7 +85,7 @@ def fixture(name: str) -> list[str]:
 class FakeProcess:
     """Stands in for OpenCodeProcess: replays stdout lines, writes the tool server's files."""
 
-    def __init__(self, lines, env, *, result=None, state=None, result_at=None, hang=False):
+    def __init__(self, lines, env, *, result=None, state=None, result_at=None, hang=False, server=None):
         self.lines, self.i, self.hang = list(lines), 0, hang
         self.killed = False
         cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
@@ -89,6 +94,18 @@ class FakeProcess:
         self.result, self.state = result, state or {}
         # write the verdict right after this many lines were read (default: at the last line)
         self.result_at = len(self.lines) if result_at is None else result_at
+        self.server = None
+        if server:
+            # a sleeping stand-in for the tool server whose command line is built the way the real
+            # config builds it ("server" = "own": this job's state path; "other": someone else's)
+            import subprocess
+            marker = str(self.state_path) if server == "own" else "/somewhere/else/other.state.json"
+            self.server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                            "module4/tool_server.py", "--job-state", marker],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.3)
+            state = dict(state or {}, pid=self.server.pid)
+            self.state = state
         if state:
             self.state_path.write_text(json.dumps(state))
 
@@ -186,6 +203,8 @@ def test_config():
     check("an explicit MCP timeout of 600000 ms", mcp["timeout"] == 600000)
     check("the MCP server is jobo's tool server run by this interpreter",
           mcp["command"][0] == sys.executable and mcp["command"][1].endswith("module4/tool_server.py"))
+    check("its command line carries this job's own state-file path (kill_tool_server checks it)",
+          mcp["command"][-2:] == ["--job-state", "/tmp/st.json"], str(mcp["command"]))
     check("the server gets the CDP port, job id, resume, cover and result path",
           mcp["environment"]["JOBO_TOOL_CDP_URL"].endswith(":9344") and mcp["environment"]["JOBO_TOOL_JOB_ID"] == "77"
           and mcp["environment"]["JOBO_TOOL_RESULT"] == "/tmp/res.json" and mcp["environment"]["JOBO_TOOL_COVER"] == "/tmp/c.pdf")
@@ -424,13 +443,23 @@ def test_fallback_decision():
         check("JOBO_APPLY_MODEL picks the primary", od.primary_model() == "claude-agent/opus")
     unblock()
 
-    # N2: a bad JOBO_CLAUDE_BLOCK_SEC never crashes the job that hit the quota error
+    # N2: a bad JOBO_MODEL_BLOCK_SEC never crashes the job that hit the quota error
     for bad in ("soon", "-5", "0", "1e999999", "nan"):
-        with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": bad}):
-            check(f"JOBO_CLAUDE_BLOCK_SEC={bad!r} falls back to the default", od.block_seconds() == od.DEFAULT_BLOCK_SEC)
-    with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": "120"}):
-        check("a good JOBO_CLAUDE_BLOCK_SEC is used", od.block_seconds() == 120)
-    with patch.dict(os.environ, {"JOBO_CLAUDE_BLOCK_SEC": "soon"}):
+        with patch.dict(os.environ, {"JOBO_MODEL_BLOCK_SEC": bad}):
+            check(f"JOBO_MODEL_BLOCK_SEC={bad!r} falls back to the default", od.block_seconds() == od.DEFAULT_BLOCK_SEC)
+    for huge in ("1e12", "1000000000000", "99999999999999999999"):
+        with patch.dict(os.environ, {"JOBO_MODEL_BLOCK_SEC": huge}):
+            check(f"JOBO_MODEL_BLOCK_SEC={huge} is clamped to a week, not an OverflowError", od.block_seconds() == od.MAX_BLOCK_SEC)
+    try:
+        until = od.block_model(PRIMARY, "huge", seconds=10**13)
+        check("block_model clamps a huge duration instead of overflowing datetime",
+              until - datetime.now(timezone.utc) <= timedelta(seconds=od.MAX_BLOCK_SEC + 5))
+    except OverflowError:
+        check("block_model clamps a huge duration instead of overflowing datetime", False, "OverflowError")
+    unblock()
+    with patch.dict(os.environ, {"JOBO_MODEL_BLOCK_SEC": "120"}):
+        check("a good JOBO_MODEL_BLOCK_SEC is used", od.block_seconds() == 120)
+    with patch.dict(os.environ, {"JOBO_MODEL_BLOCK_SEC": "soon"}):
         out = run_job(Spawner({"lines": fixture("quota"), "state": NO_ACTIONS},
                               {"lines": fixture("normal"), "result": FINISH_OK, "state": STATE_OK,
                                "result_at": finish_index(fixture("normal"))}), job_id=88070)
@@ -680,59 +709,85 @@ def test_sent_park():
 
 
 def test_driver_hardening():
-    print("\n[11] stop file, tool server kill, scrubbed event log")
+    print("\n[11] stop file, tool server kill (verified by pid AND command line), scrubbed event log")
     import subprocess
 
     # scripts/run_isolated_regressions.py refuses subprocesses it does not know (and sets JOBO_HOST_HOME):
     # the checks that start a real process are skipped there, the rest still run.
     real_processes = not os.environ.get("JOBO_HOST_HOME")
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
-    victim = None
+    lines = fixture("normal")
     if real_processes:
-        # S5: kill_tool_server touches only jobo's tool server, by its pid
-        server = subprocess.Popen(sleeper + ["module4/tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mark = "/tmp/jobo-job-1234.state.json"
+        server = subprocess.Popen(sleeper + ["module4/tool_server.py", "--job-state", mark], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        recycled = subprocess.Popen(sleeper + ["module4/tool_server.py", "--job-state", "/tmp/another-job.state.json"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        bare = subprocess.Popen(sleeper + ["module4/tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stranger = subprocess.Popen(sleeper, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             time.sleep(0.3)
-            check("kill_tool_server stops a process running tool_server.py", od.kill_tool_server(server.pid) is True)
+            check("kill_tool_server leaves a tool_server.py of ANOTHER job alone (a recycled pid)",
+                  od.kill_tool_server(recycled.pid, mark) is False and recycled.poll() is None)
+            check("... and one with no job marker on its command line", od.kill_tool_server(bare.pid, mark) is False and bare.poll() is None)
+            check("... and refuses to kill anything without a marker", od.kill_tool_server(server.pid) is False and server.poll() is None)
+            check("a pid that is not jobo's tool server is left alone", od.kill_tool_server(stranger.pid, mark) is False and stranger.poll() is None)
+            check("kill_tool_server stops this job's server (tool_server.py + its state path)", od.kill_tool_server(server.pid, mark) is True)
             try:
                 server.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
             check("... it is gone", server.poll() is not None)
-            check("a pid that is not jobo's tool server is left alone", od.kill_tool_server(stranger.pid) is False and stranger.poll() is None)
             check("no pid, pid 1 or a dead pid are no-ops",
-                  od.kill_tool_server(None) is False and od.kill_tool_server(1) is False and od.kill_tool_server(server.pid) is False)
+                  od.kill_tool_server(None, mark) is False and od.kill_tool_server(1, mark) is False
+                  and od.kill_tool_server(server.pid, mark) is False)
         finally:
-            for proc in (server, stranger):
+            for proc in (server, recycled, bare, stranger):
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
-        victim = subprocess.Popen(sleeper + ["tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.3)
-    else:
-        print("  SKIPPED: kill_tool_server on real processes (isolated regression harness)")
 
-    # the run kills the server named in the state file and writes the stop file first
-    try:
-        lines = fixture("normal")
-        state = dict(STATE_OK, pid=victim.pid) if victim else STATE_OK
-        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": state,
-                           "result_at": finish_index(lines), "hang": True})
+        # a run kills the server named in the state file when it is this job's ...
+        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines),
+                           "hang": True, "server": "own"})
         with patch.object(od, "FINISH_GRACE_SEC", 0.2):
             run_job(spawner, job_id=88080)
-        if victim:
-            try:
-                victim.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            check("the run ended: the tool server from the state file was killed", victim.poll() is not None)
+        victim = spawner.procs[0].server
+        try:
+            victim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("the run ended: the tool server named in the state file was killed", victim.poll() is not None)
         check("the stop file existed before the process group was closed", spawner.procs[0].stop_file_at_close)
-    finally:
-        if victim and victim.poll() is None:
-            victim.kill()
-        if victim:
-            victim.wait()
+        # ... and leaves a process that merely has the same pid alone
+        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines),
+                           "hang": True, "server": "other"})
+        with patch.object(od, "FINISH_GRACE_SEC", 0.2):
+            run_job(spawner, job_id=88082)
+        other = spawner.procs[0].server
+        time.sleep(0.3)
+        check("a pid in the state file whose command line names another job is NOT killed", other.poll() is None)
+        other.kill()
+        other.wait()
+
+        # raw bytes that are not UTF-8 on opencode's stdout must not kill the reader thread
+        proc = od.OpenCodeProcess([sys.executable, "-c",
+                                   "import sys; sys.stdout.buffer.write(b'\\xff\\xfe bad\\n{\"type\":\"step_finish\"}\\n')"],
+                                  dict(os.environ), TMP, TMP / "ocp.stderr")
+        got = []
+        while True:
+            line = proc.next_line(5)
+            if line is od._EOF or line is None:
+                break
+            got.append(line)
+        proc.close()
+        check("invalid UTF-8 on the process's stdout is replaced, not fatal (both lines arrive)",
+              len(got) == 2 and '"step_finish"' in got[1], str(got))
+    else:
+        print("  SKIPPED: kill_tool_server on real processes (isolated regression harness)")
+        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines), "hang": True})
+        with patch.object(od, "FINISH_GRACE_SEC", 0.2):
+            run_job(spawner, job_id=88080)
+        check("the stop file existed before the process group was closed", spawner.procs[0].stop_file_at_close)
 
     # N1: the event log is scrubbed after parsing (a quote or backslash in the password is escaped in raw JSON)
     pw = 'Zq"9\\x!Pw'
@@ -771,13 +826,129 @@ def test_doctor():
     (guess / "opencode").write_text("#!/bin/sh\n")
     check("runner=opencode with ~/.opencode/bin/opencode: OK",
           names(JOBO_APPLY_RUNNER="opencode")["opencode (apply agent)"].status == doctor.OK)
+    # Hermes is not the apply agent on this runner: its absence must not be reported as missing
+    got = names(JOBO_APPLY_RUNNER="opencode")
+    check("runner=opencode, no Hermes anywhere: 'hermes (apply agent)' and 'hermes jobo profile' are not MISSING",
+          got["hermes (apply agent)"].status == doctor.OK and got["hermes jobo profile"].status == doctor.OK,
+          f"{got['hermes (apply agent)']} {got['hermes jobo profile']}")
+    got = names()
+    check("default runner, no Hermes: both are still MISSING (unchanged)",
+          got["hermes (apply agent)"].status == doctor.MISSING and got["hermes jobo profile"].status in (doctor.MISSING, doctor.NEEDS_LOGIN),
+          f"{got['hermes (apply agent)']}")
 
 
-# --- [13] real opencode against a fake provider (skipped without opencode) ------------------------
+def test_surrogates_and_reports():
+    print("\n[12] lone surrogates never crash a run or reach storage; plan and run-report know parked jobs")
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from db.models import Base, JobModel
+    from module4 import persist, plan, run_report, sent_park
+    from module4.outcome_taxonomy import classify_outcome
+
+    engine = create_engine(f"sqlite:///{TMP / 'jobs_sur.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, autoflush=False)()
+
+    def add(jid, status=None, score=4):
+        session.add(JobModel(
+            id=jid, company_name=f"Co{jid}", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
+            applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
+            module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=score,
+            module3_resume_pdf_path="x.pdf", module3_cover_pdf_path="x.pdf", module4_attempts=0,
+            module4_last_status=status, module4_outcome=classify_outcome(applied=False, last_status=status)))
+        session.commit()
+        return session.get(JobModel, jid)
+
+    def storable(outcome) -> bool:
+        """What persist.record_failed_attempt + the audit/log writers need."""
+        try:
+            outcome.detail.encode("utf-8")
+            json.dumps(outcome.fields_filled).encode("utf-8")
+            persist.record_failed_attempt(session, add(900 + int(time.monotonic() * 1000) % 90000), outcome)
+            return True
+        except UnicodeError:
+            return False
+
+    lone = "\\ud800"  # a lone high surrogate, written the way a JSON stream carries it
+    quota = fixture("quota")
+    unblock()
+
+    # 3: a lone surrogate in an event no longer crashes run_once; the job is parked after a click
+    text_ev = '{"type":"text","part":{"text":"half an emoji ' + lone + ' here"}}'
+    tool_ev = '{"type":"tool_use","part":{"tool":"jobo_click","state":{"input":{"ref":"e1\\udfff"},"output":"x ' + lone + '"}}}'
+    spawner = Spawner({"lines": [text_ev, tool_ev] + quota, "state": acted(click=1)})
+    out = run_job(spawner, job_id=88090)
+    check("a lone surrogate in opencode events does not crash the run: the click is still parked, uncharged",
+          out.may_have_been_sent and runner._is_infra_failure(out.detail), out.detail)
+    check("... its detail is storable (record_failed_attempt does not raise)", storable(out))
+    log = next((TMP / "events").glob("job88090_*.events.jsonl"))
+    check("... and the event log is a readable UTF-8 file", "half an emoji" in log.read_text(encoding="utf-8"))
+    unblock()
+    spawner = Spawner({"lines": [text_ev]})
+    out = run_job(spawner, job_id=88091)
+    check("a no-verdict run whose last output holds a surrogate gives a storable detail",
+          out.detail.startswith("agent produced no verdict") and storable(out), out.detail)
+    odd = ['{"type":"text","part":["not","a","dict"]}', '{"type":"error","error":"just a string"}', "[1,2]"]
+    out = run_job(Spawner({"lines": odd}), job_id=88092)
+    check("events of an unknown shape are ignored, not fatal", out.status == "stuck" and "agent produced" in out.detail, out.detail)
+
+    # 4: a surrogate written into the verdict file (by an older or hostile server) is sanitized by the driver
+    bad = {"status": "stuck", "detail": "could not continue " + "\ud800" + " here", "fields_filled": {"k\udfff": "v\ud800"},
+           "mailto": ""}
+    lines = fixture("normal")
+    out = run_job(Spawner({"lines": lines, "result": bad, "state": STATE_OK, "result_at": finish_index(lines)}), job_id=88093)
+    check("a lone surrogate in the finish result becomes a replacement character; the outcome is storable",
+          out.status == "stuck" and "could not continue" in out.detail and storable(out), out.detail)
+
+    # 8: run-report files it as needing a person
+    for detail in ("agent produced no verdict; quota reached after the agent had acted (click_button x1); upload timeout",
+                   "agent produced no verdict; model provider quota reached on claude-agent/sonnet after the agent had acted"):
+        status = sent_park.status_for(detail)
+        sig = run_report.signature_for(status, "Acme")
+        check(f"run-report: {status[:50]}... -> signature parked:may_have_been_sent, bucket needs_g",
+              sig == "parked:may_have_been_sent" and run_report.suggested_bucket(sig) == "needs_g",
+              f"{sig} {run_report.suggested_bucket(sig)}")
+    check("run-report: an ordinary no-verdict failure is unchanged (fixable)",
+          run_report.suggested_bucket(run_report.signature_for("stuck: agent produced no verdict", "Acme")) == "fixable")
+
+    # 5: `jobo apply --plan`
+    session.query(JobModel).delete()
+    session.commit()
+    add(701, None, 5)
+    add(702, sent_park.status_for("quota after click_button x1"), 4)
+    rows = plan.build_plan(session)
+    byid = {r.job_id: r for r in rows}
+    check("plan (no --job-id): the parked job is listed, not hidden", set(byid) == {701, 702}, str(list(byid)))
+    check("... as NOT QUEUED, with the reason", not byid[702].queued and "may already have been sent" in byid[702].verdict, byid[702].verdict)
+    text = plan.render(rows)
+    check("... the rendering names the stored detail", "may have been sent: may_have_been_sent: quota after click_button x1" in text, text)
+    check("... and the other job is queued as before", byid[701].queued and byid[701].verdict == "apply" and "(1 queued" in text, text)
+    rows = plan.build_plan(session, job_id=702)
+    check("plan --job-id: the row says it is parked and runs only because it was named",
+          rows[0].queued and rows[0].verdict.startswith("PARKED (may have been sent)"), rows[0].verdict)
+    check("plan --force lists it the same way", any(r.job_id == 702 and r.verdict.startswith("PARKED") for r in plan.build_plan(session, force=True)))
+    session.close()
+
+
+def test_harness_counts_these_suites():
+    print("\n[13] scripts/run_isolated_regressions.py counts the summary line these suites print")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("jobo_isolated_harness", REPO / "scripts" / "run_isolated_regressions.py")
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    line = summary_line()
+    check("the real harness counter reads this suite's summary line as the number of checks",
+          harness.check_count(f"  ok   something\n{line}\n") == PASS + FAIL and PASS + FAIL > 0, line)
+    check("the old 'N passed, M failed' wording counted 0 (a failed suite) - the reason for the format",
+          harness.check_count(f"{PASS} passed, {FAIL} failed") == 0)
+
+
+# --- [14] real opencode against a fake provider (skipped without opencode) ------------------------
 
 
 def test_fake_provider_events():
-    print("\n[13] real opencode + a fake provider: the error events the driver relies on")
+    print("\n[14] real opencode + a fake provider: the error events the driver relies on")
     global SKIP
     binary = od.opencode_binary()
     if not binary:
@@ -849,12 +1020,13 @@ def main() -> int:
     try:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
-                   test_runner_switch, test_sent_park, test_driver_hardening, test_doctor, test_fake_provider_events):
+                   test_runner_switch, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
+                   test_harness_counts_these_suites, test_fake_provider_events):
             fn()
     finally:
         agent_driver._JOB = agent_driver._JobContext()
         shutil.rmtree(TMP, ignore_errors=True)
-    print(f"\n{PASS} passed, {FAIL} failed" + (f", {SKIP} skipped" if SKIP else ""))
+    print("\n" + summary_line())
     return 1 if FAIL else 0
 
 

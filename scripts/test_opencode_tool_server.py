@@ -328,7 +328,7 @@ def test_action_counting():
     with patch.object(agent_driver, "_resolve_click", return_value="Submit refused, resume not verified: x"):
         call(s, "click_button", label="Submit application")
     st = state_of()
-    check("a submit the resume gate refused sent nothing and is not counted", st["action_total"] == 0 and st["submit_like_clicks"] == 0, str(st))
+    check("a submit the resume gate refused sent nothing and is not counted", st["action_total"] == 0, str(st))
     s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
     with patch.object(agent_driver, "_resolve_slider", return_value="SLIDER_SOLVED"):
         call(s, "solve_slider")
@@ -411,6 +411,17 @@ def test_hardening():
     saved = json.dumps(json.loads((TMP / "result.json").read_text()))
     check("finish scrubs the mailto, the field keys and case-changed values",
           pw not in saved and quote(pw, safe="") not in saved and pw.upper() not in saved, saved)
+
+    # a lone surrogate in finish is replaced, so the result file and everything downstream is storable
+    s = new_server()
+    call(s, "finish", status="stuck", detail="could not go on \ud800 here", mailto="mailto:a@b.c?subject=\udfff",
+         fields_filled={"Na\udc00me": "va\ud800lue"})
+    raw = (TMP / "result.json").read_bytes()
+    res = json.loads(raw)
+    flat = json.dumps(res, ensure_ascii=False)
+    check("finish: lone surrogates in detail, mailto and fields are replaced before the result file is written",
+          b"\\ud8" not in raw and b"\\udc" not in raw and b"\\udf" not in raw and flat.encode("utf-8")
+          and "could not go on" in res["detail"] and "Name" in "".join(res["fields_filled"]).replace("?", ""), raw.decode()[:300])
 
     # N3 protocol hardening
     s = new_server()
@@ -673,7 +684,7 @@ def test_resume_gate():
     check("a ref click on Submit is blocked before the upload", err and "Submit refused" in text, text)
     check("... and the page was not submitted", s.browser._s().evaluate("window.submitted||0") == 0)
     check("... and the blocked click is not counted as a send",
-          json.loads((TMP / "state.json").read_text())["submit_like_clicks"] == 0)
+          json.loads((TMP / "state.json").read_text())["action_total"] == 0)
     err, text = call(s, "click_button", label="Submit application")
     check("click_button (the driver-side gate) refuses it too", "refused" in text.lower(), text)
     check("... still not submitted", s.browser._s().evaluate("window.submitted||0") == 0)
@@ -685,8 +696,8 @@ def test_resume_gate():
     check("after the verified upload the same click goes through",
           not err and s.browser._s().evaluate("window.submitted||0") == 1, text)
     state = json.loads((TMP / "state.json").read_text())
-    check("the state file carries the resume evidence and the submit-like click",
-          state["resume"]["uploads_ok"] == 1 and state["submit_like_clicks"] >= 1, str(state))
+    check("the state file carries the resume evidence and the click",
+          state["resume"]["uploads_ok"] == 1 and state["actions"].get("click", 0) >= 1, str(state))
 
 
 def test_captcha_flag():
@@ -832,7 +843,6 @@ def test_live_labels_tabs_and_reconnect():
     ref = ref_of(v, "button", "Next")
     s.browser._s().evaluate("document.getElementById('b').textContent = 'Submit application'")
     err, text = call(s, "click", ref=ref)
-    check("the submit-like check reads the live label too", state_of()["submit_like_clicks"] == 1, str(state_of()))
     check("the reply names the label the control has now", "Submit application" in text, text[:200])
 
     # S7b: a tab opened between two views is followed, even though an action ran in between
@@ -885,7 +895,8 @@ def main() -> int:
         stop_browser()
         agent_driver._JOB = agent_driver._JobContext()
         shutil.rmtree(TMP, ignore_errors=True)
-    print(f"\n{PASS} passed, {FAIL} failed" + (f", {SKIP} browser groups skipped" if SKIP else ""))
+    # `N/M passed` is the form scripts/run_isolated_regressions.py counts
+    print(f"\n{PASS}/{PASS + FAIL} passed" + (f", {FAIL} FAILED" if FAIL else "") + (f", {SKIP} browser groups skipped" if SKIP else ""))
     return 1 if FAIL else 0
 
 
