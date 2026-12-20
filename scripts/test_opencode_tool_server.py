@@ -33,8 +33,17 @@ sys.path.insert(0, str(REPO))
 TMP = Path(tempfile.mkdtemp(prefix="jobo_oc_tools_"))
 os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
-from module4 import agent_driver, otp_lookup, tool_server, upload_names  # noqa: E402
+from module4 import (  # noqa: E402
+    agent_driver, browser_session, form_filler, otp_lookup, submission_audit, tool_server, uploader, upload_names)
 from policy import personal  # noqa: E402
+
+def _never_launch_a_browser(*args, **kwargs):
+    raise AssertionError("tests must never launch or recover the production browser (port 9333)")
+
+
+# form_filler._ensure_browser would otherwise "recover" an unreachable CDP URL by starting Chrome on
+# the production port with the default profile ($HOME/jobo-linkedin-profile).
+browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 PASS = FAIL = SKIP = 0
 PASSWORDS = [pw for pw in (personal.account_password(), tool_server.account_guard.STANDARD_PASSWORD) if pw]
@@ -303,6 +312,197 @@ def test_email_code_stub():
     check("no mail -> a plain 'could not be retrieved' reply", "No verification code could be retrieved" in text, text)
 
 
+def state_of() -> dict:
+    return json.loads((TMP / "state.json").read_text())
+
+
+def test_action_counting():
+    print("\n[8b] every call that could send the application is counted (the fallback re-run depends on it)")
+    for label in ("Next", "Confirm", "Done", "Review", "Complete", "Submit application", "Continue"):
+        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+        with patch.object(agent_driver, "_resolve_click", return_value="CLICKED: x"):
+            call(s, "click_button", label=label)
+        st = state_of()
+        check(f"click_button {label!r} is counted", st["actions"].get("click_button") == 1 and st["action_total"] == 1, str(st["actions"]))
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(agent_driver, "_resolve_click", return_value="Submit refused, resume not verified: x"):
+        call(s, "click_button", label="Submit application")
+    st = state_of()
+    check("a submit the resume gate refused sent nothing and is not counted", st["action_total"] == 0 and st["submit_like_clicks"] == 0, str(st))
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(agent_driver, "_resolve_slider", return_value="SLIDER_SOLVED"):
+        call(s, "solve_slider")
+    check("solve_slider is counted", state_of()["actions"] == {"solve_slider": 1})
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(agent_driver, "_resolve_upload", return_value="UPLOAD_FAILED: none"):
+        call(s, "upload_file", kind="resume")
+    check("upload_file is counted", state_of()["actions"] == {"upload_file": 1})
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(agent_driver, "_resolve_fields_listing", return_value="FIELDS_LISTED: 1 control(s)"), \
+            patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: a | text | a = 'b'"), \
+            patch.object(form_filler, "listed_field", return_value=("text", "Notes")):
+        call(s, "list_fields")
+        call(s, "set_field", number=1, value="plain text")
+    check("list_fields and a set_field that sent no key or click count nothing", state_of()["action_total"] == 0, str(state_of()))
+    check("the state file names the tool server's pid (the driver kills it by pid)", state_of()["pid"] == os.getpid())
+
+    # set_field's widget driver sends real keys and mouse presses through the helpers' CDP clients.
+    class FakeWS:
+        def __init__(self):
+            self.owner = None
+        def settimeout(self, t): pass
+        def send(self, m): pass
+        def recv(self):
+            return json.dumps({"id": self.owner._id})
+        def close(self): pass
+
+    def fake_cdp(cls):
+        c = object.__new__(cls)
+        c.ws = FakeWS()
+        c.ws.owner = c
+        c._id = 0
+        c.deadline = None
+        return c
+
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    check("all three CDP helper clients are counted", all(getattr(c, "_jobo_counted", False)
+                                                         for c in (uploader._Cdp, form_filler._Cdp, tool_server.clicker._Cdp)))
+    for cls in (form_filler._Cdp, uploader._Cdp):
+        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+        cdp = fake_cdp(cls)
+        cdp.call("Input.insertText", {"text": "typing"})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter"})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": 1, "y": 1})
+        check(f"{cls.__module__.split('.')[-1]}: typing, key-up and mouse-up are not actions", s.snapshot_state()["action_total"] == 0)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "text": "\r"})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": 1, "y": 1})
+        acts = s.snapshot_state()["actions"]
+        check(f"{cls.__module__.split('.')[-1]}: an Enter key-down and a mouse press are counted",
+              acts.get("helper_key") == 1 and acts.get("helper_mouse") == 1, str(acts))
+        check("... and the first one is on disk at once (a crash mid-call still counts)", state_of()["action_total"] >= 1)
+
+
+def test_hardening():
+    print("\n[8c] scrubbing variants, protocol hardening, stop file, stdout discipline")
+    pw = PASSWORDS[0]
+    from urllib.parse import quote
+
+    scrub = submission_audit.scrub_passwords
+    check("scrub: exact, upper-case and lower-case forms", all(pw not in scrub(f"x {v} y") for v in (pw, pw.upper(), pw.lower())))
+    check("scrub: URL-encoded forms (mailto body, query string)",
+          all(quote(pw, safe="") not in scrub(f"mailto:a@b.c?body={v}") for v in (quote(pw, safe=""), quote(pw))))
+    check("scrub: the JSON-escaped form", "[redacted]" in scrub(json.dumps({"k": 'say "' + pw + '"'})) and pw not in scrub(json.dumps(pw)))
+    check("scrub: unrelated text is untouched", scrub("Backend Engineer, Remote") == "Backend Engineer, Remote")
+    odd = 'Zq"9\\x!Pw'
+    with patch.object(submission_audit, "_known_passwords", return_value=[odd]):
+        check("scrub_obj scrubs values and keys BEFORE they are serialized (quote/backslash passwords)",
+              odd not in json.dumps(submission_audit.scrub_obj({odd: ["a " + odd, {"n": odd}]})) and
+              json.dumps(odd)[1:-1] not in json.dumps(submission_audit.scrub_obj({odd: [odd]})))
+        log = TMP / "tools.log"
+        log.unlink(missing_ok=True)
+        s = new_server(JOBO_TOOL_LOG=log)
+        call(s, "open_url", url="http://x.example/?p=" + odd)
+        text = log.read_text()
+        check("tools.log never holds a password with a quote or backslash in it",
+              odd not in text and json.dumps(odd)[1:-1] not in text and "[redacted]" in text, text)
+    s = new_server()
+    call(s, "finish", status="email_apply", detail="mail", mailto="mailto:j@x.org?body=" + quote(pw, safe=""),
+         fields_filled={"Password " + pw: "x", "Note": pw.upper()})
+    saved = json.dumps(json.loads((TMP / "result.json").read_text()))
+    check("finish scrubs the mailto, the field keys and case-changed values",
+          pw not in saved and quote(pw, safe="") not in saved and pw.upper() not in saved, saved)
+
+    # N3 protocol hardening
+    s = new_server()
+    for bad in ([], {}, None, 7, ["finish"]):
+        r = rpc(s, "tools/call", {"name": bad, "arguments": {}})
+        check(f"a non-string tool name {bad!r} is an error reply, not a crash", r.get("error", {}).get("code") == -32602, str(r))
+    with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("bad \ud800 text \udfff")):
+        out = io.StringIO()
+        msgs = [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "view_page", "arguments": {}}} for i in (1, 2)]
+        tool_server.serve(new_server(), io.StringIO("\n".join(json.dumps(m) for m in msgs) + "\n"), out)
+    replies = [json.loads(x) for x in out.getvalue().splitlines()]
+    check("a lone surrogate in page text is replaced; the reply is valid, encodable JSON; the server stays up",
+          len(replies) == 2 and "text" in replies[0]["result"]["content"][0]["text"]
+          and out.getvalue().encode("utf-8"), out.getvalue()[:200])
+    with patch.object(submission_audit, "scrub_passwords", side_effect=ValueError("malformed secrets.json")), \
+            patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("a page " + pw)):
+        r = rpc(new_server(), "tools/call", {"name": "view_page", "arguments": {}})
+    body = r["result"]["content"][0]["text"]
+    check("if scrubbing itself fails the reply is withheld (never sent unscrubbed) and is an error",
+          r["result"]["isError"] and pw not in body and "withheld" in body, body)
+    with patch.object(agent_driver._JobContext, "absorb_page_evidence", side_effect=ValueError("bad json")):
+        s = new_server(JOBO_RESUME_GUARD_FILE=TMP / "g.json", JOBO_TOOL_RESUME=REPO / "personal.example/resume.pdf")
+        with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("a page")):
+            err, text = call(s, "view_page")
+        check("an error in post-call bookkeeping still yields the reply", not err and text == "a page", text)
+    with patch.object(tool_server.ToolServer, "handle", side_effect=RuntimeError("boom")):
+        out = io.StringIO()
+        tool_server.serve(new_server(), io.StringIO('{"jsonrpc":"2.0","id":5,"method":"ping"}\n'), out)
+    r = json.loads(out.getvalue())
+    check("an exception while handling a request is answered as an internal error with the request's id",
+          r["id"] == 5 and r["error"]["code"] == -32603, out.getvalue())
+    class Unencodable(io.StringIO):
+        hit = False
+
+        def write(self, text):
+            if "SURR" in text and not self.hit:
+                Unencodable.hit = True
+                raise UnicodeEncodeError("utf-8", "x", 0, 1, "surrogates not allowed")
+            return super().write(text)
+
+    out = Unencodable()
+    reqs = ('{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"view_page","arguments":{}}}\n'
+            '{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+    with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("SURR")):
+        tool_server.serve(new_server(), io.StringIO(reqs), out)
+    got = [json.loads(x) for x in out.getvalue().splitlines()]
+    check("a reply that cannot be written is answered with an error and the loop goes on",
+          [g["id"] for g in got] == [6, 7] and got[0]["error"]["code"] == -32603, out.getvalue())
+
+    # S5: the stop file
+    stop = TMP / "job.stop"
+    stop.unlink(missing_ok=True)
+    s = new_server(JOBO_TOOL_STOP=stop)
+    with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("a page")):
+        err, text = call(s, "view_page")
+    check("no stop file: calls run", not err and text == "a page", text)
+    stop.write_text("stop")
+    with patch.object(agent_driver, "_resolve_slider", side_effect=AssertionError("must not run")):
+        err, text = call(s, "solve_slider")
+    check("with the stop file present a call is refused and runs nothing", err and "stopped by the driver" in text, text)
+    out = io.StringIO()
+    s = new_server(JOBO_TOOL_STOP=stop)
+    reqs = "\n".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "view_page", "arguments": {}}}) for i in (1, 2, 3))
+    tool_server.serve(s, io.StringIO(reqs + "\n"), out)
+    check("... and the server then exits instead of waiting for more requests", len(out.getvalue().splitlines()) == 1, out.getvalue())
+    stop.unlink()
+
+    # S8d: stdout carries protocol only, even if a helper prints
+    def noisy(self, a):
+        print("NOISE FROM A HELPER")
+        sys.stdout.write("MORE NOISE\n")
+        return tool_server._text("clean reply")
+
+    fake_in = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"view_page","arguments":{}}}\n')
+    fake_out = io.StringIO()
+    new_server()  # resets the guards' module state
+    real_in, real_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = fake_in, fake_out
+    try:
+        with patch.object(tool_server.ToolServer, "t_view_page", noisy), patch.dict(os.environ, {
+                "JOBO_TOOL_JOB_ID": "77001", "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")}):
+            rc = tool_server.main()
+        restored = sys.stdout is fake_out
+    finally:
+        sys.stdin, sys.stdout = real_in, real_out
+    lines = fake_out.getvalue().splitlines()
+    check("main(): stdout holds protocol lines only (a helper's print goes to stderr)",
+          rc == 0 and len(lines) == 1 and json.loads(lines[0])["result"]["content"][0]["text"] == "clean reply"
+          and "NOISE" not in fake_out.getvalue(), fake_out.getvalue())
+    check("main() puts sys.stdout back", restored)
+
+
 # --- part 2: a real headless Chrome ---------------------------------------------------
 
 PAGES = {
@@ -321,6 +521,19 @@ PAGES = {
                 '<a href="/form" target="_blank">Apply on company website</a>',
     "/plain": "<!doctype html><title>Plain</title><h1>Plain</h1>"
               "<button id=b onclick=\"this.textContent='done'\">Press me</button>",
+    "/pw": """<!doctype html><title>Account</title><h1>Create account</h1>
+<label for=n1>Nickname</label><input id=n1>
+<label for=p1>Password</label><input id=p1 type=password value="hunter2secret">
+<label for=p2>Show password</label><input id=p2 type=password>
+<input id=p3 type=password aria-label="Email address">
+<label for=t1>Show password</label><input id=t1>
+<label for=t2>Confirm password</label><input id=t2>""",
+    "/one": """<!doctype html><title>One field</title><h1>One field</h1>
+<form onsubmit="event.preventDefault(); window.submitted=(window.submitted||0)+1">
+<label for=q>Full name</label><input id=q></form>""",
+    "/relabel": """<!doctype html><title>Wizard</title><h1>Step</h1>
+<label for=cv>Resume</label><input id=cv type=file>
+<button type=button id=b onclick="window.clicked=(window.clicked||0)+1">Next</button>""",
 }
 
 
@@ -508,18 +721,165 @@ def test_new_tab_and_screenshot():
           img["type"] == "image" and img["mimeType"] == "image/jpeg" and len(img["data"]) > 500)
 
 
+def listed_number(listing: str, label: str) -> int:
+    m = re.search(rf"#(\d+)\s+{re.escape(label)}\b", listing)
+    assert m, f"no #{label!r} in:\n{listing}"
+    return int(m.group(1))
+
+
+def test_browser_action_counting():
+    print("\n[14] real browser: clicks and keys are counted, plain typing and reading are not")
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/form")
+    _, v = call(s, "view_page")
+    call(s, "scroll", direction="down")
+    call(s, "screenshot")
+    call(s, "type_text", ref=ref_of(v, "textbox", "First name"), text="Alex")
+    check("opening, viewing, scrolling, a screenshot and typing count nothing", state_of()["action_total"] == 0, str(state_of()["actions"]))
+    _, v = call(s, "view_page")
+    call(s, "click", ref=ref_of(v, "button", "Submit application"))
+    check("a ref click is counted", state_of()["actions"].get("click") == 1, str(state_of()["actions"]))
+    for key, name in (("Enter", "Enter before anything was typed"), ("Space", "Space on a focused button"), ("Tab", "Tab")):
+        s = browser_server()
+        call(s, "open_url", url=Env.site + "/plain")
+        call(s, "press_key", key=key)
+        check(f"press_key {name} is counted", state_of()["actions"].get("press_key") == 1 and state_of()["action_total"] == 1,
+              str(state_of()["actions"]))
+
+    # set_field on a one-field form: setting its value never submits, and sends no key
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/one")
+    err, listing = call(s, "list_fields")
+    n = listed_number(listing, "Full name")
+    err, text = call(s, "set_field", number=n, value="Alex Example")
+    check("set_field filled the one-field form", not err and s.browser._s().evaluate("document.getElementById('q').value") == "Alex Example", text)
+    check("... and did NOT submit it (a text box is set by value, not by an Enter key)",
+          s.browser._s().evaluate("window.submitted||0") == 0)
+    check("... and no key or mouse press was sent", state_of()["action_total"] == 0, str(state_of()["actions"]))
+
+
+def test_password_inputs_live():
+    print("\n[15] password inputs: the live type decides (type_text, set_field), listings hide their values")
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/pw")
+    err, listing = call(s, "list_fields")
+    check("list_fields masks the value of a password input", "hunter2secret" not in listing and "[hidden]" in listing, listing)
+    _, v = call(s, "view_page", full=True)
+    check("view_page never prints a password input's value", "hunter2secret" not in v, v)
+    pw_num = listed_number(listing, "Password")
+    boom = patch.object(agent_driver, "_resolve_field", side_effect=AssertionError("handler must not run"))
+
+    # S2: set_field checks the LIVE input type, with a missing or a stale listing
+    with boom:
+        err, text = call(s, "set_field", number=pw_num, value="hello")
+    check("set_field refuses a password input (listing says password)", err and "password field" in text.lower(), text)
+    with boom, patch.object(form_filler, "listed_field", return_value=None):
+        err, text = call(s, "set_field", number=pw_num, value="hello")
+    check("... also with no listing at all", err and "password field" in text.lower(), text)
+    with boom, patch.object(form_filler, "listed_field", return_value=("text", "Nickname")):
+        err, text = call(s, "set_field", number=pw_num, value="hello")
+    check("... also when a stale listing calls that number a text box", err and "password field" in text.lower(), text)
+    other = listed_number(listing, "Email address") if "Email address" in listing else None
+    if other:
+        with boom, patch.object(form_filler, "listed_field", return_value=None):
+            err, text = call(s, "set_field", number=other, value="hello")
+        check("... also a password input that carries a non-password label", err and "password field" in text.lower(), text)
+    check("... and the password input is still the way it was", s.browser._s().evaluate("document.getElementById('p1').value") == "hunter2secret")
+    nick = listed_number(listing, "Nickname")
+    with patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: Nickname = 'x'") as handler:
+        err, text = call(s, "set_field", number=nick, value="hello")
+    check("a normal text box still goes through to the handler", not err and handler.called, text)
+
+    # S3 + S8a: type_text, the live type first, the label exception only for non-password inputs
+    _, v = call(s, "view_page")
+    for name, ident in (("Password", "p1"), ("Show password", "p2"), ("Email address", "p3")):
+        _, v = call(s, "view_page")
+        ref = ref_of(v, "textbox", name) if name != "Show password" else re.findall(r'textbox "Show password"[^\n]*?\[ref=(e\d+)\]', v)[0]
+        err, text = call(s, "type_text", ref=ref, text="hello")
+        check(f"type_text refuses the type=password input labelled {name!r} even for a plain value",
+              err and "password field" in text.lower() and s.browser._s().evaluate(f"document.getElementById('{ident}').value") in ("", "hunter2secret"), text)
+    _, v = call(s, "view_page")
+    refs = re.findall(r'textbox "Show password"[^\n]*?\[ref=(e\d+)\]', v)
+    err, text = call(s, "type_text", ref=refs[-1], text="hello")
+    check("a plain text box whose label says 'Show password' is not a password input: typing is allowed",
+          not err and s.browser._s().evaluate("document.getElementById('t1').value") == "hello", text)
+    _, v = call(s, "view_page")
+    err, text = call(s, "type_text", ref=ref_of(v, "textbox", "Confirm password"), text="hello")
+    check("a type=text box labelled 'Confirm password' (a password box after its show toggle) is refused by its label",
+          err and "password field" in text.lower() and s.browser._s().evaluate("document.getElementById('t2').value") == "", text)
+    _, v = call(s, "view_page")
+    err, text = call(s, "type_text", ref=ref_of(v, "textbox", "Nickname"), text="hello")
+    check("an ordinary box takes an ordinary value", not err, text)
+
+
+def test_live_labels_tabs_and_reconnect():
+    print("\n[16] labels read live at action time, tabs opened between views, a dropped websocket")
+    # S7a: a control relabelled in place between the view and the click
+    resume = upload_names.prepare(77002, str(REPO / "personal.example/resume.pdf"), "resume")
+    guard_file = str(upload_names.copies_dir() / "77002" / "resume_guard.json")
+    s = browser_server(JOBO_TOOL_RESUME=resume, JOBO_RESUME_GUARD_FILE=guard_file, JOBO_TOOL_JOB_ID="77002")
+    call(s, "open_url", url=Env.site + "/relabel")
+    _, v = call(s, "view_page")
+    ref = ref_of(v, "button", "Next")
+    s.browser._s().evaluate("document.getElementById('b').textContent = 'Submit application'")
+    err, text = call(s, "click", ref=ref)
+    check("a button relabelled to 'Submit application' after the view is gated as a submit (resume not uploaded)",
+          err and "Submit refused" in text, text)
+    check("... and it was not clicked", s.browser._s().evaluate("window.clicked||0") == 0)
+    s = browser_server(JOBO_TOOL_JOB_ID="77003")
+    call(s, "open_url", url=Env.site + "/relabel")
+    _, v = call(s, "view_page")
+    ref = ref_of(v, "button", "Next")
+    s.browser._s().evaluate("document.getElementById('b').textContent = 'Submit application'")
+    err, text = call(s, "click", ref=ref)
+    check("the submit-like check reads the live label too", state_of()["submit_like_clicks"] == 1, str(state_of()))
+    check("the reply names the label the control has now", "Submit application" in text, text[:200])
+
+    # S7b: a tab opened between two views is followed, even though an action ran in between
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/plain")
+    _, v = call(s, "view_page")
+    s.browser._s().call("Runtime.evaluate", {"expression": f"window.open('{Env.site}/form'); 1", "userGesture": True})
+    time.sleep(0.6)
+    err, text = call(s, "click", ref=ref_of(v, "button", "Press me"))
+    _, v = call(s, "view_page")
+    check("a tab that opened before the click is the page of the next view", "Apply to Acme" in v, v[:200])
+    check("... which says how many tabs there are", "2 tabs are open" in v, v[:200])
+
+    # S7c: the page websocket dropped
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/plain")
+    s.browser.session.ws.close()
+    err, text = call(s, "view_page")
+    check("view_page after a dropped websocket reconnects and answers", not err and "Press me" in text, text[:200])
+    _, v = call(s, "view_page")
+    s.browser.session.ws.close()
+    err, text = call(s, "click", ref=ref_of(v, "button", "Press me"))
+    err2, text2 = call(s, "view_page")
+    check("an action after a drop reconnects (its first reply may be an error, the next call works)",
+          not err2 and ("Press me" in text2 or "done" in text2), text + " | " + text2[:100])
+    s = browser_server()
+    call(s, "open_url", url=Env.site + "/plain")
+    s.browser.session.ws.close()
+    first = call(s, "scroll", direction="down")
+    second = call(s, "scroll", direction="down")
+    check("a tool that talks to the page directly (scroll) recovers on the call after a drop", not second[0], f"{first} {second}")
+
+
 def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
-               test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub):
+               test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
+               test_action_counting, test_hardening):
         fn()
     global SKIP
     try:
         if not start_browser():
-            SKIP = 5
-            print("\n[9-13] SKIPPED: no Chrome/Chromium found (set JOBO_CHROME_BIN)")
+            SKIP = 8
+            print("\n[9-16] SKIPPED: no Chrome/Chromium found (set JOBO_CHROME_BIN)")
         else:
             for fn in (test_stale_refs, test_typing_guards, test_resume_gate, test_captcha_flag,
-                       test_new_tab_and_screenshot):
+                       test_new_tab_and_screenshot, test_browser_action_counting, test_password_inputs_live,
+                       test_live_labels_tabs_and_reconnect):
                 fn()
     finally:
         stop_browser()

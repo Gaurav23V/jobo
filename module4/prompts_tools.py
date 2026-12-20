@@ -427,7 +427,7 @@ opened or supplied options is a control/loading failure, not proof that the
 candidate's school or answer is absent from the database.
 
 **Two fields can share a label: check what the control already holds.** The
-numbered list shows `current='...'` for any control with a committed value. If
+numbered list shows `currently='...'` for any control with a committed value. If
 you ask for a country and the reply says the control already holds `+91`, you
 are on the phone dial-code picker, not the country field: list_fields again and
 pick the OTHER one (Greenhouse does this routinely).
@@ -437,7 +437,7 @@ most expensive mistake available to you (one agent spent its whole remaining
 budget firing manual clicks at a react-select, which does not work under
 automation). A FIELD_SET_FAILED is INFORMATION, not a dead end. It means one of:
   - the value is not in the site's list (pick from the list it printed)
-  - you are on the wrong control (list_fields, read `current=`)
+  - you are on the wrong control (list_fields, read `currently=`)
   - the form re-rendered (list_fields for fresh numbers)
 Each has a next call. Use it. Manual clicking is reserved for controls the
 field lister does not expose at all, and even then give it two attempts, not

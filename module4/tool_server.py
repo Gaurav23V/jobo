@@ -36,6 +36,7 @@ Configuration comes from the environment the driver puts in the MCP config:
   JOBO_TOOL_RESULT         file finish() writes
   JOBO_TOOL_STATE          file rewritten after every call (counters, flags)
   JOBO_TOOL_SOURCE_URL / _COMPANY / JOBO_TOOL_LOG / JOBO_TOOL_MAX_CALLS
+  JOBO_TOOL_STOP           a file the driver creates to stop the server: checked before every call
   JOBO_RESUME_GUARD_FILE   the resume guard's state file (as in agent_driver)
   JOBO_MAIL_TOOLS=1        offer get_email_code
 """
@@ -58,7 +59,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from module4 import agent_driver, cdp_browser, easy_apply, submission_audit  # noqa: E402
+from module4 import agent_driver, cdp_browser, clicker, easy_apply, form_filler, submission_audit, uploader  # noqa: E402
 
 logger = logging.getLogger("jobo.tool_server")
 
@@ -76,6 +77,59 @@ MAX_FULL_CHARS = 60000
 # Tools that put input into the page. A flagged captcha wall refuses all of them.
 INPUT_TOOLS = {"click", "type_text", "press_key", "set_field", "upload_file", "click_button",
                "solve_slider", "get_email_code"}
+
+
+# Tools whose call can change what the site has received. The driver re-runs a job on
+# another model after a quota error ONLY when none of these ran, so every one is
+# counted before it acts (a crash mid-action still counts).
+ACTION_TOOLS = ("click", "click_button", "press_key", "solve_slider", "upload_file")
+
+_ACTIVE: list = []  # the ToolServer whose set_field/upload calls the CDP hook reports to
+
+
+def _install_input_hook() -> None:
+    """Count every key press and mouse press any helper sends through CDP.
+
+    set_field is not a typing tool only: form_widgets drives comboboxes with real Enter,
+    Arrow and Tab keys (Workday prompts search on Enter) and real mouse presses. A key
+    in a form can submit it, so each one is an action for the fallback decision.
+    Typing (Input.insertText) is not: it cannot submit."""
+    for cls in (uploader._Cdp, form_filler._Cdp, clicker._Cdp):
+        if getattr(cls, "_jobo_counted", False):
+            continue
+        real = cls.call
+
+        def counted(self, method, params=None, *a, _real=real, **kw):
+            if _ACTIVE:
+                kind = None
+                if method == "Input.dispatchKeyEvent" and (params or {}).get("type") in ("keyDown", "rawKeyDown", "char"):
+                    kind = "key"
+                elif method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mousePressed":
+                    kind = "mouse"
+                if kind:
+                    _ACTIVE[-1].note_helper_input(kind)
+            return _real(self, method, params, *a, **kw)
+
+        cls.call = counted
+        cls._jobo_counted = True
+
+
+def _mask_password_values() -> None:
+    """list_fields prints `currently='<value>'` for every control with a value. A password
+    box holds a password; the model never needs to see it."""
+    if getattr(form_filler.list_fields, "_jobo_masked", False):
+        return
+    real = form_filler.list_fields
+
+    def masked(cdp_url, start=1):
+        result = real(cdp_url, start)
+        for f in getattr(result, "fields", None) or []:
+            if f.kind == "password" and f.value:
+                f.value = "[hidden]"
+        return result
+
+    masked._jobo_masked = True  # type: ignore[attr-defined]
+    form_filler.list_fields = masked
 
 
 def _load_plugin(name: str):
@@ -221,6 +275,7 @@ class ToolServer:
         self.source_url = env.get("JOBO_TOOL_SOURCE_URL", "").strip()
         self.company = env.get("JOBO_TOOL_COMPANY", "").strip()
         self.log_path = env.get("JOBO_TOOL_LOG", "").strip()
+        self.stop_path = env.get("JOBO_TOOL_STOP", "").strip()
         self.max_calls = int(env.get("JOBO_TOOL_MAX_CALLS", "") or DEFAULT_MAX_CALLS)
         self.mail_tools = env.get("JOBO_MAIL_TOOLS", "").strip() == "1"
         # The plugin's guards read these (they were written for a Hermes process).
@@ -241,7 +296,11 @@ class ToolServer:
         self.calls = 0
         self.counts: dict[str, int] = {}
         self.finished = False
+        self.stopped = False
         self.submit_like = 0
+        # Everything counted toward "this job may already have been sent" (see ACTION_TOOLS).
+        self.actions: dict[str, int] = {}
+        self._input_events = 0
         self.captcha: dict = {"active": False, "kind": "", "host": "", "seen": False}
         self.field_failures: dict[str, int] = {}
         self.fields_set: set[str] = set()
@@ -264,7 +323,24 @@ class ToolServer:
         except Exception:  # pragma: no cover - bookkeeping only
             pass
         self.tools = {t["name"]: t for t in tool_definitions(self.mail_tools)}
+        _install_input_hook()
+        _mask_password_values()
+        _ACTIVE[:] = [self]
         self._write_state()
+
+    def note_action(self, name: str, n: int = 1) -> None:
+        self.actions[name] = self.actions.get(name, 0) + n
+
+    def note_helper_input(self, kind: str) -> None:
+        """A helper (set_field's widget driver, the clicker, the uploader) sent a key or a
+        mouse press. Reported at once: a crash before the call returns still counts."""
+        self.note_action(f"helper_{kind}")
+        self._input_events += 1
+        if self._input_events == 1:
+            self._write_state()
+
+    def stop_requested(self) -> bool:
+        return bool(self.stop_path) and os.path.exists(self.stop_path)
 
     @staticmethod
     def _resume_guard_state(job, state_file: str) -> None:
@@ -307,8 +383,8 @@ class ToolServer:
             return self._rpc_result(mid, {"tools": list(self.tools.values())})
         if method == "tools/call":
             name = params.get("name")
-            if name not in self.tools:
-                return self._rpc_error(mid, -32602, f"Unknown tool: {name}")
+            if not isinstance(name, str) or name not in self.tools:
+                return self._rpc_error(mid, -32602, f"Unknown tool: {str(name)[:80]}")
             args = params.get("arguments")
             return self._rpc_result(mid, self.call_tool(name, args if isinstance(args, dict) else {}))
         return self._rpc_error(mid, -32601, f"Method not found: {method}")
@@ -328,7 +404,12 @@ class ToolServer:
         self.counts[name] = self.counts.get(name, 0) + 1
         started = time.monotonic()
         try:
-            if self.finished and name != "finish":
+            if self.stop_requested():
+                # The driver ended this run (deadline, step budget, finish seen). Nothing may
+                # act on the page any more, even if opencode's tool server child outlives it.
+                self.stopped = True
+                result = _error("This job was stopped by the driver. Do not call any more tools.")
+            elif self.finished and name != "finish":
                 result = _error("The job is already finished (finish was called). Stop now.")
             elif self.calls > self.max_calls and name != "finish":
                 result = _error(f"Tool-call limit reached ({self.max_calls} calls). Call finish now "
@@ -342,9 +423,21 @@ class ToolServer:
         except Exception as e:  # a tool bug must not kill the server loop
             logger.warning("tool %s raised: %s\n%s", name, e, traceback.format_exc())
             result = _error(f"{name} failed: {type(e).__name__}: {e}")
-        result = self._finalize(result)
-        self._log(name, args, result, time.monotonic() - started)
-        self._maybe_grant_account_budget()
+        # Everything after the tool ran is bookkeeping. None of it may take the server down
+        # or hand the model an unscrubbed reply.
+        try:
+            result = self._finalize(result)
+        except Exception as e:
+            logger.warning("could not finalize the %s reply: %s", name, e)
+            result = _error(f"{name}: the reply was withheld (internal error: {type(e).__name__})")
+        try:
+            self._log(name, args, result, time.monotonic() - started)
+        except Exception as e:
+            logger.warning("could not log the %s call: %s", name, e)
+        try:
+            self._maybe_grant_account_budget()
+        except Exception as e:
+            logger.warning("budget bookkeeping failed: %s", e)
         self._write_state()
         return result
 
@@ -352,6 +445,9 @@ class ToolServer:
         for item in result.get("content", []):
             if item.get("type") == "text":
                 text = submission_audit.scrub_passwords(tool_words(str(item.get("text", ""))))
+                # A lone surrogate in page text cannot be written as UTF-8 (and a JSON
+                # parser on the other side may refuse it): replace it.
+                text = text.encode("utf-8", "replace").decode("utf-8")
                 limit = MAX_FULL_CHARS if len(text) > MAX_REPLY_CHARS and "[full view]" in text[:80] else MAX_REPLY_CHARS
                 if len(text) > limit:
                     text = text[:limit] + f"\n[... reply cut at {limit} characters ...]"
@@ -362,9 +458,11 @@ class ToolServer:
         if not self.log_path:
             return
         try:
-            shown = submission_audit.scrub_passwords(json.dumps(args, ensure_ascii=False))[:300]
+            # Scrub the values, THEN serialize: JSON escapes a quote or backslash in a
+            # password, after which the plain text no longer matches.
+            shown = json.dumps(submission_audit.scrub_obj(args), ensure_ascii=False)[:300]
             first = next((i.get("text", "") for i in result.get("content", []) if i.get("type") == "text"), "[image]")
-            with open(self.log_path, "a", encoding="utf-8") as fh:
+            with open(self.log_path, "a", encoding="utf-8", errors="replace") as fh:
                 fh.write(f"{time.strftime('%H:%M:%S')} call#{self.calls} {name} {shown} "
                          f"({secs:.1f}s{' ERROR' if result.get('isError') else ''})\n"
                          f"    -> {' '.join(first.split())[:240]}\n")
@@ -376,8 +474,9 @@ class ToolServer:
     def snapshot_state(self) -> dict:
         job = agent_driver._JOB
         return {
-            "job_id": self.job_id, "calls": self.calls, "tool_counts": dict(self.counts),
+            "job_id": self.job_id, "pid": os.getpid(), "calls": self.calls, "tool_counts": dict(self.counts),
             "finished": self.finished, "submit_like_clicks": self.submit_like,
+            "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
             "last_url": self.last_url,
             "resume": {
@@ -398,7 +497,8 @@ class ToolServer:
             tmp = self.state_path + ".tmp"
             Path(tmp).write_text(json.dumps(self.snapshot_state()), encoding="utf-8")
             os.replace(tmp, self.state_path)
-        except OSError as e:
+        except (OSError, ValueError, TypeError) as e:
+            # ValueError: absorb_page_evidence parses files; a bad one must not kill a call.
             logger.warning("could not write the tool state file: %s", e)
 
     # -- guards ----------------------------------------------------------------
@@ -474,6 +574,9 @@ class ToolServer:
 
     def page_view(self, head: str = "", *, full: bool = False) -> str:
         snap = self.browser.snapshot(full=full)
+        # The label map the guards read is rebuilt from THIS view, never accumulated.
+        account_guard._REF_NAMES.clear()
+        account_guard._REF_NAMES.update({f"e{n}": f"{r['role']} {r['name']}" for n, r in snap.refs.items()})
         notices = self._observe(snap)
         body = snap.text
         if not full and len(body) >= snapshot_filter.MIN_FILTER_CHARS:
@@ -547,32 +650,44 @@ class ToolServer:
             return True
         return bool(agent_driver._SUBMITISH_CLICK_RE.search(label or "")) and self._form_activity()
 
-    def _ref_label(self, ref) -> tuple[str, str]:
-        info = self.browser.ref_info(ref)
-        return info["role"], info["name"]
+    def _live_ref(self, ref) -> tuple[str, str, str]:
+        """(role, label, ref text) read from the element as it is NOW, and the guards' label
+        map updated to it: a control can change between the view and the action."""
+        self.browser.ref_info(ref)  # raises StaleRef for a stale/unknown ref
+        role, label = self.browser.live_label(ref)
+        key = str(ref).lstrip("@")
+        account_guard._REF_NAMES[key] = f"{role} {label}"
+        return role, label, f"@{key}"
 
     def t_click(self, a: dict) -> dict:
         self._need_browser()
         ref = a.get("ref")
-        role, label = self._ref_label(ref)  # raises StaleRef for a stale/unknown ref
-        blocked = self._gate("browser_click", {"ref": f"@{str(ref).lstrip('@')}"})
+        role, label, ref_text = self._live_ref(ref)
+        blocked = self._gate("browser_click", {"ref": ref_text})
         if blocked:
             return _error(blocked)
         if self._is_submit_like(label):
             self.submit_like += 1
-            self._write_state()  # recorded BEFORE the click: a crash mid-click still counts
+        self.note_action("click")
+        self._write_state()  # recorded BEFORE the click: a crash mid-click still counts
         note = self.browser.click(ref)
         self._close_listing_tab()
         return _text(self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else "")))
 
+    _PASSWORD_REFUSAL = ("REFUSED: that is a password field. This runner has no account password to type, and you "
+                         "must never invent one. If the site needs sign-in or an account, call finish with "
+                         "status 'stuck' and detail 'needs an account password: <site>'.")
+    _PW_NAME_EXCEPTION = re.compile(r"forgot|reset|show|hide|strength", re.I)
+
     def _password_refusal(self, ref, text: str) -> str:
         info = self.browser.node_info(ref)
         label = info.get("label", "")
-        kind = "password" if info.get("type") == "password" else (info.get("type") or "text")
-        if agent_driver._is_password_field(kind, label) and not re.search(r"forgot|reset|show|hide|strength", label, re.I):
-            return ("REFUSED: that is a password field. This runner has no account password to type, and you "
-                    "must never invent one. If the site needs sign-in or an account, call finish with "
-                    "status 'stuck' and detail 'needs an account password: <site>'.")
+        itype = info.get("type") or ""
+        if itype == "password":
+            # The live input type decides. No label can excuse typing into a password input.
+            return self._PASSWORD_REFUSAL
+        if agent_driver._is_password_field(itype or "text", label) and not self._PW_NAME_EXCEPTION.search(label):
+            return self._PASSWORD_REFUSAL
         known = submission_audit._known_passwords()
         if text and (text in known or account_guard._looks_invented_password(text)):
             return ("REFUSED: that value looks like a password, and passwords are never typed by you. If this "
@@ -583,14 +698,13 @@ class ToolServer:
     def t_type_text(self, a: dict) -> dict:
         self._need_browser()
         ref, text = a.get("ref"), str(a.get("text") if a.get("text") is not None else "")
-        self.browser.ref_info(ref)
+        role, label, ref_text = self._live_ref(ref)
         refused = self._password_refusal(ref, text)
         if refused:
             return _error(refused)
-        blocked = self._gate("browser_type", {"ref": f"@{str(ref).lstrip('@')}", "text": text})
+        blocked = self._gate("browser_type", {"ref": ref_text, "text": text})
         if blocked:
             return _error(blocked)
-        role, label = self._ref_label(ref)
         return _text(f"{self.browser.type_text(ref, text)} ({role} {label!r})")
 
     def t_press_key(self, a: dict) -> dict:
@@ -601,7 +715,8 @@ class ToolServer:
             return _error(blocked)
         if key.strip().lower() in ("enter", "return", "numpadenter") and self._form_activity():
             self.submit_like += 1
-            self._write_state()
+        self.note_action("press_key")  # ANY key: Space on a focused button and Enter in a field submit too
+        self._write_state()
         self.browser.press(key)
         self._close_listing_tab()
         return _text(self.page_view(f"pressed {key}"))
@@ -659,21 +774,52 @@ class ToolServer:
         listing = agent_driver._resolve_fields_listing(cdp_url=self.cdp_url, job_id=self.job_id, start=start)
         return _text(listing + self._long_form_note(listing))
 
+    def _live_control(self, number: int) -> dict | None:
+        """The control #number from the page NOW (form_filler's own enumeration, so the
+        number means what set_field will act on): its element type, tag and label. Both the
+        control at that position and the one carrying the listed signature are looked at,
+        because set_field follows a control that moved. None if the page cannot be read."""
+        try:
+            targets = form_filler._page_targets(self.cdp_url)
+            if not targets:
+                return None
+            sigs = form_filler._LAST_LISTING.get(self.cdp_url) or []
+            sig = sigs[number - 1] if 0 < number <= len(sigs) else ""
+            expr = ("(function(i, sig) {" + form_filler._COLLECT_JS + """
+              const out = [];
+              const add = c => { if (c && c.el) out.push({type: (c.el.getAttribute('type') || c.el.type || '').toLowerCase(),
+                                 tag: c.el.tagName.toLowerCase(), label: String(c.label || c.meta || '')}); };
+              add(controls[i]);
+              if (sig) controls.filter(c => c.sig === sig).forEach(add);
+              return JSON.stringify(out);
+            })(""" + json.dumps(number - 1) + ", " + json.dumps(sig) + ")")
+            with uploader._Cdp(targets[0]["webSocketDebuggerUrl"]) as cdp:
+                cdp.call("Runtime.enable")
+                r = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+            raw = r.get("result", {}).get("result", {}).get("value")
+            rows = json.loads(raw) if raw else []
+        except Exception as e:  # unreadable page: the handler will report the real problem
+            logger.warning("live control probe failed for #%s: %s", number, e)
+            return None
+        return {"types": {row["type"] for row in rows}, "labels": [row["label"] for row in rows]} if rows else None
+
     def t_set_field(self, a: dict) -> dict:
         try:
             number = int(a.get("number"))
         except (TypeError, ValueError):
             return _error("number must be the control's number from list_fields.")
         value = re.sub(r"\s*\r?\n\s*", " ", str(a.get("value") if a.get("value") is not None else "")).strip()
-        from module4 import form_filler
 
+        # What the listing said, and what the page holds right now. A stale or missing
+        # listing must not let a password input through.
         listed = form_filler.listed_field(self.cdp_url, number)
         if listed:
             kind, label = listed
             if agent_driver._is_password_field(kind, label) and not re.search(r"forgot|reset link|strength", label, re.I):
-                return _error("REFUSED: that is a password field. This runner has no account password to type, "
-                              "and you must never invent one. If the site needs sign-in or an account, call "
-                              "finish with status 'stuck' and detail 'needs an account password: <site>'.")
+                return _error(self._PASSWORD_REFUSAL)
+        live = self._live_control(number)
+        if live and "password" in live["types"]:
+            return _error(self._PASSWORD_REFUSAL)
         if value and value in submission_audit._known_passwords():
             return _error("REFUSED: that value is an account password; passwords are never typed by you.")
         if self.field_rounds >= agent_driver.MAX_FIELD_ROUNDS:
@@ -709,6 +855,8 @@ class ToolServer:
             return _error("No further file uploads can be performed for this job (request limit reached). "
                           "Continue with the remaining fields, or call finish now.")
         self.upload_rounds += 1
+        self.note_action("upload_file")
+        self._write_state()
         hint = re.sub(r"\s+", " ", str(a.get("hint") or "")).strip()
         line = f"NEED_UPLOAD: {kind}" + (f" | {hint}" if hint else "")
         reply = agent_driver._resolve_upload(line, cdp_url=self.cdp_url, resume_path=self.resume_path,
@@ -726,12 +874,14 @@ class ToolServer:
         self.click_rounds += 1
         if self._is_submit_like(label):
             self.submit_like += 1
-            self._write_state()  # before the click: a crash mid-click still counts
+        self.note_action("click_button")
+        self._write_state()  # before the click: a crash mid-click still counts
         reply = agent_driver._resolve_click(f"NEED_CLICK: {label}", cdp_url=self.cdp_url, job_id=self.job_id)
         if "Submit refused" in reply and self.refunds["resume"] < agent_driver.MAX_RESUME_REFUSALS:
             self.click_rounds -= 1
             self.refunds["resume"] += 1
             self.submit_like = max(0, self.submit_like - 1)  # refused: no click was sent
+            self.note_action("click_button", -1)
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):
             reply += self._grant_account_budget()
         self._close_listing_tab()
@@ -741,6 +891,8 @@ class ToolServer:
         if self.counts.get("solve_slider", 0) > agent_driver.MAX_SLIDER_ROUNDS:
             return _error("No further slider solves can be performed for this job (request limit reached). "
                           "Do not drag the slider yourself; finish with captcha_failed if it is not verified.")
+        self.note_action("solve_slider")
+        self._write_state()
         return _text(agent_driver._resolve_slider(cdp_url=self.cdp_url, job_id=self.job_id))
 
     def t_get_email_code(self, a: dict) -> dict:
@@ -791,11 +943,13 @@ class ToolServer:
             except ValueError:
                 fields = {}
         fields = fields if isinstance(fields, dict) else {}
+        scrub = submission_audit.scrub_passwords
         result = {
             "status": status,
-            "detail": submission_audit.scrub_passwords(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip()),
-            "fields_filled": {str(k): submission_audit.scrub_passwords(str(v)) for k, v in fields.items()},
-            "mailto": str(a.get("mailto") or "").strip(),
+            "detail": scrub(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip()),
+            # keys too: a model that labels a field with the password it typed
+            "fields_filled": {scrub(str(k)): scrub(str(v)) for k, v in fields.items()},
+            "mailto": scrub(str(a.get("mailto") or "").strip()),
             "job_id": self.job_id, "calls": self.calls,
             "finished_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -810,8 +964,15 @@ class ToolServer:
 # --- stdio loop ---------------------------------------------------------------
 
 
+def _write_reply(outfile, reply: dict) -> None:
+    # ensure_ascii: whatever a page held, only plain ASCII goes down the pipe.
+    outfile.write(json.dumps(reply) + "\n")
+    outfile.flush()
+
+
 def serve(server: ToolServer, infile, outfile) -> None:
-    """Read newline-delimited JSON-RPC from infile, answer on outfile, one at a time."""
+    """Read newline-delimited JSON-RPC from infile, answer on outfile, one at a time.
+    A failure while handling one request is answered with an error and the loop goes on."""
     for line in infile:
         line = line.strip()
         if not line:
@@ -821,17 +982,30 @@ def serve(server: ToolServer, infile, outfile) -> None:
         except ValueError:
             reply = ToolServer._rpc_error(None, -32700, "Parse error")
         else:
-            reply = server.handle(msg)
+            try:
+                reply = server.handle(msg)
+            except Exception as e:
+                logger.warning("request failed: %s\n%s", e, traceback.format_exc())
+                mid = msg.get("id") if isinstance(msg, dict) else None
+                reply = ToolServer._rpc_error(mid, -32603, f"Internal error: {type(e).__name__}") if mid is not None else None
         if reply is not None:
-            outfile.write(json.dumps(reply, ensure_ascii=False) + "\n")
-            outfile.flush()
+            try:
+                _write_reply(outfile, reply)
+            except (UnicodeError, ValueError, TypeError) as e:
+                logger.warning("reply could not be encoded: %s", e)
+                _write_reply(outfile, ToolServer._rpc_error(reply.get("id"), -32603, "Internal error: reply not encodable"))
+        if server.stopped:
+            break
 
 
 def main() -> int:
     proto_out = sys.stdout
     sys.stdout = sys.stderr  # nothing a helper prints may reach the protocol stream
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
-    serve(ToolServer(), sys.stdin, proto_out)
+    try:
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
+        serve(ToolServer(), sys.stdin, proto_out)
+    finally:
+        sys.stdout = proto_out
     return 0
 
 

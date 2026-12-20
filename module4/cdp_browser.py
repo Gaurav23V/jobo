@@ -65,6 +65,9 @@ class Session:
         self._id = 0
         self._dialog_id = 1_000_000
         self.dialogs: list[str] = []
+        # Set when the websocket dropped or timed out: Browser._s() then opens a new
+        # one instead of failing every later call on a closed socket.
+        self.dead = False
         self.call("Page.enable")
 
     def close(self) -> None:
@@ -87,20 +90,30 @@ class Session:
     def call(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         self._id += 1
         mid = self._id
-        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        try:
+            self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        except (websocket.WebSocketException, OSError) as e:
+            self.dead = True
+            raise CdpError(f"browser connection lost during {method} ({e})") from None
         deadline = time.monotonic() + (timeout or self.timeout)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self.dead = True
                 raise CdpError(f"{method} timed out")
             self.ws.settimeout(remaining)
             try:
                 raw = self.ws.recv()
             except websocket.WebSocketTimeoutException:
+                self.dead = True  # a late reply would be mistaken for the next call's
                 raise CdpError(f"{method} timed out") from None
             except (websocket.WebSocketConnectionClosedException, OSError) as e:
+                self.dead = True
                 raise CdpError(f"browser connection lost during {method} ({e})") from None
-            msg = json.loads(raw)
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
             if "id" not in msg:
                 self._event(msg)
                 continue
@@ -200,7 +213,9 @@ def render_ax_tree(nodes: list[dict], first_ref: int, *, full: bool = False) -> 
                     href = _prop(node, "url")
                     if href and (full or str(href).lower().startswith("mailto:")):
                         line += f" [url={_clean(href, 200)}]"
-                if value not in (None, "") and role in ("textbox", "searchbox", "combobox", "spinbutton", "slider"):
+                protected = _prop(node, "protected") in (True, "true")  # a password box
+                if (value not in (None, "") and not protected
+                        and role in ("textbox", "searchbox", "combobox", "spinbutton", "slider")):
                     line += f": {_clean(value, 120)}"
                 lines.append(line)
                 last_texts[:] = [name, _clean(value, 120) if value else ""]
@@ -320,7 +335,12 @@ class Browser:
 
     def sync(self, follow_new: bool = True) -> dict:
         """Attach to the right tab: the current one, a tab opened since the last
-        look (when follow_new), or the most recent one if the current one closed."""
+        time we looked (when follow_new), or the most recent one if the current one
+        closed. A dropped websocket is replaced here too.
+
+        `known` is only advanced by a follow_new look. An action's own sync
+        (follow_new=False) must not mark a tab that opened between two views as
+        seen, or the next view would never follow it."""
         pages = self.pages()
         if not pages:
             self._open_blank()
@@ -328,16 +348,19 @@ class Browser:
             pages = self.pages()
         if not pages:
             raise CdpError("the browser has no open tab")
-        ids = [p["id"] for p in pages]
+        ids = {p["id"] for p in pages}
         chosen = next((p for p in pages if p["id"] == self.target_id), None)
         fresh = [p for p in pages if p["id"] not in self.known]
-        if self.known and follow_new and fresh:
+        if follow_new and self.known and fresh:
             nonblank = [p for p in fresh if str(p.get("url", "")) not in ("", "about:blank")]
             chosen = (nonblank or fresh)[0]
         if chosen is None:
             chosen = pages[0]
-        self.known = set(ids)
-        if chosen["id"] != self.target_id or self.session is None:
+        if follow_new or not self.known:
+            self.known = ids
+        else:
+            self.known &= ids
+        if chosen["id"] != self.target_id or self.session is None or self.session.dead:
             if self.session is not None:
                 self.session.close()
             self.session = Session(chosen["webSocketDebuggerUrl"])
@@ -371,7 +394,7 @@ class Browser:
             self.session = None
 
     def _s(self) -> Session:
-        if self.session is None:
+        if self.session is None or self.session.dead:
             self.sync(follow_new=False)
         assert self.session is not None
         return self.session
@@ -405,8 +428,14 @@ class Browser:
 
     def snapshot(self, *, full: bool = False) -> Snapshot:
         self.sync(follow_new=True)
-        s = self._s()
-        nodes = s.call("Accessibility.getFullAXTree").get("nodes") or []
+        try:
+            nodes = self._s().call("Accessibility.getFullAXTree").get("nodes") or []
+        except CdpError:
+            if self.session is None or not self.session.dead:
+                raise
+            # The page websocket dropped or hung: reading is safe to repeat on a new one.
+            self.sync(follow_new=False)
+            nodes = self._s().call("Accessibility.getFullAXTree").get("nodes") or []
         snap = render_ax_tree(nodes, self.next_ref, full=full)
         self.refs = snap.refs
         if snap.refs:
@@ -448,10 +477,28 @@ class Browser:
             raise CdpError("page script failed: " + json.dumps(r["exceptionDetails"])[:200])
         return (r.get("result") or {}).get("value")
 
+    def live_label(self, ref) -> tuple[str, str]:
+        """(role, name) of the element NOW, not as it was at the last view: a
+        single-page app can relabel a control in place ("Next" -> "Submit
+        application") and the ref stays valid. Falls back to the view's label
+        when the live tree cannot be read."""
+        info = self.ref_info(ref)
+        try:
+            nodes = self._s().call("Accessibility.getPartialAXTree",
+                                   {"backendNodeId": info["backend"], "fetchRelatives": False}).get("nodes") or []
+        except CdpError:
+            return info["role"], info["name"]
+        node = next((n for n in nodes if n.get("backendDOMNodeId") == info["backend"]), nodes[0] if nodes else None)
+        if not node or node.get("ignored"):
+            return info["role"], info["name"]
+        role = str((node.get("role") or {}).get("value") or info["role"])
+        return role, _clean((node.get("name") or {}).get("value") or "")
+
     def node_info(self, ref) -> dict:
         info = self.ref_info(ref)
         out = dict(self._call_on(info["backend"], _NODE_INFO_JS) or {})
-        out.update(role=info["role"], label=info["name"])
+        role, label = self.live_label(ref)
+        out.update(role=role, label=label, viewed_label=info["name"])
         return out
 
     def _center(self, backend: int) -> tuple[float, float] | None:

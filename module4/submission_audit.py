@@ -54,15 +54,43 @@ def _known_passwords() -> list[str]:
     return [pw for pw in known + list(personal.site_passwords().values()) if pw]
 
 
+def _password_variants(pw: str) -> list[str]:
+    """The ways a password shows up in text: as is, URL-encoded (a mailto or query
+    string), HTML- and JSON-escaped, longest first so a variant is not cut by a shorter one."""
+    import html
+    from urllib.parse import quote, quote_plus
+
+    found = {pw, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
+             json.dumps(pw)[1:-1], json.dumps(pw, ensure_ascii=False)[1:-1]}
+    return sorted((v for v in found if v), key=len, reverse=True)
+
+
 def scrub_passwords(text: str) -> str:
     """The agent's DETAIL line names the password it signed in with (Wingtip
     1481, GHO-62: "signed in ... (reset password <recorded>)"). That line goes
-    to the DB, the run log, the audit and from there into run reviews."""
+    to the DB, the run log, the audit and from there into run reviews.
+
+    Matching ignores case (a model that echoes a password in another case still
+    leaks it) and also covers the URL-encoded, HTML- and JSON-escaped forms."""
     if not text:
         return text
     for pw in _known_passwords():
-        text = text.replace(pw, REDACTED)
+        for variant in _password_variants(pw):
+            text = re.sub(re.escape(variant), REDACTED, text, flags=re.I)
     return text
+
+
+def scrub_obj(value):
+    """scrub_passwords over every string (and dict key) inside a JSON-like value.
+    Scrub BEFORE serializing: in a JSON string a quote or backslash of the
+    password is escaped, so the plain text no longer matches."""
+    if isinstance(value, str):
+        return scrub_passwords(value)
+    if isinstance(value, dict):
+        return {scrub_passwords(str(k)): scrub_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_obj(v) for v in value]
+    return value
 
 
 def _redact_passwords(fields: dict) -> dict:
