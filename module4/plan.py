@@ -36,11 +36,15 @@ class PlanRow:
     worker: str
     queued: bool = True
     filtered: str | None = None  # why list_jobs_to_apply leaves it out
+    # The job was cut off by a model quota error after the agent acted (module4/sent_park.py).
+    sent_parked: str | None = None
 
     @property
     def verdict(self) -> str:
         if self.filtered:
             return f"NOT QUEUED: {self.filtered}"
+        if self.sent_parked:
+            return "PARKED (may have been sent): it runs only because --job-id/--force names it"
         for label, value in (
             ("blocked employer", self.blocklisted),
             ("circuit-broken", self.breaker),
@@ -102,6 +106,7 @@ def plan_row(job: JobModel, *, force: bool = False, filtered: str | None = None)
         paused=paused,
         breaker=circuit_breaker.is_tripped(url),
         not_retryable=not_retryable,
+        sent_parked=job.module4_last_status if sent_park.is_parked(job.module4_last_status) else None,
         linkedin_session_check=routing.is_linkedin_listing(url),
         preflight=preflight._is_linkedin_job_url(url),
         worker=worker,
@@ -128,6 +133,18 @@ def build_plan(
     if cap and not limit:
         jobs = jobs[:cap]
     rows = [plan_row(j, force=force) for j in jobs]
+    if job_id is None and not force:
+        # list_jobs_to_apply hides jobs parked as may-have-been-sent; the plan says so instead of
+        # leaving them out, with the reason.
+        parked = (
+            session.query(JobModel)
+            .filter(JobModel.should_apply.is_(True), JobModel.applied.isnot(True))
+            .filter(JobModel.module4_closed_at.is_(None))
+            .filter(JobModel.module4_last_status.like(f"{sent_park.STATUS_PREFIX}%"))
+            .order_by(JobModel.id)
+            .all()
+        )
+        rows += [plan_row(j, force=force, filtered=_filtered_reason(j)) for j in parked if sent_park.is_parked(j.module4_last_status)]
     if job_id is not None and not rows:
         job = session.get(JobModel, job_id)
         if job is None:
@@ -149,7 +166,8 @@ def render(rows: list[PlanRow]) -> str:
             f"worker={r.worker} -> {r.verdict}"
         )
         for label, value in (("blocklist", r.blocklisted), ("paused", r.paused),
-                             ("breaker", r.breaker), ("not retryable", r.not_retryable)):
+                             ("breaker", r.breaker), ("not retryable", r.not_retryable),
+                             ("may have been sent", r.sent_parked)):
             if value:
                 lines.append(f"      {label}: {value}")
     kinds: dict[str, int] = {}

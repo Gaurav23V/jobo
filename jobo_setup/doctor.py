@@ -250,12 +250,8 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add("pandoc (cover letters)", WARN, "not on PATH: triage cannot write cover-letter PDFs",
             "install: sudo apt install pandoc (or https://pandoc.org/installing.html)")
-    if hermes:
-        add("hermes (apply agent)", OK, hermes)
-    else:
-        add("hermes (apply agent)", MISSING, "hermes not on PATH", "install Hermes, sign in, then re-run ./setup.sh")
-
-    if (cfg.get("JOBO_APPLY_RUNNER") or "").strip().lower() == "opencode":
+    use_opencode = (cfg.get("JOBO_APPLY_RUNNER") or "").strip().lower() == "opencode"
+    if use_opencode:
         oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
         if not oc:
             guess = probe.home() / ".opencode" / "bin" / "opencode"
@@ -265,9 +261,19 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         else:
             add("opencode (apply agent)", MISSING, "JOBO_APPLY_RUNNER=opencode but opencode was not found",
                 "install OpenCode and sign in (opencode auth login), or set JOBO_OPENCODE_BIN")
+        # The apply agent does not run on Hermes now: its absence is not a problem (triage on
+        # JOBO_LLM_BACKEND=hermes is checked above on its own).
+        add("hermes (apply agent)", OK, "not used: JOBO_APPLY_RUNNER=opencode" + (f" ({hermes} is installed)" if hermes else ""))
+        add("hermes jobo profile", OK, "not used: JOBO_APPLY_RUNNER=opencode")
+    elif hermes:
+        add("hermes (apply agent)", OK, hermes)
+    else:
+        add("hermes (apply agent)", MISSING, "hermes not on PATH", "install Hermes, sign in, then re-run ./setup.sh")
 
     prof = probe.home() / ".hermes" / "profiles" / (cfg.get("JOBO_HERMES_PROFILE") or "jobo")
-    if prof.is_dir():
+    if use_opencode:
+        pass
+    elif prof.is_dir():
         add("hermes jobo profile", OK, str(prof))
     elif offline:
         add("hermes jobo profile", NEEDS_LOGIN, f"{prof} not found (cloned from a signed-in Hermes)",

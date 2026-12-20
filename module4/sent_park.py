@@ -10,7 +10,9 @@ parked instead:
     charged; should_apply stays 1;
   * the apply queue skips it (`--job-id` / `--force` still reach it, which is how a
     person re-runs it after checking the employer's confirmation email or portal);
-  * `jobo plan` lists it as parked.
+  * `jobo apply --plan` lists it as parked, with the detail (also with --job-id/--force, where
+    the row says it runs only because it was named);
+  * `jobo run-report` files it under needs_g (a person decides).
 
 The OpenCode runner's usual quota handling (switch to the fallback model, stop the stage
 when both are out) is unchanged; this only decides what happens to the job it was on.
