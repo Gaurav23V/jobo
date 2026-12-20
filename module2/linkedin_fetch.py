@@ -9,6 +9,8 @@ from typing import Iterator, Optional
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
+from module2.jsonld import StructuredJob, structured_from_html
+
 logger = logging.getLogger(__name__)
 
 _SCRAPE_COMPLETE_MAX_ATTEMPTS = 3
@@ -30,13 +32,15 @@ def _suppress_node_dep0169_for_playwright() -> None:
 
 @dataclass
 class ExtractedPageText:
-    """Plain-text slices from a LinkedIn job posting (for the LLM)."""
+    """Plain-text slices from a job posting (for the LLM) plus any JSON-LD the page embeds."""
 
     title: Optional[str] = None
     company: Optional[str] = None
     location: Optional[str] = None
     description: Optional[str] = None
     error: Optional[str] = None
+    # Parsed schema.org JobPosting from the page HTML, when it has one (module2/jsonld.py).
+    structured: Optional[StructuredJob] = None
 
     def to_llm_blob(self) -> str:
         if self.error:
@@ -254,6 +258,24 @@ def _missing_scrape_fields(
     return missing
 
 
+def _page_structured(page: Page) -> Optional[StructuredJob]:
+    """JSON-LD JobPosting in the rendered page HTML; None if absent or the HTML is unreadable."""
+    try:
+        return structured_from_html(page.content())
+    except Exception:
+        return None
+
+
+def _from_structured(sj: StructuredJob) -> ExtractedPageText:
+    return ExtractedPageText(
+        title=sj.title,
+        company=sj.company,
+        location=sj.location,
+        description=sj.description,
+        structured=sj,
+    )
+
+
 def _fill_from_guest(
     job_url: str,
     title: Optional[str],
@@ -262,6 +284,7 @@ def _fill_from_guest(
     description: Optional[str],
     *,
     fetch=None,
+    structured: Optional[StructuredJob] = None,
 ) -> Optional[ExtractedPageText]:
     """Complete a partial browser scrape from LinkedIn's guest endpoint.
 
@@ -277,6 +300,7 @@ def _fill_from_guest(
     if guest.closed:
         logger.info("LinkedIn guest page says closed url=%s", job_url)
         return ExtractedPageText(error="posting_closed")
+    structured = getattr(guest, "structured", None) or structured
     merged = dict(
         title=title if _scrape_field_present(title) else guest.title,
         company=company if _scrape_field_present(company) else guest.company,
@@ -288,7 +312,7 @@ def _fill_from_guest(
         logger.info("LinkedIn guest page also missing %s url=%s", ",".join(still), job_url)
         return None
     logger.info("LinkedIn scrape completed from the guest page url=%s", job_url)
-    return ExtractedPageText(**merged)
+    return ExtractedPageText(**merged, structured=structured)
 
 
 def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPageText:
@@ -316,10 +340,15 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
         description: Optional[str] = None
 
         for attempt in range(1, _SCRAPE_COMPLETE_MAX_ATTEMPTS + 1):
-            title = _linkedin_title_text(page)
-            company = _linkedin_company_text(page)
-            location = _linkedin_location_text(page)
-            description = _linkedin_description_text(page)
+            # A JobPosting embedded in the page beats the CSS scrape: exact values, no waiting.
+            sj = _page_structured(page)
+            if sj is not None and sj.is_complete():
+                logger.info("LinkedIn page carries complete JSON-LD url=%s", job_url)
+                return _from_structured(sj)
+            title = _linkedin_title_text(page) or (sj.title if sj else None)
+            company = _linkedin_company_text(page) or (sj.company if sj else None)
+            location = _linkedin_location_text(page) or (sj.location if sj else None)
+            description = _linkedin_description_text(page) or (sj.description if sj else None)
             missing = _missing_scrape_fields(title, company, location, description)
             if not missing:
                 if attempt > 1:
@@ -334,11 +363,14 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
                     company=company,
                     location=location,
                     description=description,
+                    structured=sj,
                 )
 
             miss = ",".join(missing)
             if attempt >= _SCRAPE_COMPLETE_MAX_ATTEMPTS:
-                filled = _fill_from_guest(job_url, title, company, location, description)
+                filled = _fill_from_guest(
+                    job_url, title, company, location, description, structured=sj
+                )
                 if filled is not None:
                     return filled
                 logger.warning(

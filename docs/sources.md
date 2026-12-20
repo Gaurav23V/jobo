@@ -53,7 +53,12 @@ with `_` are jobo bookkeeping:
 - `_sources`: every source this job was seen in (the dedup seen-in list).
 - `_facts`: structured filter inputs (`job_type`, `categories`, `salary`,
   `experience`). A source that does not know a value leaves it empty, and the
-  matching rule is skipped.
+  matching rule is skipped. Module 2 writes it too when the page has JSON-LD, and a
+  fresh `_facts` replaces an old one on re-enrich.
+
+`module2_model` says who produced the row's data: `jobfound` (source pre-enriched),
+`jsonld` (page JSON-LD was enough, no Ollama), `jsonld+<model>` (JSON-LD plus
+Ollama for the gaps) or the Ollama model name.
 - `_jobfound`: jobfound provenance: id, job page URL, raw category labels,
   published time, and whether the job came from the feed or its page.
 

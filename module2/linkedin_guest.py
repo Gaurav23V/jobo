@@ -18,6 +18,8 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 
+from module2.jsonld import StructuredJob, structured_from_html
+
 logger = logging.getLogger(__name__)
 
 GUEST_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{id}"
@@ -35,6 +37,7 @@ class GuestPosting:
     location: Optional[str] = None
     description: Optional[str] = None
     closed: bool = False
+    structured: Optional[StructuredJob] = None  # JSON-LD JobPosting, if the page has one
 
 
 def linkedin_job_id(job_url: str) -> Optional[str]:
@@ -53,7 +56,7 @@ def _text(soup: BeautifulSoup, *selectors: str, sep: str = " ") -> Optional[str]
 
 
 def parse_guest_posting(html: str) -> GuestPosting:
-    """Pull the four fields (and the closed flag) out of a guest fragment."""
+    """Pull the four fields (and the closed flag, and any JSON-LD) out of a guest fragment."""
     soup = BeautifulSoup(html or "", "html.parser")
     closed = bool(
         soup.select_one(".closed-job__flavor--closed")
@@ -65,6 +68,7 @@ def parse_guest_posting(html: str) -> GuestPosting:
         location=_text(soup, ".topcard__flavor--bullet"),
         description=_text(soup, ".show-more-less-html__markup", ".description__text", sep="\n"),
         closed=closed,
+        structured=structured_from_html(html),
     )
 
 

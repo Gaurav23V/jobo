@@ -3,17 +3,21 @@ import os
 import queue
 import threading
 from dataclasses import dataclass, field
+from typing import Optional
 
 from sqlalchemy.orm import Session
 
 from db.database import SessionLocal
 from db.models import JobModel
+from module2.enrichment_schema import EnrichmentOutput
 from module2.linkedin_fetch import (
+    ExtractedPageText,
     enrich_delay_jitter,
     extract_linkedin_job,
     playwright_browser_context,
 )
 from module2.ollama_client import generate_json_enrichment_with_retry, get_ollama_model
+from module2.page_fetch import extract_job_page, is_linkedin_url
 from module2.persist import save_enrichment_result
 from module2.query import list_jobs_for_enrichment
 
@@ -74,6 +78,73 @@ def attach_full_description(job_metadata: dict, description: str | None) -> dict
     return job_metadata
 
 
+JSONLD_MODEL = "jsonld"  # module2_model when the page's JSON-LD was enough (no Ollama)
+
+
+@dataclass
+class Enriched:
+    """Outcome of turning one extraction into an enrichment (before persisting)."""
+
+    enrichment: Optional[EnrichmentOutput] = None
+    model_name: Optional[str] = None  # "jsonld", "jsonld+<ollama model>" or the Ollama model
+    error: Optional[str] = None
+    raw: Optional[str] = None
+
+
+def build_enrichment(ext: ExtractedPageText) -> Enriched:
+    """JSON-LD first, Ollama only for what it cannot give.
+
+    * complete JSON-LD (title, company, description): no Ollama call at all;
+    * partial JSON-LD: Ollama runs, JSON-LD values win for company/title/location/
+      date (exact data) and for the metadata keys it carries; if Ollama fails the
+      JSON-LD result is saved when it has a title and description;
+    * no JSON-LD: Ollama alone, as before.
+
+    The page scrape (title/company/location) fills whatever is still empty.
+    """
+    sj = ext.structured
+    structured = sj.to_enrichment() if sj is not None else None
+
+    if sj is not None and sj.is_complete():
+        enrichment, model = structured, JSONLD_MODEL
+    else:
+        user = (
+            "Transform the following job posting text into JSON as instructed. "
+            "Put the entire Description body into job_metadata without dropping content.\n\n"
+            + ext.to_llm_blob()
+        )
+        logger.info(f"Ollama enrichment starting model={get_ollama_model()}")
+        enrichment, llm_err, raw = generate_json_enrichment_with_retry(SYSTEM_PROMPT, user)
+        if llm_err:
+            if sj is None or not (sj.title and sj.description):
+                return Enriched(error=str(llm_err), raw=raw)
+            logger.warning(f"Ollama failed ({llm_err}); saving the JSON-LD fields only")
+            enrichment, model = structured, JSONLD_MODEL
+        elif structured is not None:
+            for name in ("company_name", "job_title", "location", "date_released"):
+                setattr(enrichment, name, getattr(structured, name) or getattr(enrichment, name))
+            enrichment.job_metadata = {**enrichment.job_metadata, **structured.job_metadata}
+            model = f"{JSONLD_MODEL}+{get_ollama_model()}"
+        else:
+            model = get_ollama_model()
+
+    # Prefer structured/LLM values; fall back to the (deterministic) scrape for gaps.
+    enrichment.company_name = enrichment.company_name or ext.company
+    enrichment.job_title = enrichment.job_title or ext.title
+    enrichment.location = enrichment.location or ext.location
+    attach_full_description(
+        enrichment.job_metadata, (sj.description if sj else None) or ext.description
+    )
+    return Enriched(enrichment=enrichment, model_name=model)
+
+
+def _extract(context, job_url: str) -> ExtractedPageText:
+    """LinkedIn rows use the browser; any other page is one plain GET (no browser)."""
+    if is_linkedin_url(job_url):
+        return extract_linkedin_job(context, job_url)
+    return extract_job_page(job_url)
+
+
 def _producer(q: "queue.Queue", jobs: list[JobModel]) -> None:
     """Owns Playwright exclusively (sync API is thread-bound). Pushes scrape results."""
     try:
@@ -83,7 +154,7 @@ def _producer(q: "queue.Queue", jobs: list[JobModel]) -> None:
                 logger.info(
                     f"job_id={job.id} browser extraction starting url={job.job_url}",
                 )
-                ext = extract_linkedin_job(context, job.job_url)
+                ext = _extract(context, job.job_url)
                 q.put((job.id, ext))
         logger.info("Producer: all pages scraped")
     except Exception as e:
@@ -136,21 +207,15 @@ def _worker(
                 f"title={ext.title!r} company={ext.company!r}",
             )
 
-            user = (
-                "Transform the following job posting text into JSON as instructed. "
-                "Put the entire Description body into job_metadata without dropping content.\n\n"
-                + ext.to_llm_blob()
-            )
             logger.info(
-                f"[w{worker_id}] job_id={job.id} Ollama enrichment starting model={get_ollama_model()}",
+                f"[w{worker_id}] job_id={job.id} JSON-LD: "
+                + ("complete" if ext.structured and ext.structured.is_complete()
+                   else "partial" if ext.structured else "none"),
             )
-            enrichment, llm_err, raw = generate_json_enrichment_with_retry(
-                SYSTEM_PROMPT, user
-            )
-
-            if llm_err:
-                msg = f"job_id={job.id} url={job.job_url} llm: {llm_err}"
-                logger.warning(f"[w{worker_id}] Ollama failed — {llm_err}")
+            out = build_enrichment(ext)
+            if out.error:
+                msg = f"job_id={job.id} url={job.job_url} llm: {out.error}"
+                logger.warning(f"[w{worker_id}] Ollama failed — {out.error}")
                 with lock:
                     result.failed += 1
                     result.errors.append(msg)
@@ -159,17 +224,11 @@ def _worker(
                         session,
                         job,
                         enrichment=None,
-                        error_message=str(llm_err),
-                        raw_response_preview=raw[:2000] if raw else None,
+                        error_message=out.error,
+                        raw_response_preview=out.raw[:2000] if out.raw else None,
                     )
                 continue
-
-            # Prefer LLM values; fall back to the (more deterministic) scrape
-            # when the model omitted a field.
-            enrichment.company_name = enrichment.company_name or ext.company
-            enrichment.job_title = enrichment.job_title or ext.title
-            enrichment.location = enrichment.location or ext.location
-            attach_full_description(enrichment.job_metadata, ext.description)
+            enrichment = out.enrichment
 
             if dry_run:
                 logger.info(
@@ -183,7 +242,7 @@ def _worker(
                     session,
                     job,
                     enrichment=enrichment,
-                    model_name=get_ollama_model(),
+                    model_name=out.model_name,
                 )
                 with lock:
                     result.succeeded += 1

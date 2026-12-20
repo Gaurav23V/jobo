@@ -43,6 +43,7 @@ from lxml import etree
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from module2.jsonld import find_job_posting, html_to_text, parse_job_posting
 from policy import job_filters
 from sources import store, urls
 from sources.base import FACTS_KEY, JobCandidate
@@ -271,7 +272,6 @@ def parse_sitemap(data: bytes) -> list[tuple[str, Optional[datetime]]]:
     return out
 
 
-_LD_RE = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
 _NEXT_PUSH_RE = re.compile(r"self\.__next_f\.push\(\[1,(\"(?:[^\"\\]|\\.)*\")\]\)", re.S)
 
 
@@ -297,15 +297,8 @@ def _payload_text_ref(payload: str, ref: str) -> Optional[str]:
 
 def parse_job_page(page_html: str, page_url: str) -> Entry:
     """A job page in the feed entry shape (``via='page'``)."""
-    ld: dict[str, Any] = {}
-    for m in _LD_RE.finditer(page_html):
-        try:
-            d = json.loads(m.group(1))
-        except ValueError:
-            continue
-        if isinstance(d, dict) and d.get("@type") == "JobPosting":
-            ld = d
-            break
+    ld = find_job_posting(page_html) or {}
+    sj = parse_job_posting(ld) if ld else None
     job: dict[str, Any] = {}
     payload = _next_payload(page_html)
     i = payload.find('"initialJob":')
@@ -322,8 +315,7 @@ def parse_job_page(page_html: str, page_url: str) -> Entry:
         raise ValueError("no job id")
     e = Entry(id=jid, page_url=page_url, via="page")
     e.title = job.get("title") or ld.get("title")
-    org = ld.get("hiringOrganization") if isinstance(ld.get("hiringOrganization"), dict) else {}
-    e.company = job.get("companyName") or org.get("name")
+    e.company = job.get("companyName") or (sj.company if sj else None)
     e.apply_url = job.get("applyUrl") or ld.get("applyUrl")
     e.published = job.get("postedAt") or ld.get("datePosted")
     desc = job.get("description")
@@ -332,7 +324,12 @@ def parse_job_page(page_html: str, page_url: str) -> Entry:
     e.description_html = desc or ld.get("description")
     loc = ld.get("jobLocation") if isinstance(ld.get("jobLocation"), dict) else {}
     addr = loc.get("address") if isinstance(loc.get("address"), dict) else {}
-    e.location = job.get("location") or addr.get("addressLocality") or job.get("country")
+    e.location = (
+        job.get("location")
+        or addr.get("addressLocality")
+        or (sj.location if sj else None)
+        or job.get("country")
+    )
     e.workplace_type = job.get("workplaceType") or None
     # Rebuild the feed's labels from the payload so one filter path serves both.
     domain = job.get("domain") or ld.get("industry")
@@ -340,43 +337,27 @@ def parse_job_page(page_html: str, page_url: str) -> Entry:
         e.labels.append(domain)
     if job.get("jobType"):
         e.labels.append(f"Job Type: {job['jobType']}")
+    elif sj and sj.employment_type and "," not in sj.employment_type:
+        e.labels.append(f"Job Type: {sj.employment_type}")
     if e.location:
         e.labels.append(f"Location: {job.get('country') or e.location}")
     if job.get("salary"):
         e.labels.append(f"Salary: {job['salary']}")
+    elif sj and (sj.salary_lpa or sj.salary):
+        e.labels.append(f"Salary: {sj.salary_lpa or sj.salary}")
     exp = str(job.get("experience") or "").strip()
     if exp and exp != "0":
         e.labels.append(f"Experience: {exp}+ years")  # the feed writes "2-4" as "2-4+ years"
     elif exp == "0":
         e.labels.append("Entry Level")
-    elif ld.get("experienceRequirements"):
-        e.labels.append(f"Experience: {ld['experienceRequirements']}")
+    elif sj and sj.experience:
+        e.labels.append(f"Experience: {sj.experience}")
     return e
 
 
 # ---------------------------------------------------------------------------
 # Entry -> JobCandidate
 # ---------------------------------------------------------------------------
-
-
-_BLOCK_END_RE = re.compile(r"</(?:p|div|ul|ol|h[1-6]|tr|table|section)\s*>|<br\s*/?>", re.I)
-_LI_RE = re.compile(r"<li\b[^>]*>", re.I)
-_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def html_to_text(raw: Optional[str]) -> str:
-    """Plain text with paragraph and list breaks kept."""
-    if not raw:
-        return ""
-    s = _LI_RE.sub("\n- ", raw)
-    s = _BLOCK_END_RE.sub("\n", s)
-    s = html.unescape(_TAG_RE.sub("", s))
-    lines = [re.sub(r"[ \t\r\f\v ]+", " ", ln).strip() for ln in s.split("\n")]
-    out: list[str] = []
-    for ln in lines:
-        if ln or (out and out[-1]):
-            out.append(ln)
-    return "\n".join(out).strip()
 
 
 def _parse_time(value: Optional[str]) -> Optional[datetime]:

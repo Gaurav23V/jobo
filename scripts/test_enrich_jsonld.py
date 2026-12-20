@@ -1,0 +1,590 @@
+#!/usr/bin/env python
+"""Module 2 reads schema.org JobPosting JSON-LD with code first; Ollama is the fallback.
+
+  * module2/jsonld.py finds the JobPosting (any <script type=application/ld+json>,
+    top level, list or @graph, @type string or list; broken blocks skipped) and
+    maps it to title/company/location/date/employment/salary/experience/description;
+  * a page with complete JSON-LD never calls Ollama (module2_model 'jsonld');
+    partial JSON-LD runs Ollama and JSON-LD wins where it has a value
+    ('jsonld+<model>'); no JSON-LD is the old Ollama-only path; an Ollama failure
+    with JSON-LD present still saves the JSON-LD result;
+  * `_facts` from JSON-LD feed the prefilter (INR LPA pay, years of experience,
+    internship) and replace an older `_facts` on re-enrich;
+  * jobfound's page parser uses the same finder (gains @graph / list support).
+
+Fixtures: scripts/fixtures/jsonld/ (anonymized real Lever/Ashby/Greenhouse/LinkedIn
+guest pages plus synthetic ones). Offline: no browser, no network, no Ollama, temp
+SQLite DB.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import queue
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+import httpx  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+
+from db.models import Base, JobModel  # noqa: E402
+from module2 import jsonld, linkedin_fetch, linkedin_guest, page_fetch  # noqa: E402
+from module2 import runner as m2runner  # noqa: E402
+from module2.enrichment_schema import EnrichmentOutput  # noqa: E402
+from module2.persist import save_enrichment_result  # noqa: E402
+from policy import job_filters  # noqa: E402
+from sources import jobfound as jf  # noqa: E402
+
+FIX = REPO / "scripts" / "fixtures" / "jsonld"
+JF_FIX = REPO / "scripts" / "fixtures" / "jobfound"
+
+PASS = 0
+FAIL = 0
+
+
+def check(label: str, cond: bool, extra: str = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok   {label}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {label} {extra}")
+
+
+def fx(name: str) -> str:
+    return (FIX / name).read_text(encoding="utf-8")
+
+
+def parse(name: str) -> "jsonld.StructuredJob | None":
+    return jsonld.structured_from_html(fx(name))
+
+
+def test_find() -> None:
+    print("\n[1] find_job_posting")
+    found = {n: jsonld.find_job_posting(fx(n)) for n in (
+        "lever_posting.html", "ashby_posting.html", "greenhouse_posting.html",
+        "linkedin_guest_api.html", "no_jsonld.html", "malformed_only.html",
+        "malformed_one_bad.html", "graph_multi.html")}
+    check("Lever page has a JobPosting", found["lever_posting.html"] is not None
+          and found["lever_posting.html"]["title"] == "Forward Deployed AI Engineer")
+    check("Ashby page has a JobPosting", found["ashby_posting.html"] is not None)
+    check("Greenhouse page: none (data is in a script blob, no ld+json)", found["greenhouse_posting.html"] is None)
+    check("LinkedIn guest page: none", found["linkedin_guest_api.html"] is None)
+    check("page without JSON-LD: none", found["no_jsonld.html"] is None)
+    check("only malformed blocks: none, no exception", found["malformed_only.html"] is None)
+    check("broken block skipped, valid one used",
+          found["malformed_one_bad.html"] is not None and found["malformed_one_bad.html"]["title"] == "Backend Engineer")
+    g = found["graph_multi.html"]
+    check("JobPosting inside @graph with @type as a list (after WebSite/BreadcrumbList blocks, odd attr case/order)",
+          g is not None and g["title"] == "Backend Engineer (graph)", repr(g and g.get("title")))
+
+    html_list = '<script type="application/ld+json">[{"@type":"WebSite"},{"@type":"JobPosting","title":"L"}]</script>'
+    check("top-level list", (jsonld.find_job_posting(html_list) or {}).get("title") == "L")
+    html_full = '<script type=application/ld+json>{"@type":"https://schema.org/JobPosting","title":"U"}</script>'
+    check("unquoted attribute and schema URL type", (jsonld.find_job_posting(html_full) or {}).get("title") == "U")
+    raw_nl = '<script type="application/ld+json">{"@type":"JobPosting","title":"N","description":"a\nb\tc"}</script>'
+    check("raw newline/tab inside a string tolerated (strict=False)",
+          (jsonld.find_job_posting(raw_nl) or {}).get("description") == "a\nb\tc")
+    wrapped = '<script type="application/ld+json"><!--\n{"@type":"JobPosting","title":"W"}\n--></script>'
+    check("comment-wrapped block", (jsonld.find_job_posting(wrapped) or {}).get("title") == "W")
+    two = ('<script type="application/ld+json">{"@type":"JobPosting","title":"first"}</script>'
+           '<script type="application/ld+json">{"@type":"JobPosting","title":"second"}</script>')
+    check("first JobPosting wins", jsonld.find_job_posting(two)["title"] == "first")
+    check("None / empty / junk never raise",
+          jsonld.find_job_posting(None) is None and jsonld.find_job_posting("") is None
+          and jsonld.find_job_posting("<script type='application/ld+json'>[1, 2, null, \"x\"]</script>") is None)
+    check("non-JobPosting type ignored",
+          jsonld.find_job_posting('<script type="application/ld+json">{"@type":"Organization"}</script>') is None)
+
+
+def test_parse() -> None:
+    print("\n[2] parse_job_posting mapping")
+    lv = parse("lever_posting.html")
+    check("Lever: title/company/date", (lv.title, lv.company, lv.date_released)
+          == ("Forward Deployed AI Engineer", "Initech Analytics", "2024-03-22"), repr(lv))
+    check("Lever: whole locality string kept, null region/country skipped", lv.location == "New York, NY", repr(lv.location))
+    check("Lever: 'Full-time' -> full-time; no salary/experience",
+          (lv.employment_type, lv.salary, lv.salary_lpa, lv.experience) == ("full-time", None, None, None))
+    check("Lever: description is text (no tags, no entity noise), complete",
+          lv.is_complete() and "<" not in lv.description and "&nbsp;" not in lv.description
+          and "The Role" in lv.description and len(lv.description) > 3000)
+
+    ab = parse("ashby_posting.html")
+    check("Ashby: company/title/date", (ab.title, ab.company, ab.date_released)
+          == ("Software Engineer, Cooperative AI", "Globex", "2026-10-05"), repr(ab))
+    check("Ashby: two jobLocation Places joined with '; '",
+          ab.location == "San Francisco, California, United States; Seattle, Washington, United States", repr(ab.location))
+    check("Ashby: FULL_TIME -> full-time", ab.employment_type == "full-time")
+    check("Ashby: USD salary kept as text, no LPA fact",
+          ab.salary == "USD 266,000-445,000 per year" and ab.salary_lpa is None, repr((ab.salary, ab.salary_lpa)))
+    check("Ashby: description text keeps paragraphs", ab.is_complete() and "\n" in ab.description and "<p" not in ab.description)
+
+    en = ab.to_enrichment()
+    check("to_enrichment: columns", (en.company_name, en.job_title, en.date_released)
+          == ("Globex", "Software Engineer, Cooperative AI", "2026-10-05"))
+    check("to_enrichment: metadata keys", en.job_metadata["employment_type"] == "full-time"
+          and en.job_metadata["salary"] == "USD 266,000-445,000 per year" and "remote_hybrid_onsite" not in en.job_metadata
+          and "description_full" not in en.job_metadata)
+    check("to_enrichment: _facts shape",
+          en.job_metadata["_facts"] == {"job_type": "full-time", "categories": [], "salary": None, "experience": None},
+          repr(en.job_metadata["_facts"]))
+
+    yr = parse("inr_per_year.html")
+    check("INR per year: LPA fact + human text", (yr.salary_lpa, yr.salary) == ("6-8 LPA", "INR 600,000-800,000 per year"), repr(yr))
+    check("monthsOfExperience 36 -> '3+ years' in the filter's form",
+          (yr.experience, yr.experience_years) == ("3+ years", "3+ years") and job_filters.min_years(yr.experience_years) == 3)
+    check("TELECOMMUTE -> remote; applicant locations -> location",
+          yr.remote == "remote" and yr.applicant_locations == "India, Karnataka" and yr.location == "Remote (India, Karnataka)",
+          repr((yr.remote, yr.applicant_locations, yr.location)))
+    check("valid_through date only", yr.valid_through == "2026-12-31")
+
+    mo = parse("inr_per_month.html")
+    check("INR per month x12 -> 14.4-18 LPA", mo.salary_lpa == "14.4-18 LPA", repr(mo.salary_lpa))
+    check("72 months -> '6+ years'", mo.experience_years == "6+ years")
+
+    es = parse("escaped_description.html")
+    plain = parse("malformed_one_bad.html")
+    check("entity-escaped description becomes the same text as the plain one",
+          es.description == plain.description and "&lt;" not in es.description and "<" not in es.description,
+          repr(es.description[:80]))
+
+    pa = parse("partial_posting.html")
+    check("partial posting: not complete, missing fields None",
+          not pa.is_complete() and pa.company is None and pa.salary is None and pa.title == "Backend Engineer")
+
+    it = parse("internship.html").to_enrichment()
+    check("INTERN -> internship job_type fact", it.job_metadata["_facts"]["job_type"] == "internship")
+
+    multi = jsonld.parse_job_posting({"@type": "JobPosting", "employmentType": ["INTERN", "FULL_TIME"]})
+    check("internship next to another type is not a drop signal",
+          multi.employment_type == "internship, full-time" and multi.to_enrichment().job_metadata["_facts"]["job_type"] is None)
+    check("INR one-sided range: no LPA fact",
+          jsonld.parse_job_posting({"baseSalary": {"currency": "INR", "value": {"minValue": 500000, "unitText": "YEAR"}}}).salary_lpa is None)
+    check("plain-string company and address",
+          jsonld.parse_job_posting({"hiringOrganization": "Acme", "jobLocation": {"address": "Pune, India"}}).company == "Acme"
+          and jsonld.parse_job_posting({"jobLocation": {"address": "Pune, India"}}).location == "Pune, India")
+    check("duplicate address parts and places collapse",
+          jsonld.parse_job_posting({"jobLocation": [
+              {"address": {"addressLocality": "Pune", "addressRegion": "Pune", "addressCountry": {"name": "India"}}},
+              {"address": {"addressLocality": "Pune", "addressRegion": "Pune", "addressCountry": "India"}}]}).location == "Pune, India")
+    check("non-ISO datePosted ignored", jsonld.parse_job_posting({"datePosted": "last week"}).date_released is None)
+    check("string experience kept raw, no fact when not a years form",
+          (lambda j: (j.experience, j.experience_years))(
+              jsonld.parse_job_posting({"experienceRequirements": "Strong fundamentals"})) == ("Strong fundamentals", None))
+
+
+class _NoMatch:
+    first = None  # set below: a locator whose .first is itself and never matches
+
+    def count(self):
+        return 0
+
+
+_NoMatch.first = property(lambda self: self)
+
+
+class _Page:
+    """Fake Playwright page serving saved HTML through content()."""
+
+    url = "https://www.linkedin.com/jobs/view/4000000202/"
+
+    def __init__(self, html=None, content_raises=False):
+        self._html, self._raises, self.closed = html, content_raises, False
+
+    def goto(self, *a, **k):
+        return type("R", (), {"status": 200})()
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def content(self):
+        if self._raises:
+            raise RuntimeError("navigating")
+        return self._html
+
+    def locator(self, sel):
+        raise AssertionError("CSS scrape must not run when JSON-LD is complete")
+
+    def title(self):
+        return ""
+
+    def close(self):
+        self.closed = True
+
+
+def test_fetch() -> None:
+    print("\n[3] fetch side")
+    g = linkedin_guest.parse_guest_posting(fx("linkedin_guest_api.html"))
+    check("LinkedIn guest page: fields parse, no JSON-LD (falls to Ollama)",
+          g.title == "Senior Software Engineer" and g.company == "Contoso Identity"
+          and g.location == "Springfield, Northshire" and len(g.description or "") > 500 and g.structured is None,
+          repr((g.title, g.company, g.location, g.structured)))
+    lv = linkedin_guest.parse_guest_posting(fx("lever_posting.html"))
+    check("guest parser carries JSON-LD when a page has it", lv.structured is not None and lv.structured.is_complete())
+
+    page = _Page(fx("lever_posting.html"))
+    ctx = type("C", (), {"new_page": lambda self: page})()
+    saved = (linkedin_fetch._linkedin_title_text, linkedin_fetch._linkedin_description_text)
+    try:
+        out = linkedin_fetch.extract_linkedin_job(ctx, page.url)
+        check("complete JSON-LD in the browser page: returned without the CSS scrape or retries",
+              out.error is None and out.structured is not None and out.company == "Initech Analytics"
+              and out.title == "Forward Deployed AI Engineer", repr(out.error))
+        check("page closed", page.closed)
+
+        part = _Page(fx("partial_posting.html"))
+        ctx2 = type("C", (), {"new_page": lambda self: part})()
+        part.locator = lambda sel: _NoMatch()
+        linkedin_fetch._linkedin_title_text = lambda p: None
+        linkedin_fetch._linkedin_company_text = lambda p: "Scraped Co"
+        linkedin_fetch._linkedin_location_text = lambda p: "Pune"
+        linkedin_fetch._linkedin_description_text = lambda p: None
+        out2 = linkedin_fetch.extract_linkedin_job(ctx2, part.url)
+        check("partial JSON-LD fills scrape gaps and rides along",
+              out2.error is None and out2.title == "Backend Engineer" and out2.company == "Scraped Co"
+              and out2.description and out2.structured is not None and not out2.structured.is_complete(), repr(out2))
+    finally:
+        linkedin_fetch._linkedin_title_text, linkedin_fetch._linkedin_description_text = saved
+
+    # content() failing must not break the old path (fake page of test_enrich_recovery has none).
+    check("content() raising -> no JSON-LD, no exception",
+          linkedin_fetch._page_structured(_Page(content_raises=True)) is None
+          and linkedin_fetch._page_structured(object()) is None)
+
+    def getter(html, status=200):
+        return lambda url: httpx.Response(status, text=html, request=httpx.Request("GET", url))
+
+    url = "https://boards.example.com/initech/00000a01"
+    r = page_fetch.extract_job_page(url, get=getter(fx("lever_posting.html")))
+    check("non-LinkedIn page with JSON-LD: complete, no browser",
+          r.error is None and r.structured.is_complete() and r.company == "Initech Analytics")
+    r2 = page_fetch.extract_job_page(url, get=getter(fx("no_jsonld.html")))
+    check("non-LinkedIn page without JSON-LD: body text for Ollama",
+          r2.error is None and r2.structured is None and "Kubernetes" in r2.description
+          and r2.title == "Platform Engineer at Hooli Cloud", repr(r2))
+    r3 = page_fetch.extract_job_page(url, get=getter("<html><body><div id=root></div></body></html>"))
+    check("JS shell page -> empty_page error", r3.error == "empty_page")
+    check("404 / 500 / network error",
+          page_fetch.extract_job_page(url, get=getter("", 404)).error == "posting_not_found_404"
+          and page_fetch.extract_job_page(url, get=getter("", 500)).error == "http_500"
+          and page_fetch.extract_job_page(url, get=lambda u: (_ for _ in ()).throw(httpx.ConnectError("down"))).error.startswith("fetch_failed"))
+    check("is_linkedin_url", page_fetch.is_linkedin_url("https://www.linkedin.com/jobs/view/1/")
+          and page_fetch.is_linkedin_url("https://ie.linkedin.com/jobs/view/1")
+          and not page_fetch.is_linkedin_url("https://boards.example.com/?u=linkedin.com")
+          and not page_fetch.is_linkedin_url("https://notlinkedin.com/x"))
+
+
+# ---------------------------------------------------------------------------
+# runner / persist against a temp DB with a stubbed Ollama
+# ---------------------------------------------------------------------------
+
+
+class _Db:
+    def __init__(self):
+        fd, self.path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        self.engine = create_engine(f"sqlite:///{self.path}", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(self.engine)
+        self.factory = sessionmaker(bind=self.engine)
+        self.session = self.factory()
+
+    def add(self, jid, url=None, metadata=None, attempted=False):
+        now = datetime(2026, 11, 3, 10, 0, 0)
+        self.session.add(JobModel(
+            id=jid, job_url=url or f"https://www.linkedin.com/jobs/view/{jid}/", applied=False,
+            referred_json="[]", first_seen_at=now, last_seen_at=now,
+            metadata_json=json.dumps(metadata or {}), module2_attempted=attempted, module4_attempts=0))
+        self.session.commit()
+
+    def row(self, jid) -> JobModel:
+        self.session.expire_all()
+        return self.session.get(JobModel, jid)
+
+    def close(self):
+        self.session.close()
+        self.engine.dispose()
+        os.unlink(self.path)
+
+
+class _Ollama:
+    """Stub for generate_json_enrichment_with_retry."""
+
+    def __init__(self, fail=False):
+        self.calls = 0
+        self.fail = fail
+        self.last_user = ""
+
+    def __call__(self, system, user):
+        self.calls += 1
+        self.last_user = user
+        if self.fail:
+            return None, "ollama down", "raw-preview"
+        return EnrichmentOutput(
+            company_name="Ollama Co", job_title="Ollama Title", location="Ollama City",
+            date_released="2020-01-01",
+            job_metadata={"employment_type": "contract", "responsibilities": ["from the model"]},
+        ), None, "{}"
+
+
+def ext_from(name: str) -> linkedin_fetch.ExtractedPageText:
+    html = fx(name)
+    return page_fetch.extract_job_page(
+        "https://boards.example.com/x",
+        get=lambda u: httpx.Response(200, text=html, request=httpx.Request("GET", u)))
+
+
+def run_worker(db: _Db, jid: int, ext, *, dry_run=False) -> m2runner.EnrichResult:
+    q: "queue.Queue" = queue.Queue()
+    q.put((jid, ext))
+    q.put(None)
+    res = m2runner.EnrichResult()
+    m2runner._worker(0, q, dry_run=dry_run, result=res, lock=threading.Lock())
+    return res
+
+
+def test_runner() -> None:
+    print("\n[4] runner merge rules (temp DB, stubbed Ollama)")
+    os.environ["OLLAMA_MODEL"] = "stub-model:1b"
+    saved_llm, saved_sl = m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal
+    db = _Db()
+    m2runner.SessionLocal = db.factory
+    try:
+        # a. complete JSON-LD: Ollama never called
+        llm = _Ollama()
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(1, metadata={"_sources": ["linkedin"]})
+        res = run_worker(db, 1, ext_from("ashby_posting.html"))
+        r = db.row(1)
+        meta = json.loads(r.metadata_json)
+        check("complete JSON-LD: Ollama not called", llm.calls == 0)
+        check("complete JSON-LD: module2_model = 'jsonld', success counted",
+              r.module2_model == "jsonld" and res.succeeded == 1 and res.failed == 0 and r.module2_last_error is None
+              and r.module2_enriched_at is not None, repr(r.module2_model))
+        check("complete JSON-LD: columns from the page",
+              (r.company_name, r.job_title, r.date_released) == (
+                  "Globex", "Software Engineer, Cooperative AI", datetime(2026, 10, 5)), repr((r.company_name, r.job_title, r.date_released)))
+        check("complete JSON-LD: location column", r.location.startswith("San Francisco, California"))
+        check("complete JSON-LD: metadata has facts, description_full and old _sources",
+              meta["employment_type"] == "full-time" and meta["_facts"]["job_type"] == "full-time"
+              and meta["_sources"] == ["linkedin"] and "Cooperative AI team" in meta["description_full"]
+              and len(meta["description_full"]) <= m2runner.FULL_DESCRIPTION_MAX_CHARS + 6, str(list(meta)))
+
+        # b. partial JSON-LD: Ollama runs, JSON-LD wins where present
+        llm = _Ollama()
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(2)
+        ext = ext_from("partial_posting.html")
+        ext.company = "Scraped Co"
+        run_worker(db, 2, ext)
+        r, meta = db.row(2), json.loads(db.row(2).metadata_json)
+        check("partial JSON-LD: Ollama called once", llm.calls == 1)
+        check("partial JSON-LD: module2_model = 'jsonld+<model>'", r.module2_model == "jsonld+stub-model:1b", repr(r.module2_model))
+        check("partial JSON-LD: JSON-LD title wins, Ollama fills company/location",
+              (r.job_title, r.company_name, r.location) == ("Backend Engineer", "Ollama Co", "Ollama City"),
+              repr((r.job_title, r.company_name, r.location)))
+        check("partial JSON-LD: Ollama's date used only because JSON-LD has none", r.date_released == datetime(2020, 1, 1))
+        check("partial JSON-LD: Ollama metadata kept, JSON-LD facts added, description_full from JSON-LD",
+              meta["responsibilities"] == ["from the model"] and meta["_facts"]["job_type"] is None
+              and meta["description_full"].startswith("About the role"), str(meta)[:300])
+
+        # c. partial JSON-LD with a field both have: JSON-LD overrides Ollama's metadata
+        llm = _Ollama()
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(3)
+        ext = ext_from("inr_per_year.html")
+        ext.structured.description = None  # incomplete on purpose: description missing
+        ext.description = "scraped description " * 20
+        run_worker(db, 3, ext)
+        meta = json.loads(db.row(3).metadata_json)
+        check("JSON-LD metadata overrides Ollama's (employment_type) and carries salary",
+              llm.calls == 1 and meta["employment_type"] == "full-time" and meta["salary"].startswith("INR")
+              and meta["_facts"]["salary"] == "6-8 LPA", str(meta)[:300])
+
+        # d. no JSON-LD: unchanged Ollama path
+        llm = _Ollama()
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(4)
+        g = linkedin_guest.parse_guest_posting(fx("linkedin_guest_api.html"))
+        ext = linkedin_fetch.ExtractedPageText(
+            title=g.title, company=g.company, location=g.location, description=g.description)
+        run_worker(db, 4, ext)
+        r, meta = db.row(4), json.loads(db.row(4).metadata_json)
+        check("no JSON-LD: Ollama called, model name only",
+              llm.calls == 1 and r.module2_model == "stub-model:1b", repr(r.module2_model))
+        check("no JSON-LD: Ollama values used, scrape would fill gaps only",
+              (r.company_name, r.job_title) == ("Ollama Co", "Ollama Title") and "_facts" not in meta
+              and meta["description_full"].startswith("Company Description"))
+        check("no JSON-LD: prompt carries the scraped text", "Contoso Identity" in llm.last_user)
+
+        # e. Ollama failure
+        llm = _Ollama(fail=True)
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(5)
+        res = run_worker(db, 5, ext_from("partial_posting.html"))
+        r = db.row(5)
+        check("Ollama down + JSON-LD with title and description: saved as 'jsonld', not failed",
+              llm.calls == 1 and r.module2_model == "jsonld" and res.succeeded == 1 and res.failed == 0
+              and r.module2_last_error is None and r.job_title == "Backend Engineer", repr((r.module2_model, r.module2_last_error)))
+        db.add(6)
+        res = run_worker(db, 6, ext)
+        r = db.row(6)
+        check("Ollama down + no JSON-LD: job fails as before",
+              res.failed == 1 and res.succeeded == 0 and "ollama down" in (r.module2_last_error or "")
+              and r.module2_enriched_at is None and r.module2_model is None)
+        db.add(7)
+        only_title = linkedin_fetch.ExtractedPageText(title="T", description="d" * 80,
+                                                      structured=jsonld.StructuredJob(title="T"))
+        res = run_worker(db, 7, only_title)
+        check("Ollama down + JSON-LD without a description: job fails", res.failed == 1 and db.row(7).module2_model is None)
+
+        # f. dry run writes nothing
+        llm = _Ollama()
+        m2runner.generate_json_enrichment_with_retry = llm
+        db.add(8)
+        res = run_worker(db, 8, ext_from("ashby_posting.html"), dry_run=True)
+        check("dry run: counted, nothing persisted", res.succeeded == 1 and db.row(8).module2_model is None
+              and db.row(8).company_name is None)
+    finally:
+        m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal = saved_llm, saved_sl
+        db.close()
+
+
+def test_run_enrich_end_to_end() -> None:
+    print("\n[5] run_enrich: producer dispatch + workers")
+    os.environ["OLLAMA_MODEL"] = "stub-model:1b"
+    os.environ["JOBO_ENRICH_WORKERS"] = "1"
+    os.environ.pop("JOBO_ENRICH_DELAY_MS_MAX", None)
+    saved = (m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal,
+             m2runner.playwright_browser_context, m2runner.extract_linkedin_job, m2runner.extract_job_page)
+    db = _Db()
+    llm = _Ollama()
+    calls = {"linkedin": [], "page": []}
+    g = linkedin_guest.parse_guest_posting(fx("linkedin_guest_api.html"))
+
+    def li(ctx, url):
+        calls["linkedin"].append(url)
+        return linkedin_fetch.ExtractedPageText(title=g.title, company=g.company, location=g.location, description=g.description)
+
+    def pg(url):
+        calls["page"].append(url)
+        return ext_from("lever_posting.html")
+
+    @contextlib.contextmanager
+    def fake_ctx():
+        yield object()
+
+    try:
+        m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal = llm, db.factory
+        m2runner.playwright_browser_context, m2runner.extract_linkedin_job, m2runner.extract_job_page = fake_ctx, li, pg
+        db.add(1)
+        db.add(2, url="https://boards.example.com/initech/00000a01")
+        result = m2runner.run_enrich(db.session)
+        check("both rows enriched", (result.attempted, result.succeeded, result.failed) == (2, 2, 0), repr(result))
+        check("LinkedIn row went to the browser, other URL to the plain fetch",
+              calls["linkedin"] == ["https://www.linkedin.com/jobs/view/1/"]
+              and calls["page"] == ["https://boards.example.com/initech/00000a01"])
+        check("only the page without JSON-LD used Ollama", llm.calls == 1)
+        check("module2_model per row", (db.row(1).module2_model, db.row(2).module2_model) == ("stub-model:1b", "jsonld"),
+              repr((db.row(1).module2_model, db.row(2).module2_model)))
+        check("JSON-LD row stays re-enrichable (not a 'pre-enriched' source)",
+              not __import__("module2.query", fromlist=["x"]).is_pre_enriched(db.row(2)))
+    finally:
+        (m2runner.generate_json_enrichment_with_retry, m2runner.SessionLocal,
+         m2runner.playwright_browser_context, m2runner.extract_linkedin_job, m2runner.extract_job_page) = saved
+        db.close()
+
+
+def test_facts_and_prefilter() -> None:
+    print("\n[6] _facts -> prefilter, and _facts replacement on re-enrich")
+    db = _Db()
+    try:
+        def saved_row(jid, name):
+            db.add(jid)
+            en = parse(name).to_enrichment()
+            save_enrichment_result(db.session, db.row(jid), enrichment=en, model_name="jsonld")
+            r = db.row(jid)
+            return r, job_filters.drop_reasons(job_filters.facts_from_row(r.job_title, r.metadata_json))
+
+        r, reasons = saved_row(1, "inr_per_year.html")
+        check("INR 6-8 LPA -> low_pay drop", reasons == ["low_pay"], repr(reasons))
+        r, reasons = saved_row(2, "inr_per_month.html")
+        check("72 months -> too_senior drop (pay 14.4-18 LPA kept)", reasons == ["too_senior"], repr(reasons))
+        r, reasons = saved_row(3, "ashby_posting.html")
+        check("USD salary -> not dropped", reasons == [], repr(reasons))
+        r, reasons = saved_row(4, "internship.html")
+        check("INTERN employment type -> internship drop", reasons == ["internship"], repr(reasons))
+
+        # re-enrich: new _facts replace old; other bookkeeping stays; no new _facts keeps old
+        db.add(5, metadata={"_sources": ["linkedin", "gmail"], "_jobfound": {"id": "x"},
+                            "_facts": {"job_type": None, "categories": ["Sales"], "salary": "1-2 LPA", "experience": None}})
+        save_enrichment_result(db.session, db.row(5), enrichment=parse("ashby_posting.html").to_enrichment(), model_name="jsonld")
+        meta = json.loads(db.row(5).metadata_json)
+        check("fresh _facts replace the old ones", meta["_facts"] == {
+            "job_type": "full-time", "categories": [], "salary": None, "experience": None}, repr(meta["_facts"]))
+        check("other old '_' keys kept", meta["_sources"] == ["linkedin", "gmail"] and meta["_jobfound"] == {"id": "x"})
+        save_enrichment_result(db.session, db.row(5), enrichment=EnrichmentOutput(job_metadata={"a": 1}), model_name="m")
+        meta = json.loads(db.row(5).metadata_json)
+        check("Ollama-only re-enrich (no _facts of its own) keeps the old _facts",
+              meta["_facts"]["job_type"] == "full-time" and meta["a"] == 1 and "employment_type" not in meta)
+    finally:
+        db.close()
+
+
+def test_jobfound() -> None:
+    print("\n[7] jobfound page parser uses the shared finder")
+    ident = {"identifier": {"@type": "PropertyValue", "name": "Jobfound", "value": "f00d0000000000000099"}}
+    posting = jsonld.find_job_posting(fx("graph_multi.html"))
+    graph_page = ("<html><head><script type=\"application/ld+json\">"
+                  + json.dumps({"@context": "https://schema.org", "@graph": [
+                      {"@type": "WebSite", "name": "Jobfound"}, dict(posting, **ident, **{
+                          "baseSalary": {"currency": "INR", "value": {"minValue": 1400000, "maxValue": 1800000, "unitText": "YEAR"}},
+                          "experienceRequirements": {"monthsOfExperience": 30},
+                          "jobLocation": [posting["jobLocation"], {"address": {"addressLocality": "Pune", "addressCountry": "IN"}}]})]})
+                  + "</script></head><body></body></html>")
+    p = jf.parse_job_page(graph_page, "https://jobfound.org/job/x")
+    check("JobPosting inside @graph (type list) parses", (p.id, p.title, p.company) == (
+        "f00d0000000000000099", "Backend Engineer (graph)", "Umbrella Scheduling"), repr((p.id, p.title, p.company)))
+    check("JSON-LD fills Job Type / Salary / Experience labels",
+          "Job Type: full-time" in p.labels and "Salary: 14-18 LPA" in p.labels and "Experience: 2.5+ years" in p.labels,
+          repr(p.labels))
+    check("list-valued jobLocation (old parser saw none)", p.location == "Springfield, Northshire, IN; Pune, IN", repr(p.location))
+    check("jobfound's html_to_text is the shared one", jf.html_to_text is jsonld.html_to_text)
+
+    page_gap = (JF_FIX / "page_gap.html").read_text()
+    m = re.search(r'(<script type="application/ld\+json">)(\{"@context": "https://schema.org/", "@type": "JobPosting".*?)(</script>)', page_gap, re.S)
+    ld = json.loads(m.group(2))
+    ld["baseSalary"] = {"currency": "USD", "value": {"minValue": 90000, "maxValue": 120000, "unitText": "YEAR"}}
+    ld["employmentType"] = "INTERN"
+    page = page_gap.replace(m.group(2), json.dumps(ld))
+    p2 = jf.parse_job_page(page, "https://jobfound.org/job/y")
+    check("initialJob payload still wins over JSON-LD (salary, job type)",
+          "Salary: 12-16 LPA" in p2.labels and "Job Type: Full-time" in p2.labels
+          and not any("USD" in lb or "intern" in lb.lower() for lb in p2.labels), repr(p2.labels))
+
+
+def main() -> int:
+    print("module 2 JSON-LD enrichment")
+    test_find()
+    test_parse()
+    test_fetch()
+    test_runner()
+    test_run_enrich_end_to_end()
+    test_facts_and_prefilter()
+    test_jobfound()
+    total = PASS + FAIL
+    print(f"\n{PASS}/{total} passed, {FAIL} failed")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,84 @@
+"""Read a job page that is not on LinkedIn (a company job board) without a browser.
+
+Today every row module 1 creates is a LinkedIn link, so this is the path for
+the company job boards planned as sources: one plain GET (no cookies, no
+login), then the page's schema.org JobPosting JSON-LD if it has one, otherwise
+the visible text of the page for the Ollama step.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Callable, Optional
+from urllib.parse import urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+
+from module2.jsonld import StructuredJob, html_to_text, structured_from_html
+from module2.linkedin_fetch import ExtractedPageText
+
+logger = logging.getLogger(__name__)
+
+_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0 Safari/537.36"
+)
+MIN_BODY_CHARS = 200  # less visible text than this is a JS shell or an error page
+MAX_BODY_CHARS = 20_000  # bounds the Ollama prompt for long pages
+
+
+def is_linkedin_url(job_url: str) -> bool:
+    host = (urlsplit(job_url or "").hostname or "").lower()
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
+
+
+def _http_get(url: str, *, timeout: float = 20.0) -> httpx.Response:
+    return httpx.get(
+        url,
+        headers={"User-Agent": _USER_AGENT},
+        timeout=timeout,
+        follow_redirects=True,
+    )
+
+
+def _page_text_and_title(page_html: str) -> tuple[str, Optional[str]]:
+    soup = BeautifulSoup(page_html, "html.parser")
+    title = None
+    og = soup.find("meta", attrs={"property": "og:title"})
+    if og and og.get("content"):
+        title = re.sub(r"\s+", " ", og["content"]).strip() or None
+    if not title and soup.title and soup.title.string:
+        title = re.sub(r"\s+", " ", soup.title.string).strip() or None
+    for tag in soup(["script", "style", "noscript", "template", "nav", "header", "footer", "svg"]):
+        tag.decompose()
+    body = soup.body or soup
+    return html_to_text(str(body))[:MAX_BODY_CHARS], title
+
+
+def extract_job_page(
+    job_url: str, *, get: Callable[[str], httpx.Response] = _http_get
+) -> ExtractedPageText:
+    """JSON-LD fields when the page has a JobPosting, else the page text; ``error`` on failure."""
+    try:
+        r = get(job_url)
+    except httpx.HTTPError as e:
+        return ExtractedPageText(error=f"fetch_failed: {e}")
+    if r.status_code == 404:
+        return ExtractedPageText(error="posting_not_found_404")
+    if r.status_code != 200:
+        return ExtractedPageText(error=f"http_{r.status_code}")
+
+    sj: Optional[StructuredJob] = structured_from_html(r.text)
+    text, page_title = _page_text_and_title(r.text)
+    description = (sj.description if sj and sj.description else None) or text
+    if len(description or "") < MIN_BODY_CHARS and not (sj and sj.is_complete()):
+        return ExtractedPageText(error="empty_page", structured=sj)
+    return ExtractedPageText(
+        title=(sj.title if sj else None) or page_title,
+        company=sj.company if sj else None,
+        location=sj.location if sj else None,
+        description=description,
+        structured=sj,
+    )
