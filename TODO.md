@@ -28,3 +28,20 @@ copy it from the old Linux machine, or collect fresh jobs without applying, or, 
 rough guide only, count the hiring sites in jobfound.org's public listings. Then build
 the top site's filler and test it on local copies of its form, as the OpenCode runner
 was tested.
+
+## Collect jobs straight from chosen companies' job boards
+
+**Today:** jobs come only from LinkedIn alert emails and jobfound.org. LinkedIn emails
+only some jobs, often late, with few details, so each LinkedIn page is opened and its
+details pulled out by a local model (slow, fragile, and visible to LinkedIn).
+
+**Change:** keep a list of companies in `personal/`. For those on Greenhouse, Lever or
+Ashby, read the free public list of open jobs each site publishes, and add new jobs as
+a third source through `sources/store.insert_candidates` (its duplicate check already
+merges a job seen on both LinkedIn and a company board).
+
+**Gain:** every opening at those companies the day it is posted, with full details and
+the real application link; no extraction step and no LinkedIn visits for these jobs.
+
+**Cost:** the company list must be kept up by hand; Workday and custom career pages are
+harder and left out at first.
