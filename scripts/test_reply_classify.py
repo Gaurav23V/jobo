@@ -716,6 +716,63 @@ expect("nudge + weak cue subject 'Application status' -> other, high", "Applicat
 expect("nudge + an explicit rejection phrase in its own sentence is still a rejection", "Complete your application",
        "Finish your application. We have decided not to proceed with your candidacy.", GH, "rejected", "high")
 
+print("\n20. Review round 5: booking is judged per sentence")
+SIG = "\n\n-- \nSam Rivera, Recruiter\nBook time with me: https://calendly.com/example-recruiter/30min"
+expect("a rejection + a recruiter's calendly signature is still a confident rejection",
+       "Update on your application",
+       "After careful consideration, we have decided not to take your application further." + SIG,
+       GH, "rejected", "high")
+expect("'we have chosen another candidate' + calendly signature -> rejected, high", "Update on your application",
+       "We have chosen another candidate for the role." + SIG, GH, "rejected", "high")
+expect("... the signature on the very next line (no blank line)", "Update on your application",
+       "We have chosen another candidate for the role.\nBook time with me: https://calendly.com/example-recruiter/30min",
+       GH, "rejected", "high")
+expect("'thank you for your availability last week and for interviewing with us. after careful consideration ...'",
+       "Update on your application",
+       "Thank you for your availability last week and for interviewing with us. After careful consideration, we "
+       "have decided not to take your application further.", GH, "rejected", "high")
+expect("'pick another' in a signature does not stop a rejection", "Update",
+       "After careful consideration, we have decided not to take your application further. P.S. If you want to "
+       "chat about feedback, pick another time on my calendar.", GH, "rejected", "high")
+expect("(round 4) the booking mails still count as interviews: slot no longer available + pick another time",
+       "Your interview slot", "The interview slot you booked for Tuesday is no longer available. Please pick another "
+       "time: https://calendly.com/example-recruiter/30min", GH, "interview", "high")
+expect("(round 4) 'different direction with the interview format ... still on for Thursday'", "Interview format",
+       "The team decided to go in a different direction with the interview format. The interview is still on for "
+       "Thursday.", GH, "interview", "high")
+expect("(round 4) 'unfortunately we can not offer Friday morning. please pick another time' in two sentences",
+       "Interview times", "Unfortunately we can not offer Friday morning. Please pick another time for the interview.",
+       GH, "interview", None)
+expect("a calendly link beside a rejection phrase in another sentence is not an interview sign (outcome: rejected)",
+       "Update", "We will not be moving forward with your application. Book time with me: "
+       "https://calendly.com/example-recruiter/30min", GH, "rejected", "high")
+
+print("\n21. Review round 5: 'pursuing other candidates' phrases are not conditionals")
+for label, body in [
+    ("'should we decide to move forward with other candidates, we will let you know'",
+     "Should we decide to move forward with other candidates, we will let you know by email."),
+    ("'if we move forward with other candidates, we will keep your profile on file'",
+     "If we move forward with other candidates, we will keep your profile on file."),
+    ("'in the event that we proceed with other candidates'",
+     "In the event that we proceed with other candidates, we will tell you."),
+    ("'whether we move forward with other candidates'", "We will tell you whether we move forward with other candidates."),
+    ("'unless we pursue other candidates'", "Unless we pursue other candidates, we will contact you next week."),
+]:
+    expect(f"a confirmation stays received: {label}", "Application received",
+           "We have received your application. " + body, GH, "received", "high")
+expect("'we are also moving forward with other candidates in parallel' inside an invitation -> interview, not rejection",
+       "Interview invitation", "We would like to invite you to an interview on Thursday. We are also moving forward "
+       "with other candidates in parallel, so please reply soon.", GH, "interview", "high")
+expect("a plain 'we are moving forward with other candidates' is still a rejection", "Update",
+       "Thank you for applying. We are moving forward with other candidates.", GH, "rejected", "high")
+
+print("\n22. Review round 5: generic subject cue 'Update on the application'")
+expect("subject 'Update on the Application' + a thank-you for the role you applied for -> weak rejection, not received/high",
+       "Update on the Application", "Hi Sam, I wanted to extend my sincere gratitude for your interest in the role "
+       "you have applied for at Treyco, and for the time and effort you dedicated.", GH, "rejected", "low")
+expect("... with a real receipt it stays a confirmation", "Update on the Application",
+       "We have received your application for the role you have applied for at Treyco.", GH, "received", "high")
+
 print("\n10. Contract")
 got = classify("Thank you for applying", "x", GH)
 check("categories are exactly the six", set(CATEGORIES) == {

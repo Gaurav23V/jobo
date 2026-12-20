@@ -128,11 +128,20 @@ _REJECT_STRONG = _rx(
     r"\bnot (?:be )?proceeding with your (?:application|candidacy)\b",
     r"\bunable to (?:offer you|move forward|proceed|progress|invite you)\b",
     r"\bwill not be (?:able to )?(?:offering|offer|inviting|invite) you\b",
-    # "we are pursuing other candidates", "will continue to pursue other applicants",
-    # "moving forward with other candidates": the stock wording of a "no".
+    r"\bother (?:candidates?|applicants?) (?:are|were|have been) (?:a )?(?:better|stronger|closer)\b",
+)
+# "we are pursuing other candidates", "will continue to pursue other applicants",
+# "moving forward with other candidates": the stock wording of a "no" ... but the same
+# words occur in conditionals ("should we decide to move forward with other
+# candidates, we will let you know") and in invitations ("we are also moving forward
+# with other candidates in parallel"). Judged per sentence, see _pursuing_hit.
+_REJECT_PURSUING = _rx(
     r"\b(?:pursu(?:e|ing)|proceed(?:ing)? with|mov(?:e|ing) forward with|going with|continu(?:e|ing) with) "
     r"(?:other|another|different|alternative) (?:candidates?|applicants?|profiles?|people)\b",
-    r"\bother (?:candidates?|applicants?) (?:are|were|have been) (?:a )?(?:better|stronger|closer)\b",
+)
+_PURSUING_GUARD = _rx(
+    r"\b(?:if|should|in the event|in case|whether|unless|once)\b",
+    r"\bin parallel\b", r"\bsimultaneous\w*\b", r"\bat the same time\b",
 )
 # Generic phrasing of a "no" that is not a bare word like "unfortunately".
 _REJECT_STRONG_MORE = _rx(
@@ -167,6 +176,13 @@ _BOOKING = _rx(
     r"\bbooking link\b", r"\bbook (?:a|your) (?:time|slot|call)\b", r"\byour availability\b",
     r"\bis still on\b", r"\bstill (?:scheduled|going ahead|on for)\b",
 )
+_LINK_ONLY = _rx(
+    r"https?://\S*(?:calendly\.com|cal\.com|goodtime)\S*", r"\bcalendly\.com\S*", r"\bcal\.com/\S*",
+    r"\bgoodtime(?:\.io)?\b",
+)
+# Rebooking wording in the NEXT sentence ("... can not offer Friday morning. Please pick
+# another time.") keeps an "unfortunately" sentence from reading as a rejection.
+_BOOKING_ALT = _rx(r"\bpick another\b", r"\banother (?:time|slot|day)\b", r"\bdifferent (?:time|slot|day)\b")
 _IF_CLAUSE = re.compile(r"\b(?:if|whether|in case|should|unless|provided)\b|\?\s*$", re.IGNORECASE)
 _SCHEDULING = _rx(
     r"\binvit(?:e|ed|ing|ation)\b.{0,60}\b(?:interview|call|chat|conversation|screen|meeting|assessment|test)\b",
@@ -183,7 +199,7 @@ _SCHEDULING = _rx(
 _WEAK_REJECT_SUBJECT = _rx(
     r"\bapplication update\b",
     r"\bthanks? for considering\b",
-    r"\b(?:an )?update (?:on|regarding|about|to) your application\b",
+    r"\b(?:an )?update (?:on|regarding|about|to) (?:your|the|my|this) application\b",
     r"\bimportant information about your application\b",
     r"\bstatus update\b",
     r"\bapplication status\b",
@@ -450,6 +466,17 @@ def _is_linkedin(from_hdr: str) -> bool:
     return domain == "linkedin.com" or domain.endswith(".linkedin.com")
 
 
+def _pursuing_hit(text: str) -> str | None:
+    """A stock 'pursuing other candidates' phrase in a sentence that is not conditional
+    ("if / should / in the event / whether / unless / once") and not 'in parallel'."""
+    for sentence in _SENTENCE_SPLIT.split(text):
+        if sentence and not _PURSUING_GUARD.search(sentence):
+            hit = _first(_REJECT_PURSUING, sentence)
+            if hit:
+                return hit
+    return None
+
+
 def _is_scheduling_sentence(sentence: str) -> bool:
     """An invitation / scheduling sentence ("will not be scheduling" is not one)."""
     if _NEG_SCHED.search(sentence):
@@ -495,7 +522,9 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     reject_text = _strip_sentences(rej_base, _SCHED_CHANGE)
 
     # Event / webinar / course registrations are not applications at all.
-    explicit_no_or_offer = bool(_REJECT_STRONG.search(full) or _OFFER_STRONG.search(full))
+    explicit_no_or_offer = bool(
+        _REJECT_STRONG.search(full) or _OFFER_STRONG.search(full) or _pursuing_hit(full)
+    )
     if not explicit_no_or_offer and (
         (
             _first(_EVENT_SUBJECT, subject_n)
@@ -527,24 +556,32 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     # own sentence clean: "Thank you for interviewing with us. After careful
     # consideration, we have decided not to take your application further.").
     sentences = [x for x in _SENTENCE_SPLIT.split(reject_text) if x]
-    booking = bool(_BOOKING.search(full))
     more_hit = None
     for sentence in sentences:
-        if booking:
-            break
-        if _IF_CLAUSE.search(sentence) or _is_scheduling_sentence(sentence):
+        # Judged per sentence: a recruiter's calendar link or "your availability" in
+        # ANOTHER sentence does not switch the looser phrases off.
+        if (
+            _IF_CLAUSE.search(sentence)
+            or _is_scheduling_sentence(sentence)
+            or _BOOKING.search(sentence)
+        ):
             continue
         more_hit = _first(_REJECT_STRONG_MORE, sentence)
         if more_hit:
             break
-    if (hit := _first(_REJECT_STRONG, rej_base) or more_hit):
+    if (hit := _first(_REJECT_STRONG, rej_base) or _pursuing_hit(rej_base) or more_hit):
         strong["rejected"] = hit
     farewell_ok = not _FAREWELL_BLOCK.search(full) and not _RECEIVED_STRONG.search(full) \
         and not _RECEIPT.search(full)
     for i, sentence in enumerate(sentences):
         if _UNFORTUNATELY_RE.search(sentence):
             near = sentence + " " + (sentences[i + 1] if i + 1 < len(sentences) else "")
-            if _REJECT_CONTEXT.search(sentence) and not booking:
+            next_s = sentences[i + 1] if i + 1 < len(sentences) else ""
+            if (
+                _REJECT_CONTEXT.search(sentence)
+                and not _BOOKING.search(sentence)
+                and not _BOOKING_ALT.search(next_s)
+            ):
                 strong.setdefault("rejected", "unfortunately + rejection context")
             elif farewell_ok and _REJECTISH.search(sentence) and _WISH_WELL.search(near):
                 # "Unfortunately this was not a match. We wish you the best": the
@@ -591,7 +628,10 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
             body_cue = _first(_VOLUME, sentence)
             break
     cue = body_cue or subject_cue
-    if (hit := _first(_INTERVIEW_STRONG, cond_free)):
+    # A calendar link (often a recruiter's signature) is no sign of an interview when a
+    # rejection phrase is present in the mail.
+    interview_text = _LINK_ONLY.sub(" ", cond_free) if "rejected" in strong else cond_free
+    if (hit := _first(_INTERVIEW_STRONG, interview_text)):
         strong["interview"] = hit
     elif not body_cue and "rejected" not in weak and (hit := _first(_SHORTLIST, cond_free)):
         strong["interview"] = hit  # "you have been shortlisted" (no rejection cue)
@@ -617,7 +657,7 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
     # "Finish your application": a reminder, not a confirmation, not a reply. It beats
     # every rejection cue that is not an explicit stock rejection phrase.
     nudge = _first(_NUDGE, full)
-    explicit_reject = bool(_REJECT_STRONG.search(rej_base))
+    explicit_reject = bool(_REJECT_STRONG.search(rej_base) or _pursuing_hit(rej_base))
     if nudge and not (set(strong) - {"received", "rejected"}) and not explicit_reject:
         return Classification("other", "high", f"nudge: {nudge}")
     if only_received and cue:

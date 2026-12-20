@@ -1422,6 +1422,30 @@ check("'we are pursuing other candidates' with thank-you wording is a confident 
 check("an event-looking subject with a strong rejection phrase is a rejection",
       reply(s9, "n3").category == "rejected" and reply(s9, "n3").class_confidence == "high")
 
+print("\n20. Review round 5: outcomes through the tracker")
+s10 = make_session("r5.db")
+id10 = add_jobs(s10)
+SIGN = "\n\n-- \nSam Rivera, Recruiter\nBook time with me: https://calendly.com/example-recruiter/30min"
+r5 = [
+    mail("v1", T0 + timedelta(days=21), LEVER, "Update on your application",
+         "After careful consideration, we have decided not to take your application further." + SIGN),
+    mail("v2", T0 + timedelta(days=4), "Proseware Careers <careers@proseware.example.com>", "Update on your application",
+         "Thank you for your availability last week and for interviewing with us. After careful consideration, we "
+         "have decided not to take your application further."),
+    mail("v3", T0 + timedelta(days=6), "Litware Careers <careers@litware.example.com>", "Application received",
+         "We have received your application for Frontend Engineer. Should we decide to move forward with other "
+         "candidates, we will let you know by email."),
+]
+tracker.track_replies(s10, JsonDumpSource(write_dump("r5.json", r5)), now=NOW)
+s10.expire_all()
+check("a rejection with a recruiter calendly signature is a confident rejection and sets the outcome",
+      reply(s10, "v1").category == "rejected" and reply(s10, "v1").class_confidence == "high"
+      and reply(s10, "v1").needs_review == 0 and s10.get(JobModel, id10["j2"]).reply_outcome == "rejected")
+check("  ... also with 'your availability' / 'interviewing' wording in an earlier sentence",
+      reply(s10, "v2").category == "rejected" and s10.get(JobModel, id10["j5"]).reply_outcome == "rejected")
+check("a confirmation with a conditional 'should we decide to move forward with other candidates' stays received",
+      reply(s10, "v3").category == "received" and s10.get(JobModel, id10["j6"]).reply_outcome in ("received", "no_reply"))
+
 passed = sum(1 for _l, ok, _n in results if ok)
 print(f"\n{passed}/{len(results)} passed")
 sys.exit(0 if passed == len(results) else 1)
