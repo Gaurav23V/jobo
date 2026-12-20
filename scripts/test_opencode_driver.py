@@ -683,46 +683,56 @@ def test_driver_hardening():
     print("\n[11] stop file, tool server kill, scrubbed event log")
     import subprocess
 
-    # S5: kill_tool_server touches only jobo's tool server, by its pid
+    # scripts/run_isolated_regressions.py refuses subprocesses it does not know (and sets JOBO_HOST_HOME):
+    # the checks that start a real process are skipped there, the rest still run.
+    real_processes = not os.environ.get("JOBO_HOST_HOME")
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
-    server = subprocess.Popen(sleeper + ["module4/tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    stranger = subprocess.Popen(sleeper, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        time.sleep(0.3)
-        check("kill_tool_server stops a process running tool_server.py", od.kill_tool_server(server.pid) is True)
+    victim = None
+    if real_processes:
+        # S5: kill_tool_server touches only jobo's tool server, by its pid
+        server = subprocess.Popen(sleeper + ["module4/tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stranger = subprocess.Popen(sleeper, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            server.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        check("... it is gone", server.poll() is not None)
-        check("a pid that is not jobo's tool server is left alone", od.kill_tool_server(stranger.pid) is False and stranger.poll() is None)
-        check("no pid, pid 1 or a dead pid are no-ops",
-              od.kill_tool_server(None) is False and od.kill_tool_server(1) is False and od.kill_tool_server(server.pid) is False)
-    finally:
-        for proc in (server, stranger):
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+            time.sleep(0.3)
+            check("kill_tool_server stops a process running tool_server.py", od.kill_tool_server(server.pid) is True)
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            check("... it is gone", server.poll() is not None)
+            check("a pid that is not jobo's tool server is left alone", od.kill_tool_server(stranger.pid) is False and stranger.poll() is None)
+            check("no pid, pid 1 or a dead pid are no-ops",
+                  od.kill_tool_server(None) is False and od.kill_tool_server(1) is False and od.kill_tool_server(server.pid) is False)
+        finally:
+            for proc in (server, stranger):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+        victim = subprocess.Popen(sleeper + ["tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+    else:
+        print("  SKIPPED: kill_tool_server on real processes (isolated regression harness)")
 
     # the run kills the server named in the state file and writes the stop file first
-    victim = subprocess.Popen(sleeper + ["tool_server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        time.sleep(0.3)
         lines = fixture("normal")
-        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": dict(STATE_OK, pid=victim.pid),
+        state = dict(STATE_OK, pid=victim.pid) if victim else STATE_OK
+        spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": state,
                            "result_at": finish_index(lines), "hang": True})
         with patch.object(od, "FINISH_GRACE_SEC", 0.2):
             run_job(spawner, job_id=88080)
-        try:
-            victim.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        check("the run ended: the tool server from the state file was killed", victim.poll() is not None)
+        if victim:
+            try:
+                victim.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            check("the run ended: the tool server from the state file was killed", victim.poll() is not None)
         check("the stop file existed before the process group was closed", spawner.procs[0].stop_file_at_close)
     finally:
-        if victim.poll() is None:
+        if victim and victim.poll() is None:
             victim.kill()
-        victim.wait()
+        if victim:
+            victim.wait()
 
     # N1: the event log is scrubbed after parsing (a quote or backslash in the password is escaped in raw JSON)
     pw = 'Zq"9\\x!Pw'
