@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import Iterable
 
 from module4 import otp_lookup as otp
-from module5.match import job_info, submission_time
+from module5.match import COMMON_BRAND_WORDS, job_info, submission_time
 
 BRAND_BATCH = 25
 # Brand words only for applications this much older than the window start:
@@ -53,15 +53,7 @@ EXCLUDED_SENDERS = ("jobalerts-noreply", "jobs-listings")
 # Words that are also ordinary English or giant brands: a bare `from:data` would
 # pull in a large part of the inbox. These never become bare `from:` terms;
 # such companies are found through the ATS / application-phrase clauses.
-COMMON_WORDS = frozenset({
-    "one", "data", "meta", "apple", "amazon", "visa", "delta", "target", "square",
-    "block", "scale", "notion", "open", "true", "google", "microsoft", "oracle",
-    "adobe", "cisco", "intel", "stripe", "slack", "zoom", "uber", "lyft", "shell",
-    "point", "base", "core", "link", "flow", "loop", "wave", "spark", "signal",
-    "bridge", "atlas", "nova", "pulse", "forge", "cloud", "smart", "prime",
-    "first", "next", "alpha", "beta", "omega", "apex", "bank", "pay", "health",
-    "labs", "works", "group", "fusion", "vector", "matrix", "summit", "peak",
-})
+COMMON_WORDS = COMMON_BRAND_WORDS
 MIN_BRAND_LEN = 4
 
 

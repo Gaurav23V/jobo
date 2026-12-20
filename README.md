@@ -196,15 +196,18 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
   short company names (for example "Apple" or "Data") are not searched by name.
   `jobo replies --print-queries` prints the exact searches a run would send
   (same code path), reads no mail and writes nothing, not even a migration.
-- **Rules first.** A mail the rules are unsure of, or that matched a job only
-  weakly, is flagged "needs a look" and listed (newest 15) at the end of the run.
-  Flagged mail never changes a job's outcome and is not counted in the funnel line
-  (so one newsletter cannot turn a rejection into an interview). Unmatched
+- **Rules first.** A rejection, interview, assessment or offer that matches no job,
+  or that matched with low confidence (class or match), is flagged "needs a look" and
+  listed (newest 15) at the end of the run; confirmations and `other` mail are never
+  flagged. Only confident rows (matched, class sure, match not a guess) change a job's
+  outcome or count in the funnel line, so one newsletter cannot turn a rejection into
+  an interview. Several applications at one company are told apart by job number, title
+  words and "one confirmation per application". Unmatched
   reply-looking mail is re-tried against your applied jobs on later runs, and
   `jobo replies --rebuild` re-reads every saved mail by id and re-classifies it
   (after the rules changed). An application older than `--days` is never marked
-  `no_reply`, because its mail was never searched. `--llm` asks the model about those
-  that matched a job (off by default and in the daily pipeline; at most
+  `no_reply`, because its mail was never searched. `--llm` asks the model about
+  low-confidence mails that matched a job (off by default and in the daily pipeline; at most
   `JOBO_REPLY_LLM_MAX`, default 20, per run; mail text is sent to the model).
 - **Daily pipeline.** The `replies` stage runs right after `collect-jobfound`;
   `JOBO_REPLIES_ENABLED=0` turns it off. A failure is recorded but does not stop

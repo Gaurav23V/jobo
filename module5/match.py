@@ -20,12 +20,25 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
-from typing import Sequence
+from typing import AbstractSet, Sequence
 
 from module4 import otp_lookup as otp
 from module5.mail_source import ReplyMail
 
 SUBMISSION_SLACK = timedelta(hours=12)
+
+# Ordinary words and giant brands: never enough on their own to identify an employer
+# (a sender domain "block.com" is not proof of "Block Party Events").
+COMMON_BRAND_WORDS = frozenset({
+    "one", "data", "meta", "apple", "amazon", "visa", "delta", "target", "square",
+    "block", "scale", "notion", "open", "true", "google", "microsoft", "oracle",
+    "adobe", "cisco", "intel", "stripe", "slack", "zoom", "uber", "lyft", "shell",
+    "point", "base", "core", "link", "flow", "loop", "wave", "spark", "signal",
+    "bridge", "atlas", "nova", "pulse", "forge", "cloud", "smart", "prime",
+    "first", "next", "alpha", "beta", "omega", "apex", "bank", "pay", "health",
+    "labs", "works", "group", "fusion", "vector", "matrix", "summit", "peak",
+})
+_ID_RE = re.compile(r"\b([a-z]{1,4})[-_ ]?(\d{3,})\b|\b(\d{5,})\b")
 
 SENIORITY = {
     "senior", "sr", "junior", "jr", "lead", "staff", "principal", "associate",
@@ -84,6 +97,8 @@ class JobInfo:
     vendor: str | None
     title_words: tuple[str, ...]
     submitted_utc: datetime  # naive UTC
+    acronyms: tuple[str, ...] = ()  # all-caps 2-3 letter words of the company name
+    job_ids: frozenset[str] = frozenset()  # requisition / job numbers (R12345, 3000001)
 
 
 @dataclass
@@ -163,20 +178,45 @@ def url_tenants(url: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
+def extract_ids(text: str) -> frozenset[str]:
+    """Requisition-style ids in a text: "R-12345" -> r12345 and 12345; "3000001"."""
+    out: set[str] = set()
+    for m in _ID_RE.finditer((text or "").lower()):
+        if m.group(3):
+            out.add(m.group(3))
+        else:
+            out.add(m.group(1) + m.group(2))
+            if len(m.group(2)) >= 5:
+                out.add(m.group(2))
+    return frozenset(out)
+
+
+def company_acronyms(company: str, brands: tuple[str, ...]) -> tuple[str, ...]:
+    words = {w for b in brands for w in b.split()}
+    return tuple(
+        t
+        for t in re.findall(r"[A-Za-z0-9]+", company or "")
+        if t.isalpha() and t.isupper() and 2 <= len(t) <= 3 and t.lower() in words
+    )
+
+
 def job_info(row) -> JobInfo | None:
     sub = submission_time(row)
     if sub is None:
         return None
+    brands = otp.employer_brands(row.company_name or "")
     return JobInfo(
         id=row.id,
         company=row.company_name or "",
         title=row.job_title or "",
         url=row.job_url or "",
-        brands=otp.employer_brands(row.company_name or ""),
+        brands=brands,
         tenants=url_tenants(row.job_url or ""),
         vendor=vendor_of_url(row.job_url or ""),
         title_words=title_words(row.job_title or ""),
         submitted_utc=sub,
+        acronyms=company_acronyms(row.company_name or "", brands),
+        job_ids=extract_ids(f"{row.job_title or ''} {row.job_url or ''}"),
     )
 
 
@@ -199,6 +239,9 @@ class _MailView:
         self.subject = _padded(otp._words(mail.subject))
         self.display = _padded(otp._display_words(mail.from_hdr))
         self.body = _padded(otp._words(mail.text))
+        self.subject_raw = mail.subject or ""
+        self.name_raw = parseaddr(mail.from_hdr)[0]
+        self.ids = extract_ids(f"{mail.subject} {(mail.text or '')[:4000]}")
         self.labels = otp._registrable_labels(mail.from_hdr)
         addr = parseaddr(mail.from_hdr)[1].lower()
         self.domain = addr.rpartition("@")[2]
@@ -227,6 +270,14 @@ def _title_hits(job: JobInfo, padded: str) -> bool:
     return have >= need
 
 
+def _title_count(job: JobInfo, padded: str) -> int:
+    return sum(1 for w in job.title_words if _has(padded, w) or _has(padded, w + "s"))
+
+
+def _generic_words() -> set[str]:
+    return set(COMMON_BRAND_WORDS) | set(otp._GENERIC_LABELS) | set(otp._NOT_A_BRAND)
+
+
 @dataclass
 class _Score:
     job: JobInfo
@@ -235,6 +286,9 @@ class _Score:
     body_company: bool = False
     title_subject: bool = False
     title_body: bool = False
+    id_hit: bool = False
+    tcount_subject: int = 0
+    tcount_body: int = 0
     signals: list[str] = field(default_factory=list)
 
     @property
@@ -246,19 +300,46 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
     s = _Score(job)
     for brand in job.brands:
         compact = brand.replace(" ", "")
+        if len(compact) <= 3:
+            # Very short names: only an all-caps acronym of the company name, as an
+            # exact whole word in the sender's display name or the subject. Never
+            # the body or the domain (too many unrelated hits).
+            acr = compact.upper()
+            if acr in job.acronyms:
+                rx = re.compile(rf"(?<![A-Za-z0-9]){acr}(?![A-Za-z0-9])")
+                if rx.search(view.name_raw):
+                    s.score += 3
+                    s.strong_company = True
+                    s.signals.append("company acronym in sender name")
+                if rx.search(view.subject_raw):
+                    s.score += 3
+                    s.strong_company = True
+                    s.signals.append("company acronym in subject")
+            continue
+        in_display = _has(view.display, brand)
+        in_subject = _has(view.subject, brand)
+        in_body = _has(view.body, brand)
         if any(otp._label_is_brand(label, compact) for label in view.labels):
             s.score += 3
             s.strong_company = True
             s.signals.append("company in sender domain")
-        if _has(view.display, brand):
+        elif " " in brand and (in_display or in_subject or in_body):
+            # "Harbor Point Studio" mailing from harbor.example: the domain is the
+            # first word, and the full name shows up in the mail itself.
+            first = brand.split()[0]
+            if len(first) >= 5 and first not in _generic_words() and first in view.labels:
+                s.score += 3
+                s.strong_company = True
+                s.signals.append("company in sender domain (first word)")
+        if in_display:
             s.score += 3
             s.strong_company = True
             s.signals.append("company in sender name")
-        if _has(view.subject, brand):
+        if in_subject:
             s.score += 3
             s.strong_company = True
             s.signals.append("company in subject")
-        if len(compact) >= 3 and _has(view.body, brand):
+        if in_body:
             s.score += 1.5
             s.body_company = True
             s.signals.append("company in body")
@@ -288,6 +369,9 @@ def _score_job(job: JobInfo, view: _MailView) -> _Score | None:
     if job.vendor and job.vendor in view.sender_vendors:
         s.score += 1
         s.signals.append(f"sender is {job.vendor}")
+    s.id_hit = bool(job.job_ids & view.ids)
+    s.tcount_subject = _title_count(job, view.subject)
+    s.tcount_body = _title_count(job, view.body)
     if _title_hits(job, view.subject):
         s.score += 3
         s.title_subject = True
@@ -308,8 +392,15 @@ def match_mail(
     *,
     now: datetime | None = None,
     days: int | None = None,
+    is_confirmation: bool = False,
+    confirmed_ids: AbstractSet[int] = frozenset(),
 ) -> MatchResult:
-    """Pick the one applied job this mail answers, or none."""
+    """Pick the one applied job this mail answers, or none.
+
+    is_confirmation / confirmed_ids: for an application confirmation, a job that
+    already has one is the less likely target when several jobs at the same
+    company fit (one confirmation per application).
+    """
     received = to_utc_naive(mail.received_at)
     if (
         days is not None
@@ -336,19 +427,46 @@ def match_mail(
     tied = [s for s in scored if s.score == best.score]
 
     if len(tied) > 1:
-        before = [s for s in tied if s.job.submitted_utc <= received] or tied
-        pick = max(before, key=lambda s: (s.job.submitted_utc, s.job.id))
-        return MatchResult(
-            pick.job.id,
-            "low",
-            f"{len(tied)} jobs fit equally ({', '.join(pick.signals)}); "
-            "chose the latest application before the mail",
-            cands,
-        )
-
-    others_strong = any(s.strong_company for s in scored[1:])
-    if not others_strong:
-        conf = "high" if best.strong_company else "medium"
+        pool = tied
+        basis: list[str] = []
+        if is_confirmation:
+            free = [t for t in pool if t.job.id not in confirmed_ids]
+            if free and len(free) < len(pool):
+                pool, basis = free, [*basis, "no confirmation yet"]
+        with_id = [t for t in pool if t.id_hit]
+        if with_id and len(with_id) < len(pool):
+            pool, basis = with_id, [*basis, "job id"]
+        top = max((t.tcount_subject, t.tcount_body) for t in pool)
+        if top > (0, 0):
+            best_titles = [t for t in pool if (t.tcount_subject, t.tcount_body) == top]
+            if len(best_titles) < len(pool):
+                pool, basis = best_titles, [*basis, "title words"]
+        before = [t for t in pool if t.job.submitted_utc <= received] or pool
+        pick = max(before, key=lambda t: (t.job.submitted_utc, t.job.id))
+        if len(pool) == 1:
+            conf = "high" if "job id" in basis else "medium"
+            reason = f"{'; '.join(pick.signals)}; {len(tied)} jobs fit, chose by {', '.join(basis)}"
+        else:
+            conf = "low"
+            reason = (
+                f"{len(pool)} jobs fit equally ({', '.join(pick.signals)}); "
+                "chose the latest application before the mail"
+            )
     else:
-        conf = "high" if best.title_subject else "medium"
-    return MatchResult(best.job.id, conf, "; ".join(best.signals), cands)
+        pick = best
+        others_strong = any(s.strong_company for s in scored[1:])
+        if not others_strong:
+            conf = "high" if best.strong_company else "medium"
+        else:
+            conf = "high" if best.title_subject else "medium"
+        reason = "; ".join(best.signals)
+
+    # Only "the company is named in the subject", and the company has other
+    # applications: that is a guess.
+    company_sigs = {x for x in pick.signals if x.startswith(("company", "ATS tenant"))}
+    only_subject = company_sigs == {"company in subject"} and not (
+        pick.title_subject or pick.title_body or pick.id_hit
+    )
+    if conf == "medium" and only_subject and len(scored) > 1:
+        conf = "low"
+    return MatchResult(pick.job.id, conf, reason, cands)

@@ -38,6 +38,12 @@ class Classification:
     confidence: str  # 'high' | 'low'
     rule: str
 
+    @property
+    def weak_signal(self) -> bool:
+        """Decided by a bare 'interview'/'assessment' word alone (newsletters,
+        'risk assessment'): worth a look only when it matches a job."""
+        return self.rule.startswith(("weak interview", "weak assessment"))
+
 
 def _rx(*patterns: str) -> re.Pattern:
     return re.compile("|".join(f"(?:{p})" for p in patterns), re.IGNORECASE)
@@ -62,12 +68,21 @@ _NOISE_SENDER_RE = re.compile(
     r"newsletters?|digest|marketing|offers)$"
 )
 _NOISE_BODY_RE = _rx(
+    r"\b\d[- ]?digit (?:code|pin|passcode|otp)\b",
+    r"\bpassword activation\b",
+    r"\breset the password\b",
+    r"\bactivate your account\b",
+    r"\bconfirm your e-?mail\b",
     r"\b(?:verification|security|confirmation|one[- ]time|login|sign[- ]in) (?:pass)?code\b",
     r"\byour (?:otp|code|pin) is\b",
     r"\breset your password\b",
     r"\bunsubscribe from (?:these )?(?:job )?alerts\b",
 )
 _NOISE_SUBJECT_RE = _rx(
+    r"\b\d[- ]?digit (?:code|pin|passcode|otp)\b",
+    r"\bverification code\b",
+    r"\bpassword activation\b",
+    r"\breset the password\b",
     r"verif(y|ication)\b.{0,30}\b(code|email|e-mail|account|address)",
     r"\b(code|otp|passcode|pass code|pin)\b.{0,20}\bis\b.{0,5}\d",
     r"\bone[- ]time (pass)?(code|password)\b",
@@ -113,6 +128,37 @@ _REJECT_STRONG = _rx(
     r"\bnot (?:be )?proceeding with your (?:application|candidacy)\b",
     r"\bunable to (?:offer you|move forward|proceed|progress|invite you)\b",
     r"\bwill not be (?:able to )?(?:offering|offer|inviting|invite) you\b",
+)
+# Generic phrasing of a "no" that is not a bare word like "unfortunately".
+_REJECT_STRONG_MORE = _rx(
+    r"\bafter careful (?:consideration|review|thought)\b",
+    r"\bwe(?:'ve| have) decided to move forward with (?:other|another|different)\b",
+    r"\bwe(?:'ve| have) (?:already )?moved (?:on|forward with (?:other|another))\b",
+    r"\bnot (?:the|a) (?:right|best|good|perfect) (?:fit|match)\b",
+    r"\bnot be able to (?:move|proceed|progress|continue|advance) (?:forward|further|with)\b",
+    r"\bunable to (?:continue|consider|progress|advance)\b",
+    r"\bno longer available\b",
+    r"\b(?:position|role|job|vacancy|opening)\b.{0,25}\bno longer (?:available|open)\b",
+)
+# Weak cues of a rejection: flagged (low confidence), and they outrank a bare
+# "thank you for applying". "Volume of applications" also appears in confirmations
+# ("we may not be able to respond to every one"), which must stay confirmations.
+_WEAK_REJECT_SUBJECT = _rx(
+    r"\bthanks? for considering\b",
+    r"\b(?:an )?update (?:on|regarding|about|to) your application\b",
+    r"\bimportant information about your application\b",
+    r"\bstatus update\b",
+    r"\bapplication status\b",
+)
+_WEAK_REJECT_BODY = _rx(
+    r"\bquality of (?:the )?(?:candidates|applicants|applications)\b",
+    r"\bvolume of (?:the )?applications\b",
+)
+_VOLUME_NO_REPLY = _rx(
+    r"\b(?:may|might) not\b", r"\bnot be able to (?:respond|reply|contact|get back)\b",
+    r"\bunable to (?:respond|reply|contact|get back)\b",
+    r"\bcan not (?:respond|reply|contact|get back)\b",
+    r"\bonly (?:contact|reach out|respond|reply)\w*\b",
 )
 _UNFORTUNATELY_RE = re.compile(r"\bunfortunately\b", re.IGNORECASE)
 # What turns a bare "unfortunately" into a rejection.
@@ -221,9 +267,29 @@ _RECEIVED_STRONG = _rx(
     r"\bapplication confirmation\b",
     r"\bsuccessfully (?:applied|submitted)\b",
     r"\byou(?:'ve| have) (?:successfully )?applied\b",
+    r"\bthank(?:s| you) for taking the time to apply\b",
+    r"\bexcited (?:that )?you(?:'ve| have)? applied\b",
+    r"\bby applying\b",
+    r"\b(?:we )?received your application\b",
+    r"\bthank(?:s| you) for considering (?:employment|a career|us|joining|working|our)\b",
 )
 _RECEIVED_WEAK = _rx(r"\bthank(?:s| you) for your interest\b")
 _NEXT_STEPS_WEAK = re.compile(r"\bnext steps?\b", re.IGNORECASE)
+
+# ---------------------------------------------- abandoned-application nudges
+# "Finish your application" is a reminder, not a confirmation and not a reply.
+_NUDGE = _rx(
+    r"\b(?:complete|finish|continue|resume) your application\b",
+    r"\bkeep track of your application\b.{0,120}\bif you have completed\b",
+    r"\byour application (?:has|will) expire\w*\b",
+    r"\bdo not forget to (?:complete|finish|submit|apply)\b",
+)
+# Positive shortlist news (a rejection cue overrides it).
+_SHORTLIST = _rx(
+    r"\byou (?:have|'ve) been shortlisted\b",
+    r"\bpleased to inform you that you (?:have|'ve) been (?:shortlisted|selected)\b",
+    r"\byou (?:have|'ve) been selected (?:for|to) (?:the |an? )?(?:next|interview|second|final|technical|round|move)",
+)
 
 # ------------------------------------------------------------ conditional
 # Sentences that only promise something IF the candidate is picked.
@@ -292,7 +358,7 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
         ):
             strong["offer"] = _first(_OFFER_STRONG, sentence) or "offer"
             break
-    if (hit := _first(_REJECT_STRONG, cond_free)):
+    if (hit := _first(_REJECT_STRONG, cond_free) or _first(_REJECT_STRONG_MORE, cond_free)):
         strong["rejected"] = hit
     for sentence in _SENTENCE_SPLIT.split(reject_text):
         if _UNFORTUNATELY_RE.search(sentence):
@@ -304,8 +370,17 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
         strong["assessment"] = hit
     elif _ASSESS_WEAK.search(cond_free):
         weak["assessment"] = "assessment"
+    # Weak cue of a rejection (subject wording, "quality of candidates", ...).
+    cue = _first(_WEAK_REJECT_SUBJECT, subject_n)
+    if cue is None:
+        for sentence in _SENTENCE_SPLIT.split(body_n):
+            if _WEAK_REJECT_BODY.search(sentence) and not _VOLUME_NO_REPLY.search(sentence):
+                cue = _first(_WEAK_REJECT_BODY, sentence)
+                break
     if (hit := _first(_INTERVIEW_STRONG, cond_free)):
         strong["interview"] = hit
+    elif not cue and "rejected" not in weak and (hit := _first(_SHORTLIST, cond_free)):
+        strong["interview"] = hit  # "you have been shortlisted" (no rejection cue)
     elif _INTERVIEW_WEAK.search(cond_free):
         weak["interview"] = "interview"
     if (hit := _first(_RECEIVED_STRONG, full)):
@@ -323,6 +398,15 @@ def classify(subject: str, text: str, from_hdr: str = "") -> Classification:
             # Cancelled and no new time: not a rejection (no rejection phrase), not
             # an invitation either. Low confidence so a matched mail gets a look.
             return Classification("other", "low", "interview cancelled, no new time")
+
+    only_received = set(strong) <= {"received"}
+    if only_received and _first(_NUDGE, full):
+        # "Finish your application": a reminder, not a confirmation, not a reply.
+        return Classification("other", "high", f"nudge: {_first(_NUDGE, full)}")
+    if only_received and cue:
+        # A weak rejection cue outranks a bare "thank you for applying": it is
+        # probably a "no", but not sure enough to count (flagged for a look).
+        return Classification("rejected", "low", f"weak rejection cue: {cue}")
 
     # 1. Strong hits decide; precedence picks among them.
     for cat in PRECEDENCE:

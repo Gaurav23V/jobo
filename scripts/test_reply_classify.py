@@ -375,7 +375,86 @@ expect(
     "Northwind <hello@northwind.example.com>", "interview", "low",
 )
 
-print("\n8. Contract")
+print("\n9. Real-inbox review round: more rejection cues, nudges, wider confirmations")
+for label, body in [
+    ("'after careful consideration'", "After careful consideration, we will go in another direction."),
+    ("'we have decided to move forward with other candidates'",
+     "We have decided to move forward with other candidates."),
+    ("'we have moved on'", "We have moved on with other applicants."),
+    ("'not the right fit at this time'", "This role is not the right fit at this time."),
+    ("'will not be moving forward'", "We will not be moving forward with your application."),
+    ("'will not be able to move forward'", "We won't be able to move forward with your candidacy."),
+    ("'the position is no longer available'", "The position is no longer available."),
+]:
+    expect(f"strong rejection: {label}", "Your application", "Thank you for applying. " + body, GH, "rejected", "high")
+for label, subj, body in [
+    ("'quality of candidates'", "Thank you for applying", "Thank you for applying to Treyco. We reviewed the quality of candidates this round."),
+    ("'volume of applications' without a promise to reply", "Thank you for applying",
+     "Thank you for applying. Given the volume of applications, we were selective."),
+    ("subject 'Thanks for considering'", "Thanks for considering Treyco", "Thank you for applying."),
+    ("subject 'Update on your application'", "Update on your application", "We have received your application."),
+    ("subject 'Important information about your application'", "Important information about your application", "Thanks for applying."),
+    ("subject 'Status update'", "Status update", "Thank you for applying to Northwind."),
+    ("subject 'Application status'", "Application status", "Thank you for applying."),
+]:
+    expect(f"weak rejection cue outranks a bare 'thank you for applying': {label}", subj, body, GH, "rejected", "low")
+expect(
+    "'high volume of applications, we may not respond' stays a confirmation",
+    "Thank you for applying",
+    "Thank you for applying to Treyco. Due to the high volume of applications we may not be able to "
+    "respond to every candidate.",
+    GH, "received", "high",
+)
+expect("'volume of applications ... will not be able to reply' stays a confirmation", "Application received",
+       "We have received your application. With the volume of applications we will not be able to reply to everyone.",
+       GH, "received", "high")
+expect("a weak cue never beats a real invitation", "Application status",
+       "We would like to schedule a call. Please share your availability.", GH, "interview", "high")
+for label, subj, body in [
+    ("'complete your application'", "Complete your application", "You started an application at Treyco. Complete your application today."),
+    ("'finish your application'", "Almost there", "Finish your application for Backend Engineer. Thanks for applying soon."),
+    ("'continue your application'", "Continue your application", "Pick up where you left off."),
+    ("'keep track of your application ... if you have completed'", "Your Treyco application",
+     "Keep track of your application status here. Ignore this mail if you have completed it."),
+    ("'your application has expired'", "Reminder", "Your application has expired. Thank you for applying."),
+    ("'don't forget to finish'", "Reminder", "Don't forget to finish your application."),
+]:
+    expect(f"nudge -> other, not a confirmation: {label}", subj, body, GH, "other", "high")
+for label, body in [
+    ("'thanks for taking the time to apply'", "Thanks for taking the time to apply to Treyco."),
+    ("'thank you for taking the time to apply'", "Thank you for taking the time to apply!"),
+    ("'excited you applied'", "We're excited you applied to Northwind."),
+    ("'by applying'", "By applying you have joined our talent community."),
+    ("'we received your application'", "We received your application for Backend Engineer."),
+    ("'received your application'", "Treyco has received your application."),
+    ("'thank you for considering a career'", "Thank you for considering a career at Treyco."),
+    ("'thank you for your application'", "Thank you for your application to Adatum."),
+]:
+    expect(f"received: {label}", "Hello", body, GH, "received", "high")
+for label, subj, body in [
+    ("'6-digit code'", "Your code", "Your 6-digit code is 123456."),
+    ("subject 'verification code'", "Your verification code", "Here you go."),
+    ("'password activation'", "Treyco careers", "Password activation is needed to continue."),
+    ("'reset the password'", "Treyco careers", "Use this link to reset the password for your profile."),
+    ("'activate your account'", "Treyco careers", "Please activate your account within 24 hours."),
+    ("'confirm your email'", "Treyco careers", "Please confirm your email address to finish."),
+]:
+    expect(f"noise -> other, not flagged: {label}", subj, body, GH, "other", "high")
+expect("'you have been shortlisted' -> interview", "Good news", "You have been shortlisted for the next round.",
+       GH, "interview", "high")
+expect("'pleased to inform you that you have been selected for the next round' -> interview", "Good news",
+       "We are pleased to inform you that you have been selected for the next round.", GH, "interview", "high")
+expect("a rejection cue beats the shortlist wording", "Update",
+       "You have been shortlisted. We regret to inform you that we will not proceed.", GH, "rejected", "high")
+expect("'if you have been shortlisted' is conditional, not news", "Thank you for applying",
+       "Thank you for applying. If you have been shortlisted, we will contact you.", GH, "received", "high")
+got = classify("Our interview with a founder", "Read our interview with the founder.", "News <news@example.com>")
+check("a bare 'interview' word marks the result as a weak signal", got.weak_signal and got.confidence == "low")
+got = classify("Risk assessment trends", "A risk assessment of cloud costs.", "News <news@example.com>")
+check("a bare 'assessment' word marks the result as a weak signal", got.weak_signal)
+check("a real invitation is not a weak signal", not classify("Interview", "Please schedule a call.", GH).weak_signal)
+
+print("\n10. Contract")
 got = classify("Thank you for applying", "x", GH)
 check("categories are exactly the six", set(CATEGORIES) == {
     "received", "rejected", "interview", "assessment", "offer", "other"})

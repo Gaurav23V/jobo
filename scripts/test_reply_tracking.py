@@ -390,7 +390,7 @@ eq("listed: 15 world mails, minus the user's own SENT mail and the 200-day-old o
 eq("new == listed on a first run", (sm.new, sm.skipped_known), (15, 0))
 R = rows_by_id(s, ids)
 
-eq("matched / unmatched-needing-a-look", (sm.matched, sm.unmatched_flagged), (12, 2))
+eq("matched / unmatched-needing-a-look", (sm.matched, sm.unmatched_flagged), (12, 1))
 eq("per-category counts of the new mail", dict(sorted(sm.per_category.items())),
    {"assessment": 1, "interview": 2, "offer": 1, "other": 3, "received": 5, "rejected": 3})
 eq("Treyco: confirmation, coding challenge, offer -> latest outcome is the offer",
@@ -418,20 +418,21 @@ check("job-alert digest is 'other' and not flagged", reply(s, "m7").category == 
 m8 = reply(s, "m8")
 check("conditional 'if shortlisted we will contact you for an interview' -> received, not interview",
       m8.category == "received" and m8.classifier == "rules")
-check("  ... tie-broken match is low confidence and flagged", m8.match_confidence == "low" and m8.needs_review == 1)
+check("  ... the tie-broken match is low confidence; a confirmation is never flagged, and never counts",
+      m8.match_confidence == "low" and m8.needs_review == 0)
 m10 = reply(s, "m10")
 check("unmatched recruiter mail: recorded, interview, no job, flagged",
       m10.job_id is None and m10.category == "interview" and m10.needs_review == 1
       and m10.match_confidence is None)
 m11 = reply(s, "m11")
-check("reply dated before submission: unmatched (never counted for the job)",
-      m11.job_id is None and m11.needs_review == 1)
+check("reply dated before submission: unmatched (never counted for the job); a confirmation is not flagged",
+      m11.job_id is None and m11.category == "received" and m11.needs_review == 0)
 m12 = reply(s, "m12")
 check("unmatched newsletter ('other'): recorded so it is not fetched again, not flagged",
       m12.job_id is None and m12.category == "other" and m12.needs_review == 0)
 check("the user's own SENT mail and the 200-day-old mail are never recorded",
       reply(s, "m13") is None and reply(s, "m15") is None)
-eq("flagged rows overall", s.query(JobReplyModel).filter_by(needs_review=1).count(), 3)
+eq("flagged rows overall: only the unmatched interview", s.query(JobReplyModel).filter_by(needs_review=1).count(), 1)
 check("a recorded row keeps sender address, thread, and a UTC time",
       reply(s, "m1").from_addr == "no-reply@us.greenhouse-mail.io" and reply(s, "m1").thread_id == "t-m1"
       and reply(s, "m1").received_at == T0 + timedelta(hours=1))
@@ -531,8 +532,8 @@ tracker._llm_classify = stub
 try:
     ss, ii = fresh_amb()
     sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=False)
-    check("LLM is off by default: never called, ambiguous mails are flagged",
-          not calls and sm.llm_used == 0 and reply(ss, "a1").needs_review == 1
+    check("LLM is off by default: never called; an unrecognised mail stays other/low and is not flagged",
+          not calls and sm.llm_used == 0 and reply(ss, "a1").needs_review == 0
           and reply(ss, "a1").category == "other" and reply(ss, "a1").class_confidence == "low")
     ss, ii = fresh_amb()
     sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True)
@@ -545,10 +546,10 @@ try:
     calls.clear()
     ss, ii = fresh_amb()
     sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True, llm_max=1)
-    check("the per-run cap is honoured; the rest keep the rule result and stay flagged",
+    check("the per-run cap is honoured; the rest keep the rule result",
           sm.llm_used == 1 and len(calls) == 1
           and sorted((r.classifier, r.needs_review) for r in ss.query(JobReplyModel))
-          == [("llm", 0), ("rules", 1)])
+          == [("llm", 0), ("rules", 0)])
     calls.clear()
     ss, ii = fresh_amb()
     mixed = world_mails() + ambiguous[:1] + [
@@ -575,7 +576,7 @@ try:
     ss, ii = fresh_amb()
     sm = tracker.track_replies(ss, JsonDumpSource(amb_dump), now=NOW, llm=True)
     check("an LLM error keeps the rule result (and the run succeeds)",
-          sm.llm_used == 0 and reply(ss, "a1").classifier == "rules" and reply(ss, "a1").needs_review == 1)
+          sm.llm_used == 0 and reply(ss, "a1").classifier == "rules" and reply(ss, "a1").category == "other")
 finally:
     llm_mod.generate_structured = real_gen
 eq("JOBO_REPLY_LLM_MAX sets the default cap", (os.environ.__setitem__("JOBO_REPLY_LLM_MAX", "3"), tracker.llm_cap())[1], 3)
@@ -703,10 +704,10 @@ tracker.track_replies(sf, JsonDumpSource(dump, own_addresses=[ME]), days=120, no
 f = reply_funnel(sf, no_reply_weeks=4)
 eq("funnel counts (flagged rows do not count)",
    (f.applied, f.confirmed, f.heard_back, f.assessment, f.interview, f.offer, f.rejected,
-    f.no_reply, f.needs_look), (8, 3, 4, 1, 1, 1, 3, 3, 3))
+    f.no_reply, f.needs_look), (8, 3, 4, 1, 1, 1, 3, 3, 1))
 eq("funnel line", f.render(),
    "replies: applied 8 -> heard back 4 -> interviews 1 -> offers 1 "
-   "(confirmed 3, rejected 3, assessments 1, no reply 4+ wks 3, needs a look 3)")
+   "(confirmed 3, rejected 3, assessments 1, no reply 4+ wks 3, needs a look 1)")
 check("a job rejected after an interview still counts as interviewed (history, not latest)",
       f.interview == 1 and sf.get(JobModel, idf["j3"]).reply_outcome == "rejected")
 f_since = reply_funnel(sf, since=T0 + timedelta(days=30))
@@ -970,8 +971,8 @@ class GetLog(JsonDumpSource):
 
 late_dump = write_dump("late.json", late_world)
 tracker.track_replies(su, GetLog(late_dump), now=T0 + timedelta(days=10))
-check("confirmations for a job that is not applied yet are saved unmatched and flagged",
-      reply(su, "m1").job_id is None and reply(su, "m1").needs_review == 1)
+check("confirmations for a job that is not applied yet are saved unmatched (not flagged: a confirmation)",
+      reply(su, "m1").job_id is None and reply(su, "m1").needs_review == 0)
 su.get(JobModel, idu["j1"]).applied = True
 su.commit()
 g = GetLog(late_dump)
@@ -1053,6 +1054,135 @@ check("build_report fills the 'replies' section from the database",
 check("  ... the JSON report carries it and the text report prints the line",
       rep_.to_json()["replies"]["applied"] == 8 and "replies: applied 8 -> heard back 4" in rr.render_text(rep_))
 sess.close()
+
+print("\n14. Real-inbox review round: flags, confirmations, brands")
+from module5.tracker import _needs_review  # noqa: E402
+
+nr = lambda *a, **k: _needs_review(*a, **k)  # noqa: E731
+check("needs_review: unmatched rejected/interview/assessment/offer are flagged at ANY confidence",
+      all(nr(None, c, conf, "rules", None) == 1 for c in ("rejected", "interview", "assessment", "offer")
+          for conf in ("high", "low")))
+check("  ... except a bare 'interview'/'assessment' word on an unmatched mail",
+      nr(None, "interview", "low", "rules", None, True) == 0)
+check("matched substantive: flagged at low class confidence, or a low match; not otherwise",
+      nr(5, "rejected", "low", "rules", "high") == 1 and nr(5, "rejected", "high", "rules", "low") == 1
+      and nr(5, "rejected", "high", "rules", "high") == 0 and nr(5, "rejected", "high", "rules", "medium") == 0)
+check("  ... an LLM-resolved class is not 'low' any more",
+      nr(5, "interview", "low", "llm", "high") == 0 and nr(5, "interview", "low", "llm", "low") == 1)
+check("'received' (any confidence, matched or not) and 'other' are never flagged",
+      all(nr(j, c, conf, "rules", m) == 0 for j in (None, 5) for c in ("received", "other")
+          for conf in ("high", "low") for m in (None, "low", "high")))
+
+sx = make_session("review.db")
+idx = add_jobs(sx)
+newsletter = mail("w1", T0 + timedelta(days=15), "Zenith <news@zenith.example.com>", "Our interview with a founder",
+                  "Read our interview with the founder of Zenith Robotics.")
+risk = mail("w2", T0 + timedelta(days=16), "Zenith <news@zenith.example.com>", "Risk assessment trends",
+            "A risk assessment of cloud costs.")
+strong_un = mail("w3", T0 + timedelta(days=17), "Mia Park <mia@zenith.example.com>", "Quick call?",
+                 "I'd like to schedule a call to discuss a role.")
+weak_matched = mail("w4", T0 + timedelta(days=18), LEVER, "Northwind interview prep webinar", "Interview tips inside.")
+interest = mail("w5", T0 + timedelta(days=19), LEVER, "Your interest in Northwind", "Thank you for your interest in Northwind.")
+tracker.track_replies(sx, JsonDumpSource(write_dump("review.json", [newsletter, risk, strong_un, weak_matched, interest])),
+                      now=T0 + timedelta(days=22))
+sx.expire_all()
+check("a newsletter 'our interview with X' and 'risk assessment' are not flagged when unmatched",
+      reply(sx, "w1").job_id is None and reply(sx, "w1").needs_review == 0
+      and reply(sx, "w2").job_id is None and reply(sx, "w2").needs_review == 0)
+check("an unmatched mail with a strong interview signal is flagged", reply(sx, "w3").needs_review == 1)
+check("the same weak word on a mail that matches a job IS flagged (a person can check it)",
+      reply(sx, "w4").job_id == idx["j2"] and reply(sx, "w4").needs_review == 1)
+check("a low-confidence 'received' matched to a job is not flagged and does not count either",
+      reply(sx, "w5").category == "received" and reply(sx, "w5").class_confidence == "low"
+      and reply(sx, "w5").needs_review == 0 and sx.get(JobModel, idx["j2"]).reply_outcome is None
+      and sx.get(JobModel, idx["j2"]).reply_count == 0)
+
+# ---- same-company ties
+sm2 = make_session("ties.db")
+def add_job(sess_, company, title, url, sub):
+    row = JobModel(company_name=company, job_title=title, job_url=url, applied=True,
+                   module4_submitted_at=sub, first_seen_at=sub, last_seen_at=sub)
+    sess_.add(row)
+    sess_.commit()
+    return row.id
+ja = add_job(sm2, "Litware", "Backend Platform Engineer", "https://careers.litware.example.com/jobs/R10001", T0)
+jb = add_job(sm2, "Litware", "Frontend Engineer", "https://careers.litware.example.com/jobs/R10002", T0 + timedelta(days=1))
+infos2 = [job_info(r) for r in sm2.query(JobModel)]
+LW = "Litware Careers <careers@litware.example.com>"
+generic = as_mail(mail("g1", T0 + timedelta(days=2), LW, "Thank you for applying to Litware", "We received your application."))
+r = match_mail(generic, infos2)
+check("(baseline) two Litware jobs and a generic confirmation: the latest application, low", r.job_id == jb and r.confidence == "low")
+r = match_mail(generic, infos2, is_confirmation=True, confirmed_ids={jb})
+check("a confirmation prefers the application that has none yet (one confirmation per application)",
+      r.job_id == ja and r.confidence == "medium", f"{r.job_id} {r.confidence} {r.reason}")
+r = match_mail(generic, infos2, is_confirmation=True, confirmed_ids={ja, jb})
+check("  ... all confirmed already: back to the latest, low", r.job_id == jb and r.confidence == "low")
+r = match_mail(generic, infos2, is_confirmation=False, confirmed_ids={jb})
+check("  ... only a confirmation looks at the confirmed set", r.job_id == jb and r.confidence == "low")
+by_id_mail = as_mail(mail("g2", T0 + timedelta(days=2), LW, "Thank you for applying to Litware", "Reference R10001. Thanks."))
+r = match_mail(by_id_mail, infos2)
+check("a job/requisition number in the mail and the job's URL settles a tie", r.job_id == ja and r.confidence == "high",
+      f"{r.job_id} {r.confidence} {r.reason}")
+partial = as_mail(mail("g3", T0 + timedelta(days=2), LW, "Thank you for applying to Litware - Platform", "Thanks."))
+r = match_mail(partial, infos2)
+check("partial title words (1 of 3) still break a tie, at medium confidence",
+      r.job_id == ja and r.confidence == "medium", f"{r.job_id} {r.confidence} {r.reason}")
+sub_only = as_mail(mail("g4", T0 + timedelta(days=2), "Greenhouse <no-reply@us.greenhouse-mail.io>",
+                        "Your application to Litware", "Thanks."))
+sm3_ = make_session("ties2.db")
+jc = add_job(sm3_, "Litware", "Backend Platform Engineer", "https://boards.greenhouse.io/other/jobs/1", T0)
+jd = add_job(sm3_, "Litware", "Frontend Engineer", "https://careers.litware.example.com/jobs/2", T0 + timedelta(days=1))
+infos3 = [job_info(r) for r in sm3_.query(JobModel)]
+r = match_mail(sub_only, infos3)
+check("company named only in the subject and several jobs at that company: low, never medium",
+      r.job_id is not None and r.confidence == "low", f"{r.confidence} {r.reason}")
+single = make_session("single.db")
+add_job(single, "Litware", "Backend Platform Engineer", "https://boards.greenhouse.io/other/jobs/1", T0)
+r = match_mail(sub_only, [job_info(x) for x in single.query(JobModel)])
+check("  ... one job at that company: the subject alone is still enough (not downgraded)", r.confidence != "low")
+
+# tracker-level: the confirmation assigned in arrival order
+st = make_session("order.db")
+jx = add_job(st, "Litware", "Frontend Engineer", "https://careers.litware.example.com/jobs/f", T0)
+jy = add_job(st, "Litware", "Backend Engineer", "https://careers.litware.example.com/jobs/b", T0 + timedelta(days=1))
+c1 = mail("c1", T0 + timedelta(days=1, hours=1), LW, "Thank you for applying to Litware - Backend Engineer", "Received.")
+c2 = mail("c2", T0 + timedelta(days=1, hours=2), LW, "Thank you for applying to Litware", "We have received your application.")
+tracker.track_replies(st, JsonDumpSource(write_dump("order.json", [c2, c1])), now=T0 + timedelta(days=5))
+check("the generic confirmation goes to the application that has none yet (mails taken oldest first)",
+      reply(st, "c1").job_id == jy and reply(st, "c2").job_id == jx and reply(st, "c2").match_confidence == "medium",
+      f"c1={reply(st, 'c1').job_id} c2={reply(st, 'c2').job_id}")
+
+# ---- brand matching misses
+sb = make_session("brands.db")
+jh = add_job(sb, "Harbor Point", "Support Engineer", "https://careers.example.com/h", T0)
+jbk = add_job(sb, "Block Party", "Events Lead", "https://careers.example.com/b", T0)
+jxq = add_job(sb, "XQZ Systems", "Analyst", "https://careers.example.com/x", T0)
+jzd = add_job(sb, "Zed Inc", "Writer", "https://careers.example.com/z", T0)
+infosb = [job_info(r) for r in sb.query(JobModel)]
+r = match_mail(as_mail(mail("b1", T0 + timedelta(days=1), "Recruiting <jobs@harbor.example>", "Your application",
+                            "Thank you for applying to Harbor Point.")), infosb)
+check("multi-word brand: the sender's domain is the first word and the full name is in the mail",
+      r.job_id == jh and "first word" in r.reason, r.reason)
+r = match_mail(as_mail(mail("b2", T0 + timedelta(days=1), "Recruiting <jobs@harbor.example>", "Your application",
+                            "Thank you for applying. Harbor is hiring.")), infosb)
+check("  ... but not when the full name is absent from display name, subject and body", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("b3", T0 + timedelta(days=1), "Recruiting <jobs@block.example>", "Your application",
+                            "Thank you for applying to Block Party.")), infosb)
+check("  ... a common first word ('block') never gives a domain signal", "first word" not in r.reason, r.reason)
+r = match_mail(as_mail(mail("b4", T0 + timedelta(days=1), "XQZ Talent <hr@mailer.example>", "Hello", "Thanks.")), infosb)
+check("an all-caps 2-3 letter acronym matches as a whole word in the sender's display name",
+      r.job_id == jxq, r.reason)
+r = match_mail(as_mail(mail("b5", T0 + timedelta(days=1), "Careers <hr@mailer.example>", "Re: XQZ opening", "Thanks.")), infosb)
+check("  ... or in the subject", r.job_id == jxq, r.reason)
+r = match_mail(as_mail(mail("b6", T0 + timedelta(days=1), "Careers <hr@mailer.example>", "Hello",
+                            "Thank you for applying to XQZ Systems. XQZ will reply.")), infosb)
+check("  ... but never from the body alone", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("b7", T0 + timedelta(days=1), "Xqz Talent <hr@mailer.example>", "Hello", "Thanks.")), infosb)
+check("  ... and only in capitals: 'Xqz' does not match", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("b8", T0 + timedelta(days=1), "Zed Talent <hr@mailer.example>", "Zed update", "Zed zed.")), infosb)
+check("a short name that is not an acronym ('Zed Inc') gives no brand signal at all", r.job_id is None, r.reason)
+r = match_mail(as_mail(mail("b9", T0 + timedelta(days=1), "Careers Team <hr@xqz.example>", "Hello", "Thanks.")), infosb)
+check("  ... a sender domain of just the acronym is not enough", r.job_id is None, r.reason)
 
 passed = sum(1 for _l, ok, _n in results if ok)
 print(f"\n{passed}/{len(results)} passed")

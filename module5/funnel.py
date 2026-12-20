@@ -76,8 +76,10 @@ def reply_funnel(
 
     ever: dict[int, set[str]] = {}
     # Confident rows only, the same ones that decide a job's outcome.
+    from module5.tracker import confident_clause
+
     for jid, cat in session.query(JobReplyModel.job_id, JobReplyModel.category).filter(
-        JobReplyModel.job_id.isnot(None), JobReplyModel.needs_review == 0
+        confident_clause()
     ):
         if jid in ids:
             ever.setdefault(jid, set()).add(cat)

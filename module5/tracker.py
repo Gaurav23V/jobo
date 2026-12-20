@@ -37,6 +37,7 @@ from email.utils import parseaddr
 from typing import Literal
 
 from pydantic import BaseModel
+from sqlalchemy import and_, or_
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -149,14 +150,43 @@ def _llm_classify(mail: ReplyMail, company: str, title: str) -> tuple[str, str] 
 # ------------------------------------------------------------- recording
 
 
-def _needs_review(job_id, category, class_conf, classifier, match_conf) -> int:
-    if category == "other" and class_conf == "high":
-        return 0  # recognised noise (codes, digests), nothing to look at
+def _needs_review(
+    job_id, category, class_conf, classifier, match_conf, weak_signal=False
+) -> int:
+    """Flag only what a person could act on: a substantive-looking reply.
+
+    (a) unmatched with a substantive class, at any confidence (except a bare
+        "interview"/"assessment" word, which newsletters use);
+    (b) matched, substantive, but the classifier is unsure (and no LLM resolved it);
+    (c) matched, substantive, but the match is a guess.
+    A confirmation (`received`) or `other` is never flagged, however unsure.
+    """
+    if category not in SUBSTANTIVE:
+        return 0
     if job_id is None:
-        return int(category != "other")
-    if match_conf == "low":
+        return 0 if weak_signal else 1
+    if class_conf == "low" and classifier != "llm":
         return 1
-    return int(class_conf == "low" and classifier != "llm")
+    return int(match_conf == "low")
+
+
+def confident_clause():
+    """job_replies rows allowed to set an outcome / count in the funnel: matched,
+    not flagged, match not a guess, class sure (or resolved by the LLM)."""
+    return and_(
+        JobReplyModel.job_id.isnot(None),
+        JobReplyModel.needs_review == 0,
+        JobReplyModel.match_confidence != "low",
+        or_(JobReplyModel.class_confidence == "high", JobReplyModel.classifier == "llm"),
+    )
+
+
+def confirmed_job_ids(session: Session, exclude: set[str] = frozenset()) -> set[int]:
+    """Jobs that already have a (confident) confirmation recorded."""
+    q = session.query(JobReplyModel.job_id, JobReplyModel.message_id).filter(
+        JobReplyModel.category == "received", confident_clause()
+    )
+    return {jid for jid, mid in q if mid not in exclude}
 
 
 def _analyse(
@@ -168,6 +198,7 @@ def _analyse(
     days: int,
     llm_budget: list[int],
     summary: TrackSummary,
+    confirmed: set[int],
     prior: JobReplyModel | None = None,
 ) -> dict:
     """Classify + match one mail -> the job_replies column values (no recorded_at)."""
@@ -176,7 +207,10 @@ def _analyse(
         job_id, match_conf, match_reason = None, None, "own mail (sent/draft)"
     else:
         cls = classify(mail.subject, mail.text, mail.from_hdr)
-        res = match_mail(mail, infos, now=now, days=days)
+        res = match_mail(
+            mail, infos, now=now, days=days,
+            is_confirmation=cls.category == "received", confirmed_ids=confirmed,
+        )
         job_id, match_conf, match_reason = res.job_id, res.confidence, res.reason
         if res.job_id is None:
             match_conf = None
@@ -205,8 +239,22 @@ def _analyse(
         "class_confidence": cls.confidence,
         "match_confidence": match_conf,
         "match_reason": match_reason,
-        "needs_review": _needs_review(job_id, category, cls.confidence, classifier, match_conf),
+        "needs_review": _needs_review(
+            job_id, category, cls.confidence, classifier, match_conf, cls.weak_signal
+        ),
     }
+
+
+def _note_confirmation(values: dict, confirmed: set[int]) -> None:
+    """One confirmation per application: later mails look elsewhere."""
+    if (
+        values["category"] == "received"
+        and values["job_id"] is not None
+        and values["needs_review"] == 0
+        and values["match_confidence"] != "low"
+        and (values["class_confidence"] == "high" or values["classifier"] == "llm")
+    ):
+        confirmed.add(values["job_id"])
 
 
 def _insert_reply(session: Session, message_id: str, values: dict, now: datetime) -> bool:
@@ -229,19 +277,22 @@ def _record_mail(
     days: int,
     llm_budget: list[int],
     summary: TrackSummary,
+    confirmed: set[int],
 ) -> bool:
     values = _analyse(
-        mail, infos, by_id, now=now, days=days, llm_budget=llm_budget, summary=summary
+        mail, infos, by_id, now=now, days=days, llm_budget=llm_budget,
+        summary=summary, confirmed=confirmed,
     )
     if not _insert_reply(session, mail.message_id, values, now):
         summary.duplicates += 1
         return False
+    _note_confirmation(values, confirmed)
     summary.new += 1
     cat = values["category"]
     summary.per_category[cat] = summary.per_category.get(cat, 0) + 1
     if values["job_id"] is not None:
         summary.matched += 1
-    elif cat != "other":
+    elif values["needs_review"]:
         summary.unmatched_flagged += 1
     return True
 
@@ -257,6 +308,7 @@ def _reprocess(
     days: int,
     llm_budget: list[int],
     summary: TrackSummary,
+    confirmed: set[int],
 ) -> None:
     """Re-read saved rows by id, re-classify and re-match them, update in place."""
     for row in saved:
@@ -272,11 +324,12 @@ def _reprocess(
             continue
         values = _analyse(
             mail, infos, by_id, now=now, days=days,
-            llm_budget=llm_budget, summary=summary, prior=row,
+            llm_budget=llm_budget, summary=summary, confirmed=confirmed, prior=row,
         )
         was_unmatched = row.job_id is None
         for key, val in values.items():
             setattr(row, key, val)
+        _note_confirmation(values, confirmed)
         summary.reprocessed += 1
         if was_unmatched and row.job_id is not None:
             summary.rematched += 1
@@ -357,7 +410,7 @@ def recompute_outcomes(
         JobReplyModel.received_at,
         JobReplyModel.category,
         JobReplyModel.message_id,
-    ).filter(JobReplyModel.job_id.isnot(None), JobReplyModel.needs_review == 0):
+    ).filter(confident_clause()):
         by_job.setdefault(jid, []).append((at, cat, mid))
 
     cutoff = now - timedelta(weeks=no_reply_weeks)
@@ -422,16 +475,20 @@ def track_replies(
         # Saved rows first: all of them on a rebuild, else the newest few
         # unmatched reply-looking ones.
         if rebuild:
+            # Oldest first, so "one confirmation per application" is assigned in
+            # the order the mails arrived.
             saved = (
                 session.query(JobReplyModel)
-                .order_by(JobReplyModel.received_at.desc(), JobReplyModel.message_id)
+                .order_by(JobReplyModel.received_at, JobReplyModel.message_id)
                 .limit(max_messages)
                 .all()
             )
         else:
             saved = _retry_candidates(session, infos, now_utc, days, since)
-        _reprocess(session, source, saved, infos, by_id, **common)
+        confirmed = confirmed_job_ids(session, exclude={r.message_id for r in saved})
+        _reprocess(session, source, saved, infos, by_id, confirmed=confirmed, **common)
         session.flush()
+        confirmed = confirmed_job_ids(session)
 
         listed: dict[str, None] = {}
         for q in queries:
@@ -440,11 +497,12 @@ def track_replies(
         summary.fetched = len(listed)
 
         known = {mid for (mid,) in session.query(JobReplyModel.message_id)}
+        fetched_mail: list[ReplyMail] = []
         for mid in listed:
             if mid in known:
                 summary.skipped_known += 1
                 continue
-            if summary.new >= max_messages:
+            if len(fetched_mail) >= max_messages:
                 break
             try:
                 mail = source.get(mid)
@@ -457,8 +515,11 @@ def track_replies(
             if mail is None:
                 summary.fetch_errors += 1
                 continue
-            _record_mail(session, mail, infos, by_id, **common)
-            known.add(mid)
+            fetched_mail.append(mail)
+        # Newest-first reading (so a cap keeps the newest), oldest-first recording.
+        fetched_mail.sort(key=lambda m: (to_utc_naive(m.received_at), m.message_id))
+        for mail in fetched_mail:
+            _record_mail(session, mail, infos, by_id, confirmed=confirmed, **common)
         session.flush()
 
     summary.no_reply_marked = recompute_outcomes(
