@@ -60,6 +60,10 @@ TEXT_CLUSTER_CAP = 15
 SIGNATURE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
     (key, bucket, re.compile(pattern))
     for key, bucket, pattern in (
+        # The model ran out of usage after the agent had acted on the page: the application may
+        # already be out. Only a person can check the employer's side (module4/sent_park.py).
+        # First, so words in the detail (upload, timeout, no verdict) cannot file it elsewhere.
+        ("parked:may_have_been_sent", "needs_g", r"^may_have_been_sent\b"),
         ("net:dns", "temporary", r"name resolution|name_not_resolved|getaddrinfo|\bdns\b"),
         ("net:http2", "temporary", r"err_http2"),
         ("net:connection", "temporary",

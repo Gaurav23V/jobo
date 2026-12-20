@@ -112,6 +112,55 @@ already closed is marked closed and gets no materials.
   (`module4/circuit_breaker.py`); ATS sites can be paused by hand
   (`policy/paused_sites.py`, `JOBO_PAUSED_SITES`).
 
+### Optional: the OpenCode apply runner
+
+`JOBO_APPLY_RUNNER=opencode` runs the apply agent with [OpenCode](https://opencode.ai)
+instead of Hermes (default `hermes`; nothing changes unless you set it). It is
+opt-in and so far proven only on local test pages.
+
+- One `opencode run --standalone` process per job, in its own process group and an
+  empty directory, with a per-job config: the only tools the model gets are
+  jobo's own (`module4/tool_server.py`, a small stdio MCP server attached to the
+  worker's browser by its CDP port). Everything else is denied and your own
+  OpenCode setup is not read. Page views, real clicks, typing and screenshots
+  come from `module4/cdp_browser.py`; numbered fields, uploads, label clicks and
+  the slider reuse the same helpers as the Hermes runner, and the same guards
+  run inside the server (resume before submit, no made-up postal codes or street
+  numbers, no LinkedIn/Google sign-in, bot walls refuse further input).
+- The result comes from a required `finish` tool, never from the model's prose.
+  The step budget is counted from OpenCode's `step_finish` events, with a time
+  limit; either one kills the process group, and the tool server is stopped by
+  its pid and a stop file (it is not in that group).
+- Models: `JOBO_APPLY_MODEL` (default `claude-agent/sonnet`) and
+  `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). When a
+  model reports it is out of usage, the job is not charged and
+  `data/claude_blocked_until` (per model, `JOBO_MODEL_BLOCK_SEC` seconds, default
+  an hour) sends the next jobs to the other one. The same job is re-run on the
+  fallback only if the first model had done nothing that could send the
+  application: no click, key press, slider, upload, or key sent by a field
+  setter (typing alone is fine). Otherwise the job is parked as
+  `may_have_been_sent:` (skipped by the queue until you check the employer's
+  confirmation and run it with `--job-id`/`--force`; `jobo apply --plan` and
+  `jobo run-report` list it as parked, needing you). Both models out of usage
+  stops the stage. Each outcome records which model ran it (audit record and
+  detail).
+- No account password is ever given to the model: password inputs are refused
+  by their live type and there is no password-reset tool yet. Emailed codes
+  (`get_email_code`) are only offered with `JOBO_MAIL_TOOLS=1`.
+- Needs the `opencode` binary (`JOBO_OPENCODE_BIN` to point at it; `jobo doctor`
+  checks for it when the runner is `opencode`). The Hermes gateway check and
+  attach canary are skipped on this runner.
+- Per-job logs (the event stream and the tool server's call log, passwords
+  scrubbed) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
+  `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until`; `JOBO_TOOL_MAX_CALLS`
+  caps the tool calls of one job.
+- Offline tests: `uv run python scripts/test_opencode_tool_server.py` and
+  `scripts/test_opencode_driver.py`. Live checks on local pages (real models, fake
+  candidate, never a real site): `uv run python scripts/test_opencode_apply_e2e.py
+  --model opencode-go/deepseek-v4.1-flash [--concurrent 6]`, and
+  `scripts/test_opencode_fallback_e2e.py` (a fake provider that runs out of usage
+  mid-job; checks no form is ever submitted twice).
+
 `jobo funnel` reports, for a time window, the share of `should_apply` jobs whose
 listing was still open that were actually submitted, and where the others ended
 up.
@@ -389,6 +438,13 @@ the wizard sets. The main keys:
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |
 | `JOBO_HERMES_PROFILE` | `jobo` | Hermes profile for the apply agent |
+| `JOBO_APPLY_RUNNER` | `hermes` | `hermes` or `opencode` (see the OpenCode runner above) |
+| `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the OpenCode runner |
+| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped (OpenCode runner) |
+| `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
+| `JOBO_MAIL_TOOLS` | `0` | `1` offers the emailed-code tool to the OpenCode agent |
+| `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one OpenCode job may make |
+| `JOBO_OPENCODE_STATE_DIR`, `JOBO_OPENCODE_EVENT_DIR` | `data`, `data/logs/opencode` | where its block file and per-job logs go |
 | `JOBO_PAUSED_SITES` | | comma-separated ATS domains to leave alone for now |
 | `JOBO_BLOCKED_EMPLOYERS` | | comma-separated employers never to triage or apply to |
 | `JOBO_SESSION_THRESHOLD`, `JOBO_BUDGET_THRESHOLD` | `0.30`, `0.50` | usage limits, below |

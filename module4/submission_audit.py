@@ -54,15 +54,61 @@ def _known_passwords() -> list[str]:
     return [pw for pw in known + list(personal.site_passwords().values()) if pw]
 
 
+def _password_variants(pw: str) -> list[str]:
+    """The ways a password shows up in text: as is, URL-encoded (a mailto or query
+    string), HTML- and JSON-escaped, longest first so a variant is not cut by a shorter one."""
+    import html
+    from urllib.parse import quote, quote_plus
+
+    found = {pw, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
+             json.dumps(pw)[1:-1], json.dumps(pw, ensure_ascii=False)[1:-1]}
+    return sorted((v for v in found if v), key=len, reverse=True)
+
+
 def scrub_passwords(text: str) -> str:
     """The agent's DETAIL line names the password it signed in with (Wingtip
     1481, GHO-62: "signed in ... (reset password <recorded>)"). That line goes
-    to the DB, the run log, the audit and from there into run reviews."""
+    to the DB, the run log, the audit and from there into run reviews.
+
+    Matching ignores case (a model that echoes a password in another case still
+    leaks it) and also covers the URL-encoded, HTML- and JSON-escaped forms."""
     if not text:
         return text
     for pw in _known_passwords():
-        text = text.replace(pw, REDACTED)
+        for variant in _password_variants(pw):
+            text = re.sub(re.escape(variant), REDACTED, text, flags=re.I)
     return text
+
+
+def safe_text(text: str) -> str:
+    """Text that can be written as UTF-8 and stored: a lone surrogate (a half of an emoji
+    cut apart, or one a page or a model produced) becomes "?". Left in, it raises in
+    `str.encode`, in the audit/log writers and in the database layer."""
+    return text.encode("utf-8", "replace").decode("utf-8") if isinstance(text, str) else text
+
+
+def safe_obj(value):
+    """safe_text over every string (and dict key) inside a JSON-like value."""
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, dict):
+        return {safe_text(str(k)): safe_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [safe_obj(v) for v in value]
+    return value
+
+
+def scrub_obj(value):
+    """scrub_passwords over every string (and dict key) inside a JSON-like value.
+    Scrub BEFORE serializing: in a JSON string a quote or backslash of the
+    password is escaped, so the plain text no longer matches."""
+    if isinstance(value, str):
+        return scrub_passwords(value)
+    if isinstance(value, dict):
+        return {scrub_passwords(str(k)): scrub_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_obj(v) for v in value]
+    return value
 
 
 def _redact_passwords(fields: dict) -> dict:
@@ -107,6 +153,7 @@ def write_audit_record(
     cover_path: str | None,
     attempt_number: int,
     resume_evidence: dict | None = None,
+    agent_model: str = "",
 ) -> Path | None:
     """Best-effort: never raises into the caller, just logs and returns None.
 
@@ -132,6 +179,8 @@ def write_audit_record(
             "cover_pdf_hash": _sha256_file(cover_path) if cover_path else None,
             "resume_evidence": resume_evidence or {},
         }
+        if agent_model:
+            record["agent_model"] = agent_model
         AUDIT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = AUDIT_DIR / f"job{job_id}_{stamp}.json"

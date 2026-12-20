@@ -43,9 +43,11 @@ from module4 import (
     linkedin_session,
     persist,
     preflight,
+    opencode_driver,
     prompts,
     query,
     routing,
+    sent_park,
     submission_audit,
     upload_names,
 )
@@ -308,6 +310,9 @@ class Module4Result:
     # (module4/address_wall.py): kept in the queue, no attempt charged,
     # skipped by later runs until G's answer is in the facts.
     address_parked: int = 0
+    # A job cut off by a model quota error after the agent had acted on the page
+    # (module4/sent_park.py): parked, no attempt charged, not replayed without a person.
+    sent_parked: int = 0
     # Mailto-only postings (module4/email_apply.py): applications sent by
     # email (also counted in `submitted`), and drafts parked for the
     # candidate to read first (no attempt charged).
@@ -435,7 +440,20 @@ def hermes_preflight(result: "Module4Result") -> bool:
     Such a Hermes drives a fresh local browser, never the CDP browser we hand
     it, so every job would fail (and be charged) without a form ever being
     seen (GHO-13, 15 Oct 2026). Returns False and records why when unusable.
+
+    JOBO_APPLY_RUNNER=opencode has no Hermes: the only thing to check is that the
+    opencode binary exists (the tool server is attached to the worker's browser by
+    its CDP port, so there is no gateway to miss it).
     """
+    if opencode_driver.enabled():
+        if opencode_driver.opencode_binary():
+            return True
+        unusable = ("JOBO_APPLY_RUNNER=opencode but the opencode binary was not found (install it, or "
+                    "set JOBO_OPENCODE_BIN). The apply stage did not start and no job was charged")
+        logger.error("Apply stage not started: %s", unusable)
+        result.hermes_unusable = unusable
+        result.details.append(f"ABORTED: {unusable[:200]}")
+        return False
     try:
         binary = agent_driver._hermes_bin()
     except RuntimeError as e:
@@ -458,7 +476,9 @@ def hermes_preflight(result: "Module4Result") -> bool:
 def _attach_canary_check(attach_check, cdp: str, worker) -> agent_driver.AttachCheck | None:
     """Run the attach canary for this worker; None when it is switched off."""
     if attach_check is None:
-        if not agent_driver.canary_enabled():
+        # The OpenCode runner's tool server connects to this worker's CDP port by
+        # construction; the canary exists for Hermes's shared gateway (GHO-17).
+        if not agent_driver.canary_enabled() or opencode_driver.enabled():
             return None
         attach_check = agent_driver.attach_canary
     name = worker.name if worker is not None else "main"
@@ -1227,7 +1247,10 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         if wait > 0:
             logger.info("Sleeping %ss (post-submission pacing, %s)...", round(wait), _pace_host(pace_url))
             time.sleep(wait)
-        user_prompt = prompts.user_prompt(
+        prompt_module = prompts
+        if opencode_driver.enabled():
+            from module4 import prompts_tools as prompt_module  # tool wording, built per call
+        user_prompt = prompt_module.user_prompt(
             job_id=jid,
             company=job.company_name or "",
             title=job.job_title or "",
@@ -1252,8 +1275,9 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             worker.agent_started(jid)
         before_job = {k: getattr(job, k) for k in _JOB_STATE_FIELDS}
         try:
-            outcome = agent_driver.run_apply_agent(
-                system_prompt=prompts.SYSTEM_PROMPT,
+            outcome = (opencode_driver if opencode_driver.enabled() else agent_driver).run_apply_agent(
+                system_prompt=(prompt_module.system_prompt() if opencode_driver.enabled()
+                               else prompts.SYSTEM_PROMPT),
                 user_prompt=user_prompt,
                 cdp_url=cdp,
                 job_id=jid,
@@ -1266,6 +1290,20 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             )
         except Exception as e:
             outcome = agent_driver.ApplyOutcome(status="stuck", detail=str(e)[:200])
+
+        # The model ran out of usage AFTER the agent had acted (clicked, pressed a key,
+        # used the slider or an upload): the application may already be out. Park the job
+        # before anything else decides its fate, so no later run sends it a second time.
+        # The outcome is still an uncharged infrastructure failure below (and still stops
+        # the stage when both models are out).
+        if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
+            persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
+            result.sent_parked += 1
+            result.details.append(
+                f"job_id={jid}: PARKED, the model ran out of usage after the agent had acted; "
+                "it may already have been sent (attempt not counted): check the employer's confirmation, "
+                "then re-run with --job-id")
+            logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
 
         # The read-only feed probe for an agent-reported LinkedIn sign-out
         # (not on a form worker, whose browser is never signed in).
@@ -1382,9 +1420,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 # reset and go on with the queue, as long as that fits before
                 # the deadline. This job is not retried this run (its agent
                 # started; the next run picks it up, uncharged).
-                fresh = budget_check()
-                logger.info("Claude usage after the limit hit: %s", budget_guard.usage_summary(fresh))
-                session_hit = "session limit" in outcome.detail.lower() or fresh.session_limited
+                # OpenCode's own model fallback already ran (module4/opencode_driver.py):
+                # both models are out, so there is no 5-hour window to wait for.
+                fresh = None if opencode_driver.enabled() else budget_check()
+                if fresh is not None:
+                    logger.info("Claude usage after the limit hit: %s", budget_guard.usage_summary(fresh))
+                session_hit = fresh is not None and ("session limit" in outcome.detail.lower() or fresh.session_limited)
                 if session_hit and not fresh.should_stop and _pause_for_session_reset(
                     fresh.session_resets_at,
                     f"Claude session limit hit (job {jid} cut off mid-agent)",
@@ -1445,6 +1486,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 "seen_on_page": getattr(outcome, "resume_seen_on_page", False),
                 "rule_violation": getattr(outcome, "resume_rule_violation", ""),
             },
+            agent_model=getattr(outcome, "model", ""),
         )
         if outcome.status == "submitted" and getattr(outcome, "resume_rule_violation", ""):
             result.details.append(
@@ -1609,7 +1651,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
     logger.info(
         "Apply stage totals: attempted=%d SUBMITTED=%d closed=%d already_applied=%d "
         "failed=%d dropped=%d (not retryable=%d) paused=%d google_signin_parked=%d "
-        "captcha_parked=%d address_parked=%d circuit_broken=%d preflight_closed=%d",
+        "captcha_parked=%d address_parked=%d sent_parked=%d circuit_broken=%d preflight_closed=%d",
         result.attempted,
         result.submitted,
         result.closed,
@@ -1621,6 +1663,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         result.google_signin_parked,
         result.captcha_parked,
         result.address_parked,
+        result.sent_parked,
         result.circuit_broken,
         result.preflight_closed,
     )
