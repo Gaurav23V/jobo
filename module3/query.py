@@ -46,7 +46,13 @@ def list_jobs_for_module3(
         # `jobo needs skip` and G's photo rule are final: a plain --force leaves a skipped job alone
         # (module3/persist.py keeps it skipped even for --force --job-id). A skipped: status on a row
         # that still wants an application (should_apply=1) is not final and is re-scored as usual.
-        q = q.filter(~(JobModel.module4_last_status.like("skipped:%") & JobModel.should_apply.isnot(True)))
+        # NULL-safe: a never-attempted job has no status (LIKE on NULL is NULL, and NOT(NULL AND x)
+        # would drop the row), so say each way a job stays in explicitly.
+        q = q.filter(or_(
+            JobModel.module4_last_status.is_(None),
+            ~JobModel.module4_last_status.like("skipped:%"),
+            JobModel.should_apply.is_(True),
+        ))
     if queued:
         # Only the live apply queue (same filter module4 uses): should_apply,
         # not applied, not a dead listing. The runner re-runs both phases for

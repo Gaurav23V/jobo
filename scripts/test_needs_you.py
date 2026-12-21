@@ -915,6 +915,34 @@ def test_skip_is_final():
         s.close()
 
 
+def test_triage_null_status():
+    print("\n[10b] triage --force keeps never-attempted jobs (a NULL status must not drop a row)")
+    s = make_session()
+    try:
+        add_job(s, 1, last_status=None, should_apply=False)
+        add_job(s, 2, last_status=None, should_apply=True)
+        add_job(s, 3, last_status="skipped: x", should_apply=False)
+        add_job(s, 4, last_status="stuck: y", should_apply=False)
+        s.query(JobModel).filter(JobModel.id != 2).update({JobModel.module3_fit_score: 2})
+        s.query(JobModel).filter(JobModel.id == 2).update({JobModel.module3_fit_score: None})
+        s.commit()
+        s.expire_all()
+        got = [j.id for j in m3query.list_jobs_for_module3(s, force=True)]
+        check("plain --force re-scores jobs without a status: [1, 2, 4] (only the skipped one is left out)", got == [1, 2, 4], str(got))
+        got = [j.id for j in m3query.list_jobs_for_module3(s)]
+        check("without --force the old rule holds (only the unscored job): [2]", got == [2], str(got))
+        got = [j.id for j in m3query.list_jobs_for_module3(s, force=True, job_id=3)]
+        check("--force --job-id still reaches the skipped job", got == [3], str(got))
+        s.query(JobModel).filter(JobModel.id == 4).update({JobModel.should_apply: None})
+        s.query(JobModel).filter(JobModel.id == 3).update({JobModel.should_apply: None})
+        s.commit()
+        s.expire_all()
+        got = [j.id for j in m3query.list_jobs_for_module3(s, force=True)]
+        check("a NULL should_apply counts as off: the skipped job stays out, the others stay in", got == [1, 2, 4], str(got))
+    finally:
+        s.close()
+
+
 def test_detail_and_hints():
     print("\n[11] `jobo needs` shows the agent's words; the reason hint survives store and read-back")
     s = make_session()
@@ -1171,7 +1199,7 @@ def main() -> int:
     print("the needs-you list")
     for t in (test_classification, test_queue_and_plan, test_runner_fresh, test_runner_stored, test_answers, test_cli,
               test_check, test_misc,
-              test_run_wide_and_breaker, test_health, test_skip_is_final, test_detail_and_hints, test_answer_values,
+              test_run_wide_and_breaker, test_health, test_skip_is_final, test_triage_null_status, test_detail_and_hints, test_answer_values,
               test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file):
         t()
     total = PASS + FAIL
