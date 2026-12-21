@@ -542,7 +542,7 @@ Everything about you lives in `personal/` at the repo root. It is gitignored and
 | `profile.md` | your profile for triage: introduction, what you want next, experience, and a `# Projects` section where each `## Heading` is one project |
 | `resume.tex` | your base LaTeX resume. Triage only replaces its `Programming Skills` and `Projects` sections |
 | `resume.pdf` | the compiled base resume, uploaded when no tailored one is made |
-| `secrets.json` | `{"account_password": "..."}`: the one password for job-site accounts. Keep it mode 600. `JOBO_ACCOUNT_PASSWORD` in the environment works too. The apply tools do not type it yet (they refuse password fields until the Bitwarden password tool lands); jobo only uses it to scrub it from logs and to refuse a made-up one |
+| `secrets.json` | `{"account_password": "..."}`: the one password for job-site accounts. Keep it mode 600. `JOBO_ACCOUNT_PASSWORD` in the environment works too. It is never typed: every password field is refused, and the tool server also refuses this real password, until the Bitwarden password tool lands; jobo only uses it to scrub it from logs and to refuse a made-up one |
 
 Keep these files truthful. The apply agent copies from them into real forms.
 

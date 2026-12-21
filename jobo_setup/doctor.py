@@ -113,7 +113,7 @@ def read_opencode_fallback_problem(binary: str) -> str | None:
     fallback = opencode_driver.fallback_model()
     if fallback == opencode_driver.primary_model():
         return None
-    return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(binary, fallback)
+    return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
 
 
 def fetch_ollama_tags(host: str) -> list[str] | None:

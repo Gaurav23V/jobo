@@ -917,6 +917,11 @@ class RealServerSpawner(Spawner):
 
 def test_resume_evidence_across_processes():
     print("\n[10b] resume evidence crosses the process boundary: tool server (real process) -> state/guard files -> driver")
+    global SKIP
+    if os.environ.get("JOBO_HOST_HOME"):  # scripts/run_isolated_regressions.py refuses subprocesses it does not know
+        SKIP += 1
+        print("  SKIPPED: starts a real tool server process (isolated regression harness)")
+        return
     from module4 import upload_names
 
     unblock()
@@ -1237,7 +1242,10 @@ def test_doctor():
         check("real probe: signed in and listed -> no problem", doctor.read_opencode_fallback_problem("/x/opencode") is None)
         out["models"] = f"{PRIMARY}\n"
         got = doctor.read_opencode_fallback_problem("/x/opencode")
-        check("real probe: not listed by `opencode models` -> the reason names the model", got is not None and FALLBACK in got, str(got))
+        check("real probe: not listed by `opencode models` -> the reason names the model and the FALLBACK setting",
+              got is not None and FALLBACK in got and "JOBO_APPLY_FALLBACK_MODEL" in got and "fix JOBO_APPLY_MODEL" not in got, str(got))
+        check("the primary model's own problem still names JOBO_APPLY_MODEL",
+              "fix JOBO_APPLY_MODEL" in (od.model_problem("/x/opencode", "nope/none") or ""))
         with patch.dict(os.environ, {"JOBO_APPLY_FALLBACK_MODEL": PRIMARY}):
             check("real probe: fallback == primary -> nothing to check", doctor.read_opencode_fallback_problem("/x/opencode") is None)
     guess = home / ".opencode" / "bin"

@@ -163,15 +163,16 @@ def auth_problem(binary: str, model: str | None = None) -> str | None:
     return None
 
 
-def model_problem(binary: str, model: str | None = None) -> str | None:
-    """`model` (default: the primary) is not one `opencode models` lists."""
+def model_problem(binary: str, model: str | None = None, setting: str = "JOBO_APPLY_MODEL") -> str | None:
+    """`model` (default: the primary) is not one `opencode models` lists; `setting` names the
+    environment variable the message tells the user to fix."""
     model = model or primary_model()
     code, out = _cli(binary, "models")
     if code != 0:
         return f"`opencode models` failed (exit {code}: {out.strip()[:120]})"
     listed = {line.strip() for line in out.splitlines() if line.strip()}
     if listed and model not in listed:
-        return f"model {model!r} is not offered by this opencode (see `opencode models`); fix JOBO_APPLY_MODEL"
+        return f"model {model!r} is not offered by this opencode (see `opencode models`); fix {setting}"
     return None
 
 
@@ -189,7 +190,7 @@ def preflight_problem() -> str | None:
         return problem
     fallback = fallback_model()
     if fallback != primary_model():
-        extra = auth_problem(binary, fallback) or model_problem(binary, fallback)
+        extra = auth_problem(binary, fallback) or model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
         if extra:  # the fallback is optional: say so, do not stop
             logger.warning("Fallback model %s is not usable: %s", fallback, extra)
     return None
