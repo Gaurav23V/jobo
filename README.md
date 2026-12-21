@@ -387,6 +387,7 @@ Commands:
   doctor       Check this machine is ready to run jobo: one line per...
   enrich       Enrich job rows from LinkedIn pages via Playwright + Ollama.
   funnel       The apply-rate funnel: of should_apply=1 jobs still open,...
+  status       A short plain-language summary of the latest pipeline run.
   triage       Module 3: triage enriched jobs (Claude Code fit +...
 ```
 
@@ -405,6 +406,7 @@ use most:
 | `jobo apply --form-workers N --canary-only` | start the apply browsers, check the agent can attach to them, and stop: no job is claimed, nothing is applied |
 | `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
 | `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
+| `jobo status [--run ID] [--last N] [--json]` | one short summary of the latest pipeline run (or `--run <stamp>`; `--last N` gives one line per run): what was collected, filtered, scored and applied, new employer replies, the jobs that need you (with links) and any problems, including a missed scheduled run. Read-only and local: nothing is sent anywhere |
 | `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
 | `jobo doctor [--offline] [--json]` | check the machine |
 
@@ -438,6 +440,33 @@ local time):
 Only the 2 lines are added; the rest of your crontab is kept. The machine must
 be on, logged in to the desktop session (for the headed browser) and online at
 those times.
+
+### Checking on a run: `jobo status`
+
+The pipeline sends no messages. After a run, ask for the summary:
+
+```console
+$ uv run jobo status               # the latest run
+$ uv run jobo status --run 20261221_1000   # a run by its log stamp (or the log path)
+$ uv run jobo status --last 7      # one compact line per run, newest first
+$ uv run jobo status --json
+```
+
+It prints the run's start time and verdict, then what each stage did (jobs
+collected per source, enriched, filtered out, good fits, applied / set aside /
+failed / may have been sent), new employer replies since the previous run,
+**Needs you** (jobs parked for a person, each with its reason and link) and
+**Problems**: failed or degraded stages, expired Gmail or Claude sign-in, skipped
+runs, a run whose log has not moved for 240 minutes (`JOBO_STATUS_STUCK_MINUTES`),
+and **missed scheduled runs**: a slot in the last 48 hours with no run started
+near it. The slots come from `JOBO_RUN_HOURS` (for example `10,22` or
+`10:00,22:30`), else from the `daily_pipeline.sh` lines in `crontab -l`, else
+10:00 and 22:00. Empty sections are left out.
+
+It reads `data/logs/run_*.log`, `data/logs/pipeline_verdicts.jsonl` and
+`data/jobs.db` (opened read-only, never created), and writes and sends nothing,
+so it is safe to run any time. `jobo run-report` is the other summary; it is
+meant for the post-run review and updates the failure ledger.
 
 ### Backing up your data
 
@@ -499,6 +528,7 @@ the wizard sets. The main keys:
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where tailored resumes and cover letters go |
 | `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
+| `JOBO_RUN_HOURS`, `JOBO_STATUS_STUCK_MINUTES` | crontab or `10,22`; `240` | `jobo status`: the scheduled run times used for the missed-run check, and the silence after which an unfinished run counts as stuck |
 | `JOBO_APPLY_MAX_JOBS` | `0` (no cap) | applications per run |
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |
