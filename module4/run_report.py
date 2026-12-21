@@ -365,6 +365,8 @@ def find_verdict(run_log: Path, verdicts_path: Path | None = None) -> dict | Non
                 rec = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(rec, dict):  # a stray `null`, number or list line
+                continue
             log = str(rec.get("log") or "")
             if log == want_abs or (log and Path(log).name == run_log.name):
                 found = rec

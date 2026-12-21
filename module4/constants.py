@@ -50,7 +50,7 @@ def stage_deadline_seconds() -> float:
     """Hard wall-clock cap for the apply loop (seconds). 0 = no deadline.
 
     Keeps the apply stage bounded so the run finishes, the completion
-    marker lands in the log, and the Telegram watchdog can report it.
+    marker lands in the log, and `jobo status` can report it.
     Remaining eligible jobs are simply picked up by the next slot.
     """
     raw = os.environ.get("JOBO_APPLY_DEADLINE_SEC", "").strip()

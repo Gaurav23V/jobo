@@ -78,11 +78,14 @@ class Probe:
             self.ollama_tags = fetch_ollama_tags
 
 
-def read_crontab() -> str | None:
-    """Current user's crontab text ('' when none), None when crontab is absent."""
+def read_crontab(timeout: float | None = None) -> str | None:
+    """Current user's crontab text ('' when none), None when crontab is absent.
+
+    `timeout` (seconds) is for callers that must not hang (`jobo status`); a slow
+    crontab then raises subprocess.TimeoutExpired. The doctor passes none."""
     if not shutil.which("crontab"):
         return None
-    proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=timeout)
     return proc.stdout if proc.returncode == 0 else ""
 
 
