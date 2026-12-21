@@ -41,6 +41,7 @@ from module4 import (
     identity_walls,
     linkedin_router,
     linkedin_session,
+    needs_you,
     persist,
     preflight,
     opencode_driver,
@@ -313,6 +314,12 @@ class Module4Result:
     # A job cut off by a model quota error after the agent had acted on the page
     # (module4/sent_park.py): parked, no attempt charged, not replayed without a person.
     sent_parked: int = 0
+    # Jobs that now wait for a person (module4/needs_you.py): a question the facts cannot
+    # answer, a captcha or bot wall, a sign-in jobo cannot do, a possibly-sent application.
+    # Listed, never charged, never retried until `jobo needs ...` clears them. The older
+    # parks above (address, hCaptcha gate, Google, sent) are on the list too and keep
+    # their own counters.
+    needs_you: int = 0
     # Mailto-only postings (module4/email_apply.py): applications sent by
     # email (also counted in `submitted`), and drafts parked for the
     # candidate to read first (no attempt charged).
@@ -708,6 +715,41 @@ def _park_address(session, job, detail: str, result: "Module4Result", *, dry_run
     logger.info("[%s] Parked (no attempt charged): form requires a street address / postal code.", job.id)
 
 
+def _hold_listed(session, job, need: needs_you.Need, result: "Module4Result", *, dry_run: bool) -> None:
+    """A job that waits for a person (module4/needs_you.py) is not given to an agent: charge nothing,
+    change nothing but its status. A stored legacy text (a stuck:/captcha_failed: from before the
+    list) is rewritten to the park its wall has; one on a listing that is gone is closed instead."""
+    jid = job.id
+    last = job.module4_last_status or ""
+    if not needs_you.is_canonical(last):
+        status, _, detail = last.partition(":")
+        gone = blockers.dead_listing_reason(status, detail, job.job_url)
+        if gone:
+            persist.mark_closed(session, job, status="closed", detail=f"{gone}: {detail}", dry_run=dry_run)
+            result.closed += 1
+            result.details.append(f"job_id={jid}: closed, not retried ({gone})")
+            logger.info("[%s] Not retrying, listing is gone: %s.", jid, gone)
+            return
+        if blockers.address_park(detail):
+            new = address_wall.status_for(detail)
+        elif need.kind == needs_you.SIGNIN and google_forms.is_signin_wall(detail):
+            new = google_forms.status_for(google_forms.find_form_url(last), detail.strip())
+        else:
+            new = needs_you.status_for(need, detail)
+        persist.mark_status(session, job, new, dry_run=dry_run)
+        last = new
+    if address_wall.is_parked(last):
+        result.address_parked += 1
+        result.details.append(f"job_id={jid}: PARKED, required street address / postal code not in candidate facts")
+    elif google_forms.is_parked(last):
+        result.google_signin_parked += 1
+        result.details.append(f"job_id={jid}: PARKED, Google Form needs a signed-in Google account")
+    else:
+        result.needs_you += 1
+        result.details.append(f"job_id={jid}: NEEDS YOU, {need.reason}")
+    logger.info("[%s] Waiting for you (%s); no agent, no attempt charged: see `jobo needs`.", jid, need.kind)
+
+
 def _drop_identity_wall(session, job, host: str, result: "Module4Result", *, dry_run: bool) -> None:
     """Drop a job on an identity-wall host (module4/identity_walls.py) without an agent."""
     status = identity_walls.status_for(host)
@@ -796,10 +838,13 @@ def run_module4(
 
         logger.info("Module 4: %s jobs queued for submission.", len(jobs))
     kept: list[str] = []  # CDP URLs this call keeps frames on
+    # Jobs the caller named (--job-id / --job-ids): they may be on the needs-you list and run anyway.
+    named_ids = frozenset(([job_id] if job_id is not None else []) + (list(worker.named_ids) if worker else []))
     try:
         _apply_loop(session, jobs, result, left, dry_run=dry_run, force=force,
                     budget_check=budget_check, worker=worker,
-                    attach_check=attach_check, canary_only=canary_only, kept=kept)
+                    attach_check=attach_check, canary_only=canary_only, kept=kept,
+                    named_ids=named_ids)
     finally:
         for url in kept:
             frame_keeper.stop(url)
@@ -809,7 +854,7 @@ def run_module4(
 
 
 def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, worker,
-                attach_check=None, canary_only=False, kept=None) -> None:
+                attach_check=None, canary_only=False, kept=None, named_ids=frozenset()) -> None:
     kept = [] if kept is None else kept
     try:
         cdp = browser_session.ensure_browser_running(constants.browser_profile_dir())
@@ -960,6 +1005,16 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             _send_parked_draft(session, job, parked, result)
             continue
 
+        # A job waiting for a person (module4/needs_you.py) is not given to an agent, however the
+        # list was built, and nothing below may charge or drop it. `--job-id` and `--force` name a
+        # job on purpose: those run the agent.
+        deliberate = force or jid in named_ids
+        if not deliberate:
+            need = needs_you.need_for_status(job.module4_last_status, job.job_url)
+            if need is not None:
+                _hold_listed(session, job, need, result, dry_run=dry_run)
+                continue
+
         # Circuit breaker: skip jobs on domains with repeated hard failures
         # without spawning an agent at all.
         tripped_reason = circuit_breaker.is_tripped(job.job_url)
@@ -973,49 +1028,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             logger.warning("[%s] Skipped (circuit breaker): %s", jid, tripped_reason)
             continue
 
-        # A Google Form behind Google sign-in (module4/google_forms.py). Kept
-        # in the queue but skipped without an agent until the apply browser
-        # is signed in to Google or the form opens signed out. Also catches
-        # older rows whose stored DETAIL describes the same wall.
-        if not force and (
-            google_forms.is_parked(job.module4_last_status)
-            or (
-                (job.module4_attempts or 0) > 0
-                and google_forms.is_signin_wall(job.module4_last_status)
-            )
-        ):
-            release = google_forms.release_reason(job.module4_last_status, cdp)
-            if release is None:
-                if not google_forms.is_parked(job.module4_last_status):
-                    last = job.module4_last_status or ""
-                    persist.mark_status(
-                        session,
-                        job,
-                        google_forms.status_for(
-                            google_forms.find_form_url(last), last.split(":", 1)[-1].strip()
-                        ),
-                        dry_run=dry_run,
-                    )
-                result.google_signin_parked += 1
-                result.details.append(
-                    f"job_id={jid}: PARKED, Google Form needs a signed-in Google account"
-                )
-                logger.info("[%s] Parked: Google Form needs Google sign-in.", jid)
-                continue
-            logger.info("[%s] Google Form job released: %s.", jid, release)
-
-        # Parked on a required street address / postal code (GHO-109): waits
-        # for scripts/requeue_address_parked.py, not for another agent run.
-        if not force and address_wall.is_parked(job.module4_last_status):
-            result.address_parked += 1
-            result.details.append(f"job_id={jid}: PARKED, required street address / postal code not in candidate facts")
-            continue
-
-        # A job whose last failure was a wall another attempt cannot get past
-        # (captcha, required DOB/PAN, Google-only sign-in, dead account) is
-        # dropped here without spawning an agent. 35% of all apply tokens to
-        # 2026-09-26 went to repeat attempts at jobs that never got submitted.
-        if (job.module4_attempts or 0) > 0 and not force:
+        # A job whose last failure was a wall another attempt cannot get past and no person can
+        # clear (a Google Form limited to one organisation, an exhausted escalated budget, no web
+        # form) is dropped here without spawning an agent. 35% of all apply tokens to 2026-09-26
+        # went to repeat attempts at jobs that never got submitted. Walls a person CAN clear were
+        # held above, not dropped.
+        if (job.module4_attempts or 0) > 0 and not force and not needs_you.is_park_status(job.module4_last_status):
             last_status, _, last_detail = (job.module4_last_status or "").partition(":")
             gone = blockers.dead_listing_reason(last_status, last_detail, job.job_url)
             if gone:
@@ -1024,9 +1042,6 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 result.closed += 1
                 result.details.append(f"job_id={jid}: closed, not retried ({gone})")
                 logger.info("[%s] Not retrying, listing is gone: %s.", jid, gone)
-                continue
-            if blockers.address_park(last_detail):
-                _park_address(session, job, last_detail, result, dry_run=dry_run)
                 continue
             perm = blockers.permanent_reason_from_last_status(job.module4_last_status)
             if perm:
@@ -1225,7 +1240,10 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         # A finished cap cool-down is no failure of this form, and quoting the
         # refusal would talk the agent out of trying (GHO-110).
         last_was_cap = application_caps.parked_until(job.module4_last_status) is not None
-        if is_retry and job.module4_last_status and not last_was_sign_out and not last_was_cap:
+        # A job the person has just answered is not retrying a failure: its answer is in the facts.
+        last_was_answered = needs_you.is_answered(job.module4_last_status)
+        if (is_retry and job.module4_last_status and not last_was_sign_out and not last_was_cap
+                and not last_was_answered):
             # Strip the leading "stuck:"/"captcha_failed:" status prefix, keep
             # just the reason text, so the retry prompt can steer around it.
             previous_failure = job.module4_last_status.split(":", 1)[-1].strip() or None
@@ -1611,6 +1629,14 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         elif blockers.address_park(outcome.detail):
             # The same field stops every attempt: park it, charge nothing.
             _park_address(session, job, outcome.detail, result, dry_run=dry_run)
+        elif (need := needs_you.need_for_outcome(outcome.status, outcome.detail, job.job_url)) is not None:
+            # A wall only a person can clear (module4/needs_you.py): a question the candidate facts
+            # cannot answer, a captcha / bot check, a sign-in jobo cannot do. Listed for `jobo needs`,
+            # charged nothing, not a circuit-breaker failure, never retried until a person clears it.
+            persist.mark_status(session, job, needs_you.status_for(need, outcome.detail), dry_run=dry_run)
+            result.needs_you += 1
+            result.details.append(f"job_id={jid}: NEEDS YOU, {need.reason}")
+            logger.info("[%s] Needs you (%s), no attempt charged: %s", jid, need.kind, need.reason)
         else:
             circuit_breaker.record_failure(job.job_url, jid, outcome.detail)
             attempts = persist.record_failed_attempt(session, job, outcome, dry_run=dry_run)
@@ -1651,7 +1677,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
     logger.info(
         "Apply stage totals: attempted=%d SUBMITTED=%d closed=%d already_applied=%d "
         "failed=%d dropped=%d (not retryable=%d) paused=%d google_signin_parked=%d "
-        "captcha_parked=%d address_parked=%d sent_parked=%d circuit_broken=%d preflight_closed=%d",
+        "captcha_parked=%d address_parked=%d sent_parked=%d needs_you=%d circuit_broken=%d preflight_closed=%d",
         result.attempted,
         result.submitted,
         result.closed,
@@ -1664,6 +1690,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         result.captcha_parked,
         result.address_parked,
         result.sent_parked,
+        result.needs_you,
         result.circuit_broken,
         result.preflight_closed,
     )

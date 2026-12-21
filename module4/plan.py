@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import address_wall, application_caps, blockers, captcha_walls, circuit_breaker, constants, preflight, query, routing, sent_park
+from module4 import application_caps, blockers, circuit_breaker, constants, needs_you, preflight, query, routing, sent_park
 from policy import employer_blocklist, paused_sites
 
 WORKER_LINKEDIN_ROUTES = "linkedin worker (routes the listing)"
@@ -38,6 +38,9 @@ class PlanRow:
     filtered: str | None = None  # why list_jobs_to_apply leaves it out
     # The job was cut off by a model quota error after the agent acted (module4/sent_park.py).
     sent_parked: str | None = None
+    # The job waits for a person (module4/needs_you.py): kind and plain reason.
+    needs_kind: str | None = None
+    needs_reason: str | None = None
 
     @property
     def verdict(self) -> str:
@@ -45,6 +48,8 @@ class PlanRow:
             return f"NOT QUEUED: {self.filtered}"
         if self.sent_parked:
             return "PARKED (may have been sent): it runs only because --job-id/--force names it"
+        if self.needs_kind:
+            return f"NEEDS YOU ({self.needs_kind}): it runs only because --job-id/--force names it"
         for label, value in (
             ("blocked employer", self.blocklisted),
             ("circuit-broken", self.breaker),
@@ -73,14 +78,11 @@ def _filtered_reason(job: JobModel) -> str:
     reason = employer_blocklist.job_block_reason(job)
     if reason:
         return f"blocked employer ({reason})"
-    if captcha_walls.is_parked(job.module4_last_status):
-        return "parked behind an hCaptcha sign-in wall"
-    if address_wall.is_parked(job.module4_last_status):
-        return "parked: form requires a street address / postal code (needs G)"
+    need = needs_you.need_for_status(job.module4_last_status, job.job_url)
+    if need:
+        return f"NEEDS YOU ({need.kind}): {need.reason}; see `jobo needs`"
     if application_caps.is_parked(job.module4_last_status):
         return "parked while the site's application cap cools down"
-    if sent_park.is_parked(job.module4_last_status):
-        return "parked: may already have been sent (check the employer's confirmation, then --job-id/--force)"
     return "filtered by the apply queue"
 
 
@@ -95,6 +97,7 @@ def plan_row(job: JobModel, *, force: bool = False, filtered: str | None = None)
     paused = paused_sites.paused_site_for_url(url)
     if not paused and paused_sites.still_paused(job.module4_last_status):
         paused = f"parked: {job.module4_last_status}"
+    need = needs_you.need_for_status(job.module4_last_status, job.job_url)
     not_retryable = None
     if (job.module4_attempts or 0) > 0 and not force:
         not_retryable = blockers.permanent_reason_from_last_status(job.module4_last_status)
@@ -107,6 +110,9 @@ def plan_row(job: JobModel, *, force: bool = False, filtered: str | None = None)
         breaker=circuit_breaker.is_tripped(url),
         not_retryable=not_retryable,
         sent_parked=job.module4_last_status if sent_park.is_parked(job.module4_last_status) else None,
+        # Named by --job-id/--force (a filtered row already says why in its verdict).
+        needs_kind=need.kind if need and filtered is None else None,
+        needs_reason=need.reason if need and filtered is None else None,
         linkedin_session_check=routing.is_linkedin_listing(url),
         preflight=preflight._is_linkedin_job_url(url),
         worker=worker,
@@ -134,17 +140,10 @@ def build_plan(
         jobs = jobs[:cap]
     rows = [plan_row(j, force=force) for j in jobs]
     if job_id is None and not force:
-        # list_jobs_to_apply hides jobs parked as may-have-been-sent; the plan says so instead of
-        # leaving them out, with the reason.
-        parked = (
-            session.query(JobModel)
-            .filter(JobModel.should_apply.is_(True), JobModel.applied.isnot(True))
-            .filter(JobModel.module4_closed_at.is_(None))
-            .filter(JobModel.module4_last_status.like(f"{sent_park.STATUS_PREFIX}%"))
-            .order_by(JobModel.id)
-            .all()
-        )
-        rows += [plan_row(j, force=force, filtered=_filtered_reason(j)) for j in parked if sent_park.is_parked(j.module4_last_status)]
+        # list_jobs_to_apply hides the jobs that wait for a person (module4/needs_you.py); the plan
+        # says so instead of leaving them out, with the reason.
+        parked = [j for j, _ in needs_you.list_needs(session)]
+        rows += [plan_row(j, force=force, filtered=_filtered_reason(j)) for j in parked]
     if job_id is not None and not rows:
         job = session.get(JobModel, job_id)
         if job is None:
@@ -167,7 +166,7 @@ def render(rows: list[PlanRow]) -> str:
         )
         for label, value in (("blocklist", r.blocklisted), ("paused", r.paused),
                              ("breaker", r.breaker), ("not retryable", r.not_retryable),
-                             ("may have been sent", r.sent_parked)):
+                             ("may have been sent", r.sent_parked), ("needs you", r.needs_reason)):
             if value:
                 lines.append(f"      {label}: {value}")
     kinds: dict[str, int] = {}

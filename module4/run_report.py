@@ -64,6 +64,10 @@ SIGNATURE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
         # already be out. Only a person can check the employer's side (module4/sent_park.py).
         # First, so words in the detail (upload, timeout, no verdict) cannot file it elsewhere.
         ("parked:may_have_been_sent", "needs_g", r"^may_have_been_sent\b"),
+        # A job on the needs-you list (module4/needs_you.py): a person has to answer, sign in,
+        # pass a captcha or check it. Above the personal/captcha/sign-in rules, which the
+        # detail's own words would otherwise match.
+        ("parked:needs_you", "needs_g", r"^needs_you\b"),
         ("net:dns", "temporary", r"name resolution|name_not_resolved|getaddrinfo|\bdns\b"),
         ("net:http2", "temporary", r"err_http2"),
         ("net:connection", "temporary",

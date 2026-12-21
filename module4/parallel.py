@@ -78,6 +78,9 @@ class Worker:
     # unrouted job because no form worker is left).
     mode: str = "apply"
     poll_sec: float = POLL_SEC
+    # Jobs the run was told to apply to by id (--job-id / --job-ids). One of them may be on the
+    # needs-you list (module4/needs_you.py); naming it is the deliberate way to run the agent on it.
+    named_ids: frozenset = frozenset()
 
     @classmethod
     def from_env(cls) -> "Worker":
@@ -94,11 +97,15 @@ class Worker:
             if constants.browser_profile_dir().resolve() == (Path.home() / "jobo-linkedin-profile").resolve():
                 raise RuntimeError("form worker refused: profile is the LinkedIn profile")
         raw = os.environ.get("JOBO_APPLY_FORM_WORKERS", "0").strip()
+        named = frozenset(
+            int(x) for x in os.environ.get("JOBO_APPLY_NAMED_IDS", "").replace(" ", "").split(",") if x.isdigit()
+        )
         return cls(
             name=name,
             role=role,
             queue=apply_queue.ApplyQueue(run_id),
             form_workers=int(raw) if raw.isdigit() else 0,
+            named_ids=named,
         )
 
     # -- what the runner asks ---------------------------------------------
@@ -356,6 +363,7 @@ def run_parallel(
         JOBO_APPLY_RUN_ID=run_id,
         JOBO_APPLY_FORM_WORKERS=str(form_workers),
         JOBO_APPLY_DEADLINE_SEC=str(int(constants.stage_deadline_seconds())),
+        JOBO_APPLY_NAMED_IDS=",".join(str(i) for i in sorted({*(job_ids or []), *([job_id] if job_id is not None else [])})),
         PYTHONUNBUFFERED="1",
     )
     specs: list[tuple[str, dict]] = [("li", {**base_env, "JOBO_APPLY_WORKER": "li", "JOBO_APPLY_ROLE": ROLE_LINKEDIN})]

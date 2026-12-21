@@ -430,6 +430,11 @@ def apply(
                 f"  May have been sent: {result.sent_parked} "
                 "(module4/sent_park.py; model quota ran out mid-job, parked, check then --job-id)"
             )
+        if result.needs_you:
+            click.echo(
+                f"  Needs you:          {result.needs_you} "
+                "(module4/needs_you.py; listed, no attempt charged: see `jobo needs`)"
+            )
         if result.emailed or result.email_drafted:
             click.echo(
                 f"  By email:           {result.emailed} sent, {result.email_drafted} "
@@ -790,6 +795,122 @@ def ledger_list(status, as_json):
             click.echo(json.dumps([rr.ledger_dict(e) for e in entries], indent=2))
         else:
             click.echo(rr.render_ledger(entries))
+
+
+def _needs_text(rows) -> str:
+    if not rows:
+        return "Nothing needs you."
+    lines = [f"Needs you: {len(rows)} job(s). None of them is retried, or charged an attempt, until you clear it.", ""]
+    for job, need in rows:
+        lines.append(f"[{need.kind}] job {job.id}: {job.company_name or '?'} - {job.job_title or '?'}")
+        lines.append(f"    why:    {need.reason}")
+        lines.append(f"    needed: {need.needed}")
+        if need.link:
+            lines.append(f"    link:   {need.link}")
+        lines.append(f"    then:   {need.commands_for(job.id)}")
+        lines.append("")
+    lines.append("jobo needs check  drops the ones whose LinkedIn posting has closed (no browser, no model).")
+    return "\n".join(lines)
+
+
+def _needs_session():
+    init_db()
+    return get_session()
+
+
+@cli.group("needs", invoke_without_command=True)
+@click.option("--json", "as_json", is_flag=True, help="Print the list as JSON")
+@click.pass_context
+def needs(ctx: click.Context, as_json: bool):
+    """Jobs jobo cannot finish without you (a question it has no true answer to, a captcha,
+    a sign-in, an application that may already have gone out).
+
+    Listed jobs are never retried or charged an attempt until you clear them with
+    `answer`, `skip`, `applied` or `check`. jobo never notifies you: run this when you want to.
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+    from module4 import needs_you
+
+    with _needs_session() as session:
+        rows = needs_you.list_needs(session)
+        if as_json:
+            click.echo(json.dumps([
+                {"job_id": j.id, "company": j.company_name, "title": j.job_title, "job_url": j.job_url,
+                 "attempts": j.module4_attempts or 0, **n.to_json(), "commands": n.commands_for(j.id)}
+                for j, n in rows
+            ], indent=2))
+        else:
+            click.echo(_needs_text(rows))
+
+
+def _needs_run(fn, *args, **kwargs):
+    from module4 import needs_you
+
+    try:
+        return fn(*args, **kwargs)
+    except needs_you.NeedsError as e:
+        raise click.ClickException(str(e))
+
+
+@needs.command("answer")
+@click.argument("job_id", type=int)
+@click.argument("text")
+@click.option("--label", default=None, help="Name of the question in your candidate facts (default: the question jobo listed)")
+def needs_answer(job_id: int, text: str, label: str | None):
+    """Answer a listed job. A question's answer is saved to your private candidate facts (reused on
+    every form) and the job is queued once more. For a sent-check, answer yes (marked applied) or no
+    (queued again). For a sign-in, TEXT is a note kept on the job only (for example "signed in to
+    Google") and the job is queued once more. A captcha cannot be answered."""
+    from module4 import needs_you
+
+    with _needs_session() as session:
+        click.echo(_needs_run(needs_you.answer, session, job_id, text, label=label).message)
+
+
+@needs.command("skip")
+@click.argument("job_id", type=int)
+def needs_skip(job_id: int):
+    """Drop a listed job for good."""
+    from module4 import needs_you
+
+    with _needs_session() as session:
+        click.echo(_needs_run(needs_you.skip, session, job_id))
+
+
+@needs.command("applied")
+@click.argument("job_id", type=int)
+@click.option("--on", "on", default=None, help="The day you applied, YYYY-MM-DD (default: today)")
+def needs_applied(job_id: int, on: str | None):
+    """You applied yourself: mark the job applied (it is never sent twice; replies are tracked)."""
+    from module4 import needs_you
+
+    day = None
+    if on:
+        try:
+            day = datetime.strptime(on, "%Y-%m-%d").date()
+        except ValueError:
+            raise click.UsageError("--on takes a date as YYYY-MM-DD")
+    with _needs_session() as session:
+        click.echo(_needs_run(needs_you.mark_applied_by_user, session, job_id, on=day))
+
+
+@needs.command("check")
+@click.option("--limit", type=int, default=None, help="Look at no more than N listed jobs")
+def needs_check(limit: int | None):
+    """Drop listed jobs whose LinkedIn posting has closed (one paced HTTP request each; no browser,
+    no model, nothing sent)."""
+    from module4 import needs_you
+
+    with _needs_session() as session:
+        r = needs_you.check(session, limit=limit)
+        click.echo(
+            f"Checked {r.looked_at} LinkedIn posting(s): {len(r.closed)} closed (left the list), "
+            f"{r.still_open} still open, {r.unknown} could not be read (left alone); "
+            f"{r.skipped} not on LinkedIn (nothing to check without a browser)."
+        )
+        if r.closed:
+            click.echo("  closed: " + ", ".join(f"job {i}" for i in r.closed))
 
 
 @cli.command("budget-gate")

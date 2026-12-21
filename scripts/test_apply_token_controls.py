@@ -32,7 +32,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, preflight, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, budget_guard, needs_you, preflight, query, runner  # noqa: E402
 from policy import paused_sites  # noqa: E402
 
 PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
@@ -185,19 +185,24 @@ def test_tab_keeper():
 # --------------------------------------------------------------------------
 
 # Verbatim DETAIL strings from real runs (data/jobs.db module4_last_status).
+# Dropped for good (a policy skip or an identity wall): never listed.
 PERMANENT = [
+    ("stuck", "jobs.apple.com requires Apple ID sign-in at idmsa.apple.com; existing Apple ID for alex.example@example.com only supports trusted-device/SMS-2FA recovery"),
+    # GHO-103: photo-required forms (G skips them, GHO-60), however worded.
+    ("stuck", "Tailspin's Workable form requires a photo image upload (input required=true, accept jpg/png/gif) which is not among the provided candidate files; resume already attached and all other fields filled."),
+    ("stuck", "Litware create-profile form requires a mandatory \"Candidate Photo\" upload (passport-style photo) to proceed past Personal Information; no photo asset exists for the candidate and none may be fabricated."),
+]
+# Until the needs-you list these were dropped too. Each needs something only the user can give or do, so
+# they are listed instead (module4/needs_you.py) and are still never retried.
+LISTED = [
     ("captcha_failed", "Lever form fully completed and resume attached, but submit is gated by an hCaptcha image-grid challenge"),
     ("stuck", "Blueyon application step 2 mandates PAN (Indian tax ID) and Date of Birth, neither of which is in the candidate facts; cannot fabricate tax/personal ID data"),
     ("stuck", "Brightloop RippleHire application form has hard-required Date of Birth (day/month/year) and Current Company fields with no available/truthful data"),
-    ("stuck", "jobs.apple.com requires Apple ID sign-in at idmsa.apple.com; existing Apple ID for alex.example@example.com only supports trusted-device/SMS-2FA recovery"),
     ("stuck", "Microsoft's Eightfold careers site only offers OAuth sign-up (Microsoft, LinkedIn, Google, Facebook), no email/password option"),
     ("stuck", "GREENMOOR's SuccessFactors careers portal requires an account; account already exists for alex.example@example.com from a prior attempt, but Send Password Reset Email produced no email"),
     ("stuck", "Fabrikam portal requires signup gated by an email OTP wall that has already been confirmed non-functional/undeliverable on a prior retry"),
     ("stuck", "Myrtleby's application form requires mandatory 10th/12th/Graduation percentage+year fields not present in candidate facts or resume"),
     ("stuck", "Company career-page form's Cloudflare Turnstile widget errors out (600010) and never issues a token"),
-    # GHO-103: photo-required forms (G skips them, GHO-60), however worded.
-    ("stuck", "Tailspin's Workable form requires a photo image upload (input required=true, accept jpg/png/gif) which is not among the provided candidate files; resume already attached and all other fields filled."),
-    ("stuck", "Litware create-profile form requires a mandatory \"Candidate Photo\" upload (passport-style photo) to proceed past Personal Information; no photo asset exists for the candidate and none may be fabricated."),
 ]
 # GHO-103: a photo the form merely offers, or a photo of something else, is
 # no reason to give up.
@@ -261,6 +266,9 @@ def test_blockers():
     print("\n[3] blockers: what is not worth another attempt")
     for status, detail in PERMANENT:
         check(f"permanent: {detail[:60]}...", blockers.permanent_reason(status, detail) is not None)
+    for status, detail in LISTED:
+        check(f"listed, never dropped or retried: {detail[:60]}...",
+              blockers.permanent_reason(status, detail) is None and needs_you.need_for_outcome(status, detail) is not None)
     for status, detail in RETRYABLE:
         check(f"retryable: {detail[:60] or '<empty>'}...", blockers.permanent_reason(status, detail) is None,
               f"got {blockers.permanent_reason(status, detail)!r}")
@@ -285,8 +293,11 @@ def test_blockers():
     for detail in NOT_SHUT:
         check(f"not shut: {detail[:50]}...", blockers.dead_listing_reason("stuck", detail) is None,
               repr(blockers.dead_listing_reason("stuck", detail)))
-    check("stored status form parsed",
-          blockers.permanent_reason_from_last_status("captcha_failed:hCaptcha grid") is not None)
+    check("stored status form parsed (a captcha is listed, never dropped)",
+          blockers.permanent_reason_from_last_status("captcha_failed:hCaptcha grid") is None
+          and needs_you.need_for_status("captcha_failed:hCaptcha grid") is not None)
+    check("stored status form parsed (an Apple ID wall is still dropped)",
+          blockers.permanent_reason_from_last_status("stuck:jobs.apple.com requires Apple ID sign-in") is not None)
     check("empty stored status is retryable", blockers.permanent_reason_from_last_status(None) is None)
 
 
@@ -458,6 +469,8 @@ def test_runner_controls():
         add_job(session, 3)
         add_job(session, 4)
         add_job(session, 5, attempts=1, last_status="stuck:ran out of step budget (80 model steps) mid-form")
+        # Still dropped for good: no account of ours opens a form limited to one organisation.
+        add_job(session, 6, attempts=1, last_status="stuck:The Google Form can only be viewed by users in the owner's organization")
         outcomes = {
             3: Outcome(status="paused_site", detail="apply flow routes through ats.rippling.com, which is paused"),
             4: Outcome(status="captcha_failed", detail="hCaptcha image grid blocks Submit"),
@@ -466,7 +479,10 @@ def test_runner_controls():
         result, spawned = run_with(session, outcomes)
         rows = {j.id: j for j in session.query(JobModel).all()}
 
-        check("not-retryable job dropped without an agent", 1 not in spawned and rows[1].should_apply is False)
+        check("not-retryable job dropped without an agent", 6 not in spawned and rows[6].should_apply is False)
+        check("a stored wall only the user can clear is held for them, not dropped, not charged again",
+              1 not in spawned and rows[1].should_apply is True and rows[1].module4_attempts == 1
+              and needs_you.is_listed(rows[1].module4_last_status))
         check("paused-site URL skipped without an agent", 2 not in spawned)
         check("paused-site URL parked, not charged",
               rows[2].module4_last_status.startswith("paused:") and rows[2].module4_attempts == 0
@@ -474,10 +490,12 @@ def test_runner_controls():
         check("agent-reported paused site parked, not charged",
               rows[3].module4_last_status.startswith("paused:ats.rippling.com")
               and rows[3].module4_attempts == 0 and rows[3].should_apply is True)
-        check("captcha dropped after ONE attempt", rows[4].module4_attempts == 1 and rows[4].should_apply is False)
+        check("captcha is listed for the user on the first sight: no attempt charged, not dropped",
+              rows[4].module4_attempts == 0 and rows[4].should_apply is True
+              and needs_you.need_for_status(rows[4].module4_last_status).kind == "captcha")
         check("budget-exhausted job still retried (and here submitted)", 5 in spawned and rows[5].applied is True)
-        check("counters", (result.permanent_blocked, result.paused, result.submitted) == (2, 2, 1),
-              str((result.permanent_blocked, result.paused, result.submitted)))
+        check("counters", (result.permanent_blocked, result.paused, result.submitted, result.needs_you) == (1, 2, 1, 1),
+              str((result.permanent_blocked, result.paused, result.submitted, result.needs_you)))
         queued = {j.id for j in query.list_jobs_to_apply(session)}
         check("paused jobs stay out of the queue", not ({2, 3} & queued), str(queued))
         check("--job-id still reaches a paused job", [j.id for j in query.list_jobs_to_apply(session, job_id=3)] == [3])

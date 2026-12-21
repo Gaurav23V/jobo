@@ -26,7 +26,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, google_forms, runner  # noqa: E402
+from module4 import agent_driver, blockers, budget_guard, google_forms, needs_you, query, runner  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -56,12 +56,13 @@ REAL_DETAILS = {
 }
 # Must stay what they were: not Google Form walls.
 OTHER_DETAILS = [
-    ("Microsoft's Eightfold careers site only offers OAuth sign-up (Microsoft, LinkedIn, Google, Facebook), no email/password option", True),
+    # LISTED: no longer dropped; a sign-in only the user can do goes on the needs-you list (module4/needs_you.py).
+    ("Microsoft's Eightfold careers site only offers OAuth sign-up (Microsoft, LinkedIn, Google, Facebook), no email/password option", "listed"),
     ("Google Careers apply flow forces sign-in to a Google Account with no email/password ATS option; account creation requires phone/SMS verification", None),
     # The OAuth-only wall in its button wording (job 2046's shape): permanent
     # by the prompts.py policy since GHO-76, and still not a Google Form wall.
-    ("Workable portal only offers Continue with Google sign-in, no email/password option", True),
-    ("Lever careers site is SSO-only via Google Workspace", True),
+    ("Workable portal only offers Continue with Google sign-in, no email/password option", "listed"),
+    ("Lever careers site is SSO-only via Google Workspace", "listed"),
     ("Google Form fully filled but the Submit click did not register", None),
     ("ran out of step budget (80 model steps) mid-form, before submitting", None),
     # What Google shows a signed-in outsider on a Workspace-only form.
@@ -88,6 +89,11 @@ def test_detection():
     for d, permanent in OTHER_DETAILS:
         check(f"not a form wall: {d[:50]}...", not google_forms.is_signin_wall(d))
         got = blockers.permanent_reason("stuck", d)
+        if permanent == "listed":
+            need = needs_you.need_for_outcome("stuck", d)
+            check("  never retried, now listed as a sign-in for the user instead of dropped",
+                  got is None and need is not None and need.kind == "signin", f"{got!r} {need}")
+            continue
         check(f"  permanence unchanged ({'permanent' if permanent else 'retryable'})",
               (got is not None) == bool(permanent), repr(got))
     check("sign-in tab with a form continue= is a wall", google_forms.is_signin_wall("", [SIGNIN_TAB]))
@@ -131,7 +137,7 @@ def _job(s, jid, *, attempts=0, last=None):
     return j
 
 
-def _run(s, *, outcome=None, signed_in=False, tabs=(), form_open=False):
+def _run(s, *, outcome=None, signed_in=False, tabs=(), form_open=False, **run_kw):
     spawned = []
 
     def fake_agent(**k):
@@ -156,7 +162,7 @@ def _run(s, *, outcome=None, signed_in=False, tabs=(), form_open=False):
         st.enter_context(patch.object(google_forms, "probe_form", return_value=google_forms.ProbeResult(
             google_forms.OPEN if form_open else google_forms.SIGNIN_REQUIRED, "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
+        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **run_kw)
     return res, spawned
 
 
@@ -181,36 +187,45 @@ def test_runner():
     check("still parked and queued", google_forms.is_parked(j.module4_last_status) and j.should_apply is True)
     check("still no attempt", (j.module4_attempts or 0) == 0)
 
-    print("\n[4] runner: released once the browser is signed in")
+    print("\n[4] runner: a signed-in browser no longer releases it by itself (needs-you list); --job-id does")
     ok = agent_driver.ApplyOutcome("submitted", "Google Form submitted")
     res, spawned = _run(s, outcome=ok, signed_in=True)
     s.refresh(j)
-    check("agent spawned", spawned == [9001])
+    check("signed in, plain run: still no agent, still parked", spawned == [] and google_forms.is_parked(j.module4_last_status))
+    res, spawned = _run(s, outcome=ok, signed_in=True, job_id=9001)
+    s.refresh(j)
+    check("--job-id: agent spawned", spawned == [9001])
     check("submitted", j.applied is True and res.submitted == 1)
 
-    print("\n[5] runner: released when the form starts opening signed out")
+    print("\n[5] runner: a form that opens signed out is not released by itself either")
     s2 = _session()
     j2 = _job(s2, 9002, last=google_forms.status_for(REAL_FORMS[841], "x"))
     res, spawned = _run(s2, outcome=ok, form_open=True)
-    check("agent spawned", spawned == [9002])
+    check("plain run: no agent", spawned == [])
+    res, spawned = _run(s2, outcome=ok, form_open=True, job_id=9002)
+    check("--job-id: agent spawned", spawned == [9002])
 
-    print("\n[6] runner: signed in and still refused -> an ordinary charged failure (no loop)")
+    print("\n[6] runner: signed in and still refused -> listed for the user, not charged (no loop)")
     s3 = _session()
     j3 = _job(s3, 9003)
     res, spawned = _run(s3, outcome=out, signed_in=True, tabs=[SIGNIN_TAB])
     s3.refresh(j3)
-    check("attempt charged", j3.module4_attempts == 1, str(j3.module4_attempts))
-    check("not parked", not google_forms.is_parked(j3.module4_last_status))
-    check("not dropped on the first try", j3.should_apply is True)
+    check("no attempt charged", j3.module4_attempts == 0, str(j3.module4_attempts))
+    check("not the Google park (the browser IS signed in) but listed as a sign-in for the user",
+          not google_forms.is_parked(j3.module4_last_status)
+          and needs_you.need_for_status(j3.module4_last_status).kind == "signin", str(j3.module4_last_status))
+    check("not dropped, and not queued again by itself", j3.should_apply is True and j3 not in query.list_jobs_to_apply(s3))
 
-    print("\n[7] runner: an old row with a stored wall DETAIL is parked, not dropped")
+    print("\n[7] runner: an old row with a stored wall DETAIL is held for the user, not dropped")
     s4 = _session()
     j4 = _job(s4, 9004, attempts=1, last="stuck:" + REAL_DETAILS[1379])
     res, spawned = _run(s4, outcome=out)
     s4.refresh(j4)
     check("no agent spawned", spawned == [])
     check("kept in the queue", j4.should_apply is True)
-    check("re-labelled as parked", google_forms.is_parked(j4.module4_last_status), j4.module4_last_status)
+    check("listed as a sign-in for the user (its stored text is read as it is)",
+          needs_you.need_for_status(j4.module4_last_status).kind == "signin", j4.module4_last_status)
+    check("no attempt charged", j4.module4_attempts == 1)
 
 
 def test_live():

@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import address_wall, application_caps, captcha_walls, email_apply, persist, sent_park
+from module4 import application_caps, email_apply, needs_you, persist
 from policy import employer_blocklist, paused_sites
 
 
@@ -62,20 +62,17 @@ def list_jobs_to_apply(
     # Jobs parked on a paused ATS wait until that site leaves
     # policy/paused_sites.PAUSED_SITES; an explicit --job-id or --force still
     # reaches them, for testing a fix.
-    # Jobs parked behind an hCaptcha sign-in gate (module4/captcha_walls.py)
-    # wait the same way, and jobs on a host whose application cap is cooling
-    # down (module4/application_caps.py) wait for the cool-down to end.
+    # Jobs waiting for a person (module4/needs_you.py: an unanswered question, a
+    # captcha, a sign-in, a possibly-sent application) are never queued; they
+    # leave the list only through `jobo needs ...`. Jobs on a host whose
+    # application cap is cooling down (module4/application_caps.py) wait for the
+    # cool-down to end.
     if job_id is None and not force:
         rows = [
             r for r in rows
             if not paused_sites.still_paused(r.module4_last_status)
-            and not captcha_walls.is_parked(r.module4_last_status)
-            # A required street address / postal code (address_wall.py).
-            and not address_wall.is_parked(r.module4_last_status)
+            and not needs_you.is_listed(r.module4_last_status)
             and not application_caps.is_parked(r.module4_last_status)
-            # Cut off by a model quota error after the agent had acted: it may already
-            # have been sent, so it is not replayed without a person (sent_park.py).
-            and not sent_park.is_parked(r.module4_last_status)
             # A parked email draft waits for draft mode to end (email_apply.py).
             and not (email_apply.is_parked(r.module4_last_status) and email_apply.mode() != "send")
         ]

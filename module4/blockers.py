@@ -287,9 +287,16 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
     # first because the agent's wording ("Check your LinkedIn app ... SMS
     # verification", "Google OAuth or email/password") can otherwise trip the
     # external-identity rule below (jobs 1007, 1140, 2026-10-03).
-    from module4 import linkedin_session
+    from module4 import linkedin_session, needs_you
 
     if linkedin_session.is_signed_out_outcome(st, d):
+        return None
+    # A wall only a person can clear is listed (module4/needs_you.py), never dropped:
+    # nothing needs_you lists reaches the rules below. What they still drop is a
+    # Google Form limited to one organisation, an exhausted escalated budget, a
+    # posting with no web form while email apply is off, and a form that also
+    # demands a photo (the GHO-60 skip).
+    if needs_you.is_park_status(st) or needs_you.need_for_outcome(st, d):
         return None
     if st == "captcha_failed" and _is_easy_apply_invisible_recaptcha(d):
         return None

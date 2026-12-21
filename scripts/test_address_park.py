@@ -35,7 +35,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
-from module4 import address_wall, agent_driver, blockers, budget_guard, plan, preflight, query, runner  # noqa: E402
+from module4 import address_wall, agent_driver, blockers, budget_guard, needs_you, plan, preflight, query, runner  # noqa: E402
 from module4.run_report import signature_for  # noqa: E402
 
 FAKE_PDF = Path(tempfile.gettempdir()) / "jobo_test_address_resume.pdf"
@@ -97,8 +97,9 @@ def test_classifier():
     check("photo + address: photo-skip, not parked",
           not blockers.address_park(PHOTO_TOO) and blockers.photo_required(PHOTO_TOO)
           and address_wall.is_address_wall(PHOTO_TOO))
-    check("DOB + address: dropped, not parked",
-          not blockers.address_park(DOB_TOO) and blockers.permanent_reason("stuck", DOB_TOO) is not None)
+    check("DOB + address: not parked as an address wall; listed for the user (a question), never dropped",
+          not blockers.address_park(DOB_TOO) and blockers.permanent_reason("stuck", DOB_TOO) is None
+          and needs_you.need_for_outcome("stuck", DOB_TOO).kind == "question")
     for d in NOT_ADDRESS_WALLS:
         check(f"not an address wall: {d[:55] or '<empty>'}...", not blockers.address_park(d))
     st = address_wall.status_for(ADDRESS_WALLS[2])
@@ -189,22 +190,25 @@ def test_runner():
               address_wall.is_parked(rows[1].module4_last_status) and rows[1].module4_attempts == 0
               and rows[1].should_apply is True and rows[1].module4_outcome == "stuck",
               f"{rows[1].module4_last_status[:60]!r} attempts={rows[1].module4_attempts}")
-        check("stored retryable address stop -> parked without an agent",
-              2 not in spawned and address_wall.is_parked(rows[2].module4_last_status)
+        # The needs-you list reads a stored stop in the agent's own words as it is (no rewrite needed):
+        # the queue never hands it to the runner.
+        check("stored retryable address stop -> held without an agent, listed as a question",
+              2 not in spawned and needs_you.need_for_status(rows[2].module4_last_status).kind == "question"
               and rows[2].should_apply is True and rows[2].module4_attempts == 1,
               f"spawned={spawned} {rows[2].module4_last_status[:60]!r}")
         check("parked job is not in the queue", 3 not in spawned and 3 not in {j.id for j in query.list_jobs_to_apply(session)})
         check("photo + address -> photo policy skip",
               rows[4].module4_outcome == "skipped_by_policy" and rows[4].should_apply is False)
-        check("counter: two parked this run", result.address_parked == 2, str(result.address_parked))
+        check("counter: the fresh stop is parked this run", result.address_parked == 1, str(result.address_parked))
         check("plan explains the parked job",
-              "street address" in plan._filtered_reason(rows[3]), plan._filtered_reason(rows[3]))
+              "NEEDS YOU" in plan._filtered_reason(rows[3]) and "postal code" in plan._filtered_reason(rows[3]).lower(),
+              plan._filtered_reason(rows[3]))
 
-        # --job-id still hands the parked job to the runner; it is skipped there.
-        result, spawned = run_with(session, {}, job_id=3)
-        check("--job-id on a parked job: no agent, still parked",
-              spawned == [] and result.address_parked == 1
-              and address_wall.is_parked(session.get(JobModel, 3).module4_last_status))
+        # --job-id names the job on purpose: the needs-you list never blocks that (same as --force).
+        result, spawned = run_with(session, {3: Outcome(status="stuck", detail=ADDRESS_WALLS[0])}, job_id=3)
+        check("--job-id on a parked job runs the agent (it is parked again, still uncharged)",
+              spawned == [3] and address_wall.is_parked(session.get(JobModel, 3).module4_last_status)
+              and session.get(JobModel, 3).module4_attempts == 0)
         result, spawned = run_with(session, {3: Outcome(status="submitted", detail="confirmation page")},
                                    job_id=3, force=True)
         check("--force reaches a parked job", spawned == [3])

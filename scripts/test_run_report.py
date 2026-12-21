@@ -23,7 +23,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, FailureLedgerModel, FailureLedgerRunModel, JobModel  # noqa: E402
-from module4 import blockers  # noqa: E402
+from module4 import blockers, needs_you  # noqa: E402
 from module4 import run_report as rr  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -225,7 +225,9 @@ def section_blockers() -> None:
         "Sign-in page offers \"Continue with Google\" or email; the email OTP never arrived",
     ]
     for detail in permanent:
-        check(f"permanent: {detail[:55]}...", blockers.permanent_reason("stuck", detail) is not None)
+        # Not dropped any more: a wall only the user can clear is listed (module4/needs_you.py), never retried.
+        check(f"listed, not retried: {detail[:55]}...",
+              blockers.permanent_reason("stuck", detail) is None and needs_you.need_for_outcome("stuck", detail) is not None)
     for detail in retryable:
         check(f"retryable: {detail[:55]}...", blockers.permanent_reason("stuck", detail) is None,
               repr(blockers.permanent_reason("stuck", detail)))

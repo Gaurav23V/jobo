@@ -41,5 +41,13 @@ def status_for(host: str) -> str:
     return f"stuck:{host} only accepts applications after sign-in with {IDENTITY_WALLS[host]}; not attempted"
 
 
+def names_wall_host(detail: str | None) -> bool:
+    """The text names an identity-wall host (the drop status status_for() writes, or the agent's own
+    verdict for the same site): a policy drop, not a wall a person is asked to clear, so
+    module4/needs_you.py leaves it off the list."""
+    d = (detail or "").lower()
+    return any(host in d for host in IDENTITY_WALLS)
+
+
 def prompt_text() -> str:
     return ", ".join(f"**{h}**" for h in IDENTITY_WALLS)

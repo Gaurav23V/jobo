@@ -12,7 +12,9 @@ parked instead:
     person re-runs it after checking the employer's confirmation email or portal);
   * `jobo apply --plan` lists it as parked, with the detail (also with --job-id/--force, where
     the row says it runs only because it was named);
-  * `jobo run-report` files it under needs_g (a person decides).
+  * `jobo run-report` files it under needs_g (a person decides);
+  * it is on the needs-you list (module4/needs_you.py): `jobo needs answer JOB yes` marks it applied,
+    `... no` queues it once more.
 
 The OpenCode runner's usual quota handling (switch to the fallback model, stop the stage
 when both are out) is unchanged; this only decides what happens to the job it was on.

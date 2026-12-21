@@ -1,5 +1,5 @@
 #!/bin/bash
-# jobo daily pipeline: collector -> jobfound -> replies -> enrich -> prefilter -> triage -> apply
+# jobo daily pipeline: collector -> jobfound -> replies -> needs-check -> enrich -> prefilter -> triage -> apply
 # Runs via cron at 10:00 and 22:00 IST. All state lives in data/jobs.db;
 # every stage is idempotent so reruns never duplicate work.
 #
@@ -242,6 +242,17 @@ if [ "${JOBO_REPLIES_ENABLED:-1}" = "0" ]; then
   STAGE_VERDICTS+=("replies:DISABLED")
 elif ! run_stage "replies" replies --quiet; then
   FAILED=1
+fi
+
+# Stage 1d: jobs waiting for you (module4/needs_you.py, `jobo needs check`). One
+# HTTP GET per listed LinkedIn posting, no model and no browser, and no message
+# of any kind: a posting that has closed leaves the list on its own. Its result
+# never marks the run failed. JOBO_NEEDS_CHECK_ENABLED=0 turns the stage off.
+if [ "${JOBO_NEEDS_CHECK_ENABLED:-1}" = "0" ]; then
+  log "=== needs-check disabled (JOBO_NEEDS_CHECK_ENABLED=0) ==="
+  STAGE_VERDICTS+=("needs_check:DISABLED")
+else
+  run_stage "needs_check" needs check || true
 fi
 
 # Stage 2: enrich un-enriched rows only (module2_attempted flag gates it).

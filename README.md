@@ -144,7 +144,7 @@ opt-in and so far proven only on local test pages.
   setter (typing alone is fine). Otherwise the job is parked as
   `may_have_been_sent:` (skipped by the queue until you check the employer's
   confirmation and run it with `--job-id`/`--force`; `jobo apply --plan` and
-  `jobo run-report` list it as parked, needing you). Both models out of usage
+  `jobo run-report` list it as parked, needing you; it is on the `jobo needs` list). Both models out of usage
   stops the stage. Each outcome records which model ran it (audit record and
   detail).
 - No account password is ever given to the model: password inputs are refused
@@ -403,6 +403,10 @@ use most:
 | `jobo apply [--limit N] [--job-id ID] [--form-workers N]` | **submit real applications** |
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
 | `jobo apply --form-workers N --canary-only` | start the apply browsers, check the agent can attach to them, and stop: no job is claimed, nothing is applied |
+| `jobo needs [--json]` | list the jobs jobo cannot finish without you: a question it has no true answer to, a captcha, a sign-in, an application that may already have gone out. Each has a plain reason and what to do. They are never retried or charged an attempt until you clear them. jobo never notifies you; look when you want |
+| `jobo needs answer JOB "TEXT" [--label L]` | answer a listed job: a question's answer is saved to your private `candidate_facts.md` (every later form reuses it) and the job is queued once more; for a possibly-sent job answer `yes` (marked applied) or `no`; for a sign-in `TEXT` is a note ("signed in to Google") |
+| `jobo needs skip JOB` / `jobo needs applied JOB [--on YYYY-MM-DD]` | drop a listed job for good / you applied yourself: marked applied, never sent twice, and replies to it are tracked |
+| `jobo needs check [--limit N]` | drop listed jobs whose LinkedIn posting has closed (one paced HTTP request each; no browser, no model; also a non-fatal stage in `daily_pipeline.sh`) |
 | `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
 | `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
 | `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
