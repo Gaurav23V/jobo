@@ -1,5 +1,5 @@
 #!/bin/bash
-# jobo daily pipeline: collector -> jobfound -> enrich -> prefilter -> triage -> apply
+# jobo daily pipeline: collector -> jobfound -> replies -> enrich -> prefilter -> triage -> apply
 # Runs via cron at 10:00 and 22:00 IST. All state lives in data/jobs.db;
 # every stage is idempotent so reruns never duplicate work.
 #
@@ -227,6 +227,20 @@ if [ "${JOBO_JOBFOUND_ENABLED:-1}" = "0" ]; then
   log "=== jobfound disabled (JOBO_JOBFOUND_ENABLED=0) ==="
   STAGE_VERDICTS+=("jobfound:DISABLED")
 elif ! run_stage "jobfound" collect-jobfound --quiet; then
+  FAILED=1
+fi
+
+# Stage 1c: employer replies to earlier applications (module5, `jobo replies`).
+# Read-only on the mailbox (Gmail list/get only): it matches replies to applied
+# jobs, records rejections/interviews/offers and marks applications with no
+# reply after weeks. No LLM here (`--llm` is manual only). A failure is
+# recorded (FAILED=1) but never stops the run. JOBO_REPLIES_ENABLED=0 turns the
+# stage off. It runs after the Gmail-auth check and the jobfound stage, so its
+# output can never trip that check.
+if [ "${JOBO_REPLIES_ENABLED:-1}" = "0" ]; then
+  log "=== replies disabled (JOBO_REPLIES_ENABLED=0) ==="
+  STAGE_VERDICTS+=("replies:DISABLED")
+elif ! run_stage "replies" replies --quiet; then
   FAILED=1
 fi
 

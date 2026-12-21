@@ -124,7 +124,7 @@ echo
 echo "2. Proceed path: 40% -> every stage runs, verdict OK with the gate result"
 run_pipeline "0.40"
 check "$([ "$RC" -eq 0 ] && echo yes || echo no)" "exit 0 (rc=$RC)"
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "all six stages ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "all seven stages ran (ran: '$(stages)')"
 check "$([ "$(verdict 'v["overall"]')" = OK ] && echo yes || echo no)" "verdict overall OK"
 check "$([ "$(verdict 'v["budget"]["decision"]')" = PROCEED ] && echo yes || echo no)" "verdict carries the last gate decision (PROCEED)"
 check "$([ "$(cat "$TMP/counter")" = 2 ] && echo yes || echo no)" "gate checked twice (start + before triage)"
@@ -135,7 +135,7 @@ check "$([ "$(verdict 'v["budget"]["session_utilization"]')" = 0.22 ] && echo ye
 echo
 echo "3. Override flag: 90% + --budget-override -> runs, and apply gets the override"
 run_pipeline "0.90" -- --budget-override
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "all six stages ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "all seven stages ran (ran: '$(stages)')"
 check "$(grep -q '^apply override=1$' "$TMP/stages" && echo yes || echo no)" "apply stage sees JOBO_BUDGET_OVERRIDE=1 (between-jobs stop off)"
 check "$([ "$(verdict 'v["budget"]["decision"]')" = OVERRIDE ] && echo yes || echo no)" "verdict decision OVERRIDE"
 check "$(loggrep 'JOBO_BUDGET_OVERRIDE is set')" "run log says the override was used"
@@ -143,15 +143,15 @@ check "$(loggrep 'JOBO_BUDGET_OVERRIDE is set')" "run log says the override was 
 echo
 echo "4. Override env: 90% + JOBO_BUDGET_OVERRIDE=1 -> runs"
 run_pipeline "0.90" JOBO_BUDGET_OVERRIDE=1
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "all six stages ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "all seven stages ran (ran: '$(stages)')"
 
 echo
 echo "5. Crossing mid-run: 40% at start, 60% before triage -> stops before triage"
 run_pipeline "0.40,0.60"
 check "$([ "$RC" -eq 0 ] && echo yes || echo no)" "exit 0 (rc=$RC)"
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter" ] && echo yes || echo no)" "only collector+jobfound+enrich+prefilter ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter" ] && echo yes || echo no)" "only collector+jobfound+replies+enrich+prefilter ran (ran: '$(stages)')"
 check "$([ "$(verdict 'v["overall"]')" = STOPPED_BUDGET ] && echo yes || echo no)" "verdict overall STOPPED_BUDGET"
-check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,enrich:OK,prefilter:OK,triage:SKIPPED_BUDGET,apply:SKIPPED_BUDGET" ] && echo yes || echo no)" "stage verdicts show triage/apply skipped for budget"
+check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,replies:OK,enrich:OK,prefilter:OK,triage:SKIPPED_BUDGET,apply:SKIPPED_BUDGET" ] && echo yes || echo no)" "stage verdicts show triage/apply skipped for budget"
 check "$([ "$(verdict 'v["budget"]["gate"]')" = triage ] && echo yes || echo no)" "verdict records the triage gate"
 check "$(loggrep 'review webhook: skipped')" "STOPPED_BUDGET reaches the review webhook"
 
@@ -163,14 +163,14 @@ check "$([ -z "$(stages)" ] && [ "$(verdict 'v["overall"]')" = SKIPPED_BUDGET ] 
 echo
 echo "7. Unreadable usage -> proceeds as before, logged clearly"
 run_pipeline "none"
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "all six stages ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "all seven stages ran (ran: '$(stages)')"
 check "$(loggrep 'weekly Claude usage UNREADABLE (usage endpoint unreadable')" "run log says UNREADABLE and why"
 check "$([ "$(verdict 'v["budget"]["decision"]')" = PROCEED_UNREADABLE ] && echo yes || echo no)" "verdict decision PROCEED_UNREADABLE"
 
 echo
 echo "8. The gate command itself crashing -> proceeds, logged, verdict stays valid JSON"
 run_pipeline "crash"
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "all six stages ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "all seven stages ran (ran: '$(stages)')"
 check "$(loggrep 'the gate command itself failed (exit 1)')" "run log says the gate failed"
 check "$([ "$(verdict 'v["budget"]["decision"]')" = GATE_ERROR ] && echo yes || echo no)" "verdict decision GATE_ERROR"
 
@@ -210,16 +210,30 @@ check "$([ "$RC" -eq 64 ] && [ -z "$(stages)" ] && echo yes || echo no)" "exit 6
 echo
 echo "11. jobfound stage fails -> the run goes on, its verdict says FAILED (GHO-41)"
 run_pipeline "0.10" FAKE_FAIL_STAGES=collect-jobfound
-check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "every stage still ran (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "every stage still ran (ran: '$(stages)')"
 check "$([ "$RC" -eq 1 ] && [ "$(verdict 'v["overall"]')" = FAILED ] && echo yes || echo no)" "exit 1, overall FAILED (rc=$RC)"
-check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:FAILED,enrich:OK,prefilter:OK,triage:OK,directsdk_patch:OK,apply:OK" ] && echo yes || echo no)" "stage verdicts: jobfound:FAILED, the rest OK"
+check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:FAILED,replies:OK,enrich:OK,prefilter:OK,triage:OK,directsdk_patch:OK,apply:OK" ] && echo yes || echo no)" "stage verdicts: jobfound:FAILED, the rest OK"
 
 echo
 echo "12. JOBO_JOBFOUND_ENABLED=0 -> jobfound stage off, verdict DISABLED"
 run_pipeline "0.10" JOBO_JOBFOUND_ENABLED=0
-check "$([ "$(stages)" = "collector enrich prefilter triage apply" ] && echo yes || echo no)" "jobfound did not run (ran: '$(stages)')"
+check "$([ "$(stages)" = "collector replies enrich prefilter triage apply" ] && echo yes || echo no)" "jobfound did not run (ran: '$(stages)')"
 check "$([ "$RC" -eq 0 ] && [ "$(verdict 'v["overall"]')" = OK ] && echo yes || echo no)" "exit 0, overall OK (rc=$RC)"
 check "$([ "$(verdict '[s["verdict"] for s in v["stages"] if s["stage"]=="jobfound"][0]')" = DISABLED ] && echo yes || echo no)" "jobfound verdict DISABLED"
+
+echo
+echo "12b. replies stage fails -> the run goes on, its verdict says FAILED"
+run_pipeline "0.10" FAKE_FAIL_STAGES=replies
+check "$([ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "every stage still ran (ran: '$(stages)')"
+check "$([ "$RC" -eq 1 ] && [ "$(verdict 'v["overall"]')" = FAILED ] && echo yes || echo no)" "exit 1, overall FAILED (rc=$RC)"
+check "$([ "$(verdict '[s["verdict"] for s in v["stages"] if s["stage"]=="replies"][0]')" = FAILED ] && echo yes || echo no)" "replies verdict FAILED"
+
+echo
+echo "12c. JOBO_REPLIES_ENABLED=0 -> replies stage off, verdict DISABLED"
+run_pipeline "0.10" JOBO_REPLIES_ENABLED=0
+check "$([ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "replies did not run (ran: '$(stages)')"
+check "$([ "$RC" -eq 0 ] && [ "$(verdict 'v["overall"]')" = OK ] && echo yes || echo no)" "exit 0, overall OK (rc=$RC)"
+check "$([ "$(verdict '[s["verdict"] for s in v["stages"] if s["stage"]=="replies"][0]')" = DISABLED ] && echo yes || echo no)" "replies verdict DISABLED"
 
 echo
 echo "13. Gmail auth expired -> still aborts right after the email collector"
@@ -230,7 +244,7 @@ check "$([ "$(verdict 'v["overall"]')" = FAILED_GMAIL_AUTH ] && echo yes || echo
 echo
 echo "14. A jobfound error mentioning 401 does not trip the Gmail-auth abort"
 run_pipeline "0.10" "FAKE_STAGE_OUT_collect_jobfound=HttpError 401 from somewhere"
-check "$([ "$RC" -eq 0 ] && [ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "exit 0, every stage ran (rc=$RC)"
+check "$([ "$RC" -eq 0 ] && [ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "exit 0, every stage ran (rc=$RC)"
 
 echo
 echo "15. Claude login dead at the start -> no stage runs, FAILED_CLAUDE_AUTH, exit 2 (GHO-77)"
@@ -249,28 +263,28 @@ check "$([ "$RC" -eq 2 ] && [ -z "$(stages)" ] && echo yes || echo no)" "--budge
 echo
 echo "16. Login dies between the gates -> stops before triage, triage/apply SKIPPED_CLAUDE_AUTH"
 run_pipeline "0.10" FAKE_AUTHS=ok,dead
-check "$([ "$RC" -eq 2 ] && [ "$(stages)" = "collector collect-jobfound enrich prefilter" ] && echo yes || echo no)" "exit 2, triage and apply did not run (rc=$RC, ran: '$(stages)')"
-check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,enrich:OK,prefilter:OK,claude_auth:FAILED,triage:SKIPPED_CLAUDE_AUTH,apply:SKIPPED_CLAUDE_AUTH" ] && echo yes || echo no)" "stage verdicts show the auth stop"
+check "$([ "$RC" -eq 2 ] && [ "$(stages)" = "collector collect-jobfound replies enrich prefilter" ] && echo yes || echo no)" "exit 2, triage and apply did not run (rc=$RC, ran: '$(stages)')"
+check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,replies:OK,enrich:OK,prefilter:OK,claude_auth:FAILED,triage:SKIPPED_CLAUDE_AUTH,apply:SKIPPED_CLAUDE_AUTH" ] && echo yes || echo no)" "stage verdicts show the auth stop"
 check "$(loggrep 'CLAUDE AUTH GATE (triage): FAILED')" "run log names the triage gate"
 
 echo
 echo "17. Triage itself stops on the login (exit 77) -> apply skipped, FAILED_CLAUDE_AUTH"
 run_pipeline "0.10" FAKE_STAGE_RC_triage=77
-check "$([ "$RC" -eq 2 ] && [ "$(stages)" = "collector collect-jobfound enrich prefilter triage" ] && echo yes || echo no)" "exit 2, apply did not run (rc=$RC, ran: '$(stages)')"
+check "$([ "$RC" -eq 2 ] && [ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage" ] && echo yes || echo no)" "exit 2, apply did not run (rc=$RC, ran: '$(stages)')"
 check "$([ "$(verdict 'v["overall"]')" = FAILED_CLAUDE_AUTH ] && echo yes || echo no)" "verdict overall FAILED_CLAUDE_AUTH"
-check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,enrich:OK,prefilter:OK,triage:FAILED_CLAUDE_AUTH,apply:SKIPPED_CLAUDE_AUTH" ] && echo yes || echo no)" "stage verdicts: triage:FAILED_CLAUDE_AUTH, apply:SKIPPED_CLAUDE_AUTH"
+check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:OK,replies:OK,enrich:OK,prefilter:OK,triage:FAILED_CLAUDE_AUTH,apply:SKIPPED_CLAUDE_AUTH" ] && echo yes || echo no)" "stage verdicts: triage:FAILED_CLAUDE_AUTH, apply:SKIPPED_CLAUDE_AUTH"
 check "$(loggrep '!!! triage FAILED: Claude can.t authenticate (claude_auth)')" "run log says why triage failed"
 
 echo
 echo "18. Triage fails every job for another reason (exit 4) -> FAILED, apply still runs"
 run_pipeline "0.10" FAKE_STAGE_RC_triage=4
-check "$([ "$RC" -eq 1 ] && [ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "exit 1, apply ran (rc=$RC, ran: '$(stages)')"
+check "$([ "$RC" -eq 1 ] && [ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "exit 1, apply ran (rc=$RC, ran: '$(stages)')"
 check "$([ "$(verdict '[s["verdict"] for s in v["stages"] if s["stage"]=="triage"][0]')" = FAILED ] && [ "$(verdict 'v["overall"]')" = FAILED ] && echo yes || echo no)" "triage:FAILED, overall FAILED (not OK)"
 
 echo
 echo "19. Auth probe inconclusive -> proceeds as before, logged"
 run_pipeline "0.10" FAKE_AUTHS=unknown
-check "$([ "$RC" -eq 0 ] && [ "$(stages)" = "collector collect-jobfound enrich prefilter triage apply" ] && echo yes || echo no)" "exit 0, every stage ran (rc=$RC)"
+check "$([ "$RC" -eq 0 ] && [ "$(stages)" = "collector collect-jobfound replies enrich prefilter triage apply" ] && echo yes || echo no)" "exit 0, every stage ran (rc=$RC)"
 check "$(loggrep 'CLAUDE AUTH GATE (pipeline): UNKNOWN')" "run log says UNKNOWN"
 check "$([ "$(verdict 'v["budget"]["claude_auth"]["decision"]')" = UNKNOWN ] && echo yes || echo no)" "verdict records the auth check"
 

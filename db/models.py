@@ -107,6 +107,16 @@ class JobModel(Base):
     # row also gets should_apply=False and a "prefilter: <reason>" note in
     # module3_fit_reasoning; module 3 never selects it.
     prefilter_reason = Column(String, nullable=True)
+    # Reply tracking (module5, `jobo replies`): the latest outcome of the
+    # employer's replies to this application (received / rejected / interview /
+    # assessment / offer, or no_reply once it has gone unanswered for N weeks),
+    # recomputed from job_replies on every run. Times are naive UTC (mail
+    # times); the rest of this table is naive local time.
+    reply_outcome = Column(String, nullable=True)
+    reply_outcome_at = Column(DateTime, nullable=True)
+    # Matched replies, confirmations included.
+    reply_count = Column(Integer, nullable=False, default=0)
+    reply_last_checked_at = Column(DateTime, nullable=True)
 
     def to_job(self) -> Job:
         return Job(
@@ -167,3 +177,28 @@ class FailureLedgerRunModel(Base):
     run_log = Column(String, primary_key=True)
     run_ts = Column(String, nullable=False)
     job_ids_json = Column(Text, nullable=False, default="[]")
+
+
+class JobReplyModel(Base):
+    """One employer mail seen by `jobo replies`, matched to a job or not.
+
+    Keyed by the Gmail message id, so a mail is fetched and classified once.
+    job_id is NULL when no applied job matched; such rows are kept so the mail
+    is not fetched again.
+    """
+
+    __tablename__ = "job_replies"
+
+    message_id = Column(String, primary_key=True)
+    thread_id = Column(String, nullable=True)
+    job_id = Column(Integer, nullable=True, index=True)
+    received_at = Column(DateTime, nullable=False)  # naive UTC
+    from_addr = Column(String, nullable=True)
+    subject = Column(String, nullable=True)  # truncated to 300 chars
+    category = Column(String, nullable=False)
+    classifier = Column(String, nullable=False, default="rules")  # rules | llm
+    class_confidence = Column(String, nullable=True)  # high | low
+    match_confidence = Column(String, nullable=True)  # high | medium | low
+    match_reason = Column(Text, nullable=True)
+    needs_review = Column(Integer, nullable=False, default=0)
+    recorded_at = Column(DateTime, nullable=False, default=func.now())

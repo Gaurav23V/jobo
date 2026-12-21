@@ -412,6 +412,8 @@ class RunReport:
     blocked: list[int] = field(default_factory=list)
     # Run-wide causes (stage:<name> @ pipeline), shown before the clusters.
     causes: list[Cluster] = field(default_factory=list)
+    # After-apply reply funnel (module5), None when it cannot be computed.
+    replies: dict | None = None
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -517,6 +519,7 @@ def build_report(
         carried_over=carried,
         blocked=blocked,
         causes=causes,
+        replies=_replies_funnel_json(session),
     )
 
 
@@ -666,6 +669,17 @@ def _pct(value) -> str:
     return "?" if value is None else f"{float(value):.0%}"
 
 
+def _replies_funnel_json(session: Session) -> dict | None:
+    """The after-apply reply funnel for the report; None if it cannot be read."""
+    try:
+        from module5.funnel import safe_reply_funnel
+
+        f = safe_reply_funnel(session)
+        return f.to_json() if f is not None else None
+    except Exception:  # a side section must never break the report
+        return None
+
+
 def render_text(report: RunReport, cap: int = TEXT_CLUSTER_CAP) -> str:
     lines = [f"jobo run report: {Path(report.run_log).name}"]
     lines.append(f"  run ts {report.run_ts}   overall {report.overall or 'NO VERDICT LINE'}")
@@ -695,6 +709,10 @@ def render_text(report: RunReport, cap: int = TEXT_CLUSTER_CAP) -> str:
         f"  funnel (jobs first seen this run): apply rate {rate} ({f['submitted']}/{f['still_open']} still open;"
         f" stuck {f['stuck']}, not attempted {f['not_attempted']}, closed {f['closed']})"
     )
+    if report.replies:
+        from module5.funnel import ReplyFunnel
+
+        lines.append("  " + ReplyFunnel(**report.replies).render())
     outcomes = ", ".join(f"{k} {v}" for k, v in report.outcomes.items()) or "none"
     lines.append(
         f"  apply stage touched {report.jobs_touched} jobs, attempted {report.jobs_attempted}: {outcomes}"

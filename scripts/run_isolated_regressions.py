@@ -101,6 +101,8 @@ SUITES = (
     'test_paylocity_modal_upload',
     'test_opencode_tool_server',
     'test_opencode_driver',
+    'test_reply_classify',
+    'test_reply_tracking',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',

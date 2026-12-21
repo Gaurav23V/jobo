@@ -552,12 +552,160 @@ def funnel(run_log: Path | None, since: str | None, until: str | None):
         start, end = run_window_from_log(run_log)
         result = compute_funnel(session, since=start, until=end + timedelta(seconds=1))
         click.echo(result.render(f"Funnel for run log {run_log}"))
+        _echo_reply_funnel(session)
         return
 
     since_dt = _parse_when(since) if since else datetime.now() - timedelta(days=7)
     until_dt = _parse_when(until) if until else datetime.now()
     result = compute_funnel(session, since=since_dt, until=until_dt)
     click.echo(result.render("Funnel for date range"))
+    _echo_reply_funnel(session)
+
+
+def _echo_reply_funnel(session) -> None:
+    """The after-apply line of `jobo funnel`; silent when it cannot be computed.
+
+    Uses the caller's session. The "no reply N+ wks" label follows
+    JOBO_REPLY_NO_REPLY_WEEKS (default 4); `jobo replies` prints its own value.
+    """
+    from module5.funnel import safe_reply_funnel
+
+    f = safe_reply_funnel(session)
+    if f is not None:
+        click.echo("")
+        click.echo(f.render())
+
+
+@cli.command("replies")
+@click.option("--days", default=120, show_default=True, help="Look at mail from the past N days")
+@click.option(
+    "--no-reply-weeks",
+    type=click.IntRange(min=1),
+    default=4,
+    show_default=True,
+    envvar="JOBO_REPLY_NO_REPLY_WEEKS",
+    help="Mark an application with no reply after this many weeks",
+)
+@click.option(
+    "--llm",
+    is_flag=True,
+    help="Ask the LLM about mails the rules are unsure of (off by default; "
+    "at most JOBO_REPLY_LLM_MAX, default 20, per run)",
+)
+@click.option("--max-messages", default=1000, show_default=True, help="Cap on mails read per run")
+@click.option(
+    "--dump",
+    "dump_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Read mail from a local JSON dump instead of Gmail (format: module5/mail_source.py)",
+)
+@click.option(
+    "--own-address",
+    "own_addresses",
+    multiple=True,
+    help="With --dump: skip mail from this address (the user's own); repeatable",
+)
+@click.option(
+    "--rebuild",
+    is_flag=True,
+    help="Re-read every saved mail by id, re-classify and re-match it, then recompute "
+    "outcomes (after the rules or matcher changed)",
+)
+@click.option(
+    "--print-queries",
+    is_flag=True,
+    help="Print the Gmail searches a run would send and exit (reads no mail, writes nothing)",
+)
+@click.option("--quiet", is_flag=True, help="Print only the summary and the funnel line")
+def replies(
+    days: int,
+    no_reply_weeks: int,
+    llm: bool,
+    max_messages: int,
+    dump_path: Path | None,
+    own_addresses: tuple[str, ...],
+    rebuild: bool,
+    print_queries: bool,
+    quiet: bool,
+):
+    """Track employer replies to sent applications (read-only on the mailbox).
+
+    Reads mail with Gmail list/get only, matches each reply to an applied job,
+    classifies it (received / rejected / interview / assessment / offer),
+    stores the history and the latest outcome per job, and marks applications
+    with no reply after N weeks.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from db import database
+    from module5.funnel import needs_look_rows, reply_funnel
+    from module5.mail_source import GmailApiSource, JsonDumpSource
+    from module5.tracker import run_queries, track_replies, utc_now
+
+    if quiet:
+        logging.basicConfig(level=logging.WARNING)
+    else:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        )
+
+    if print_queries:
+        # Same planner as a real run, but read-only: no init_db / migrations, no
+        # new database file, and an unmigrated or empty database just has no jobs.
+        planned: list[str] = []
+        if database.DB_PATH.exists():
+            session = get_session()
+            try:
+                planned = run_queries(session, utc_now(), days)
+            except SQLAlchemyError:
+                planned = []
+            finally:
+                session.close()
+        if not planned:
+            click.echo("no applied jobs - nothing to search")
+            return
+        for q in planned:
+            click.echo(q)
+        return
+
+    init_db()
+    session = get_session()
+
+    try:
+        source = (
+            JsonDumpSource(dump_path, own_addresses=own_addresses)
+            if dump_path
+            else GmailApiSource()
+        )
+        summary = track_replies(
+            session,
+            source,
+            days=days,
+            no_reply_weeks=no_reply_weeks,
+            llm=llm,
+            max_messages=max_messages,
+            rebuild=rebuild,
+        )
+    except Exception as e:
+        click.echo(f"replies: failed: {type(e).__name__}: {e}", err=True)
+        sys.exit(1)
+
+    click.echo(summary.render())
+    click.echo(reply_funnel(session, no_reply_weeks=no_reply_weeks).render())
+    if quiet:
+        return
+    flagged = needs_look_rows(session, limit=15)
+    if flagged:
+        click.echo("")
+        click.echo(f"Needs a look (newest {len(flagged)}):")
+        for r in flagged:
+            domain = (r.from_addr or "?").rpartition("@")[2] or "?"
+            click.echo(
+                f"  {r.received_at:%Y-%m-%d}  {domain}  [{r.category}]  "
+                f"{(r.subject or '')[:80]}"
+            )
 
 
 @cli.command("run-report")

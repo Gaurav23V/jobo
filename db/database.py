@@ -124,6 +124,30 @@ def _ensure_jobs_prefilter_column() -> None:
         conn.execute(text("ALTER TABLE jobs ADD COLUMN prefilter_reason VARCHAR"))
 
 
+def _ensure_jobs_reply_columns() -> None:
+    """Add the reply-tracking columns (module5, `jobo replies`)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("jobs"):
+        return
+    columns = {c["name"] for c in inspector.get_columns("jobs")}
+    alters: list[str] = []
+    if "reply_outcome" not in columns:
+        alters.append("ALTER TABLE jobs ADD COLUMN reply_outcome VARCHAR")
+    if "reply_outcome_at" not in columns:
+        alters.append("ALTER TABLE jobs ADD COLUMN reply_outcome_at DATETIME")
+    if "reply_count" not in columns:
+        alters.append(
+            "ALTER TABLE jobs ADD COLUMN reply_count INTEGER NOT NULL DEFAULT 0"
+        )
+    if "reply_last_checked_at" not in columns:
+        alters.append("ALTER TABLE jobs ADD COLUMN reply_last_checked_at DATETIME")
+    if not alters:
+        return
+    with engine.begin() as conn:
+        for stmt in alters:
+            conn.execute(text(stmt))
+
+
 def _ensure_source_state_table() -> None:
     """Per-source collection cursor (sources/jobfound.py)."""
     with engine.begin() as conn:
@@ -142,6 +166,7 @@ def init_db() -> None:
     _ensure_jobs_module3_columns()
     _ensure_jobs_module4_columns()
     _ensure_jobs_prefilter_column()
+    _ensure_jobs_reply_columns()
     _ensure_source_state_table()
 
 
