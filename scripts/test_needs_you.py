@@ -800,6 +800,11 @@ OUTAGES = [
     ("stuck", "Cloudflare 503 Service Unavailable on the apply page, try again later"),
     ("stuck", "The page behind Cloudflare timed out three times"),
     ("stuck", "Cloudflare returned HTTP 524 for the application form"),
+    ("stuck", "Cloudflare returned 502"),
+    ("stuck", "Cloudflare 502"),
+    ("stuck", "got a 503 from Cloudflare"),
+    ("stuck", "apply page returned 504 behind Cloudflare"),
+    ("stuck", "Cloudflare Ray ID error page 520"),
     ("stuck", "Cloudflare Error 520: Web server is returning an unknown error"),
     ("stuck", "Cloudflare status 502 Bad Gateway for the form"),
     ("stuck", "ERR_CONNECTION_TIMED_OUT (behind Cloudflare)"),
@@ -817,7 +822,8 @@ BOT_CHECKS = [
     ("stuck", "Cloudflare Turnstile widget errors out (600010) and never issues a token"),
     ("stuck", "Cloudflare Turnstile stuck for 500 seconds without a token"),
     ("stuck", "Cloudflare bot protection on job 512 board page"),
-    ("stuck", "Cloudflare keeps looping its checkbox on the job 512 board page for 500 seconds"),
+    ("stuck", "Cloudflare Turnstile checkbox loops on job 512 for 500 seconds"),
+    ("stuck", "Cloudflare verification challenge (job 503) never finishes"),
     ("stuck", "Cloudflare is temporarily blocking this browser"),
     ("stuck", "Turnstile challenge failed, verification timed out"),
     ("stuck", "Cloudflare asks to verify you are human and the check times out"),
@@ -1099,8 +1105,10 @@ def test_cloudflare_outage():
         n = needs_you.need_for_outcome(st, d)
         check(f"bot check, listed as a captcha: {st}: {d[:56]}",
               n is not None and n.kind == "captcha" and blockers.permanent_reason(st, d) is None and not blockers.site_outage(d))
-    check("a bare number is not an HTTP status ('job 512', '500 seconds', '503 jobs')",
-          not blockers.site_outage("Cloudflare bot protection on job 512 board page; 500 seconds; 503 jobs listed"))
+    check("a number alone is an outage, unless the detail says it is a bot check",
+          blockers.site_outage("Cloudflare 502") and blockers.site_outage("got a 429 from the site")
+          and not blockers.site_outage("Cloudflare bot protection on job 512 board page; 500 seconds; 503 jobs listed")
+          and not blockers.site_outage("Turnstile stuck for 500 seconds"))
     s = make_session()
     try:
         for jid in (951, 952, 953, 954):

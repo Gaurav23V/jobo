@@ -284,13 +284,12 @@ _EXPLICIT_BOT_CHECK = re.compile(
     r"human verification|\bchallenge\b|(?:blocks?|blocking|blocked|denies|denied)\b[^.;]{0,40}\bbrowser",
     re.I,
 )
-# The site being down for a while: an HTTP / Cloudflare error page or a network error, or the plain
-# words for it. A bare number (job 512, "500 seconds") is not an HTTP status.
+# The site being down for a while: a 5xx or 429 number anywhere in the detail ("Cloudflare returned
+# 502", "got a 503 from Cloudflare", "error page 520"), a network error, or the plain words for it.
+# Explicit bot-check wording in the same detail wins over all of this (see site_outage), which is
+# what keeps "bot protection on job 512" and "Turnstile ... stuck for 500 seconds" listed.
 _OUTAGE = re.compile(
-    r"\b(?:http|status(?: code)?|error(?: code)?|response)\s*:?\s*(?:5\d\d|429)\b|"
-    r"\b5\d\d\s+(?:bad gateway|service unavailable|gateway time-?out|internal server error|server error|"
-    r"origin|web server)|"
-    r"\b(?:error\s*:?\s*52\d|52\d\s+error)\b|"
+    r"\b(?:5\d\d|429)\b|"
     r"\bERR_[A-Z_]*(?:TIMED_OUT|TIMEOUT|CONNECTION_[A-Z_]+|NAME_NOT_RESOLVED|EMPTY_RESPONSE)\b|"
     r"time[sd]?[- ]?out|try again (?:later|in \d+)|temporar(?:y|ily)|service unavailable|bad gateway|"
     r"server error|rate[- ]limit|too many requests",
