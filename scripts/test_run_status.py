@@ -48,7 +48,8 @@ from sqlalchemy.orm import Session  # noqa: E402
 
 import main as jobo_main  # noqa: E402
 from db.models import Base, JobModel, JobReplyModel  # noqa: E402
-from module4 import address_wall, application_caps, captcha_walls, google_forms, sent_park  # noqa: E402
+from module4 import email_apply  # noqa: E402
+from module4 import address_wall, application_caps, captcha_walls, google_forms, needs_you, sent_park  # noqa: E402
 from module4 import run_report as rr  # noqa: E402
 import db.database as database  # noqa: E402
 import jobo_setup.doctor as doctor  # noqa: E402
@@ -292,9 +293,9 @@ def section_latest() -> None:
     check("apply: applied / failed / may have been sent from the log counters",
           a.get("applied") == 1 and a.get("failed") == 2 and a.get("may_have_been_sent") == 1)
     check("apply: set aside counted from the rows, by reason",
-          a.get("set_aside") == {"may_have_been_sent": 1, "captcha_wall": 1, "needs_address": 1,
-                                 "needs_google_signin": 1, "app_cap": 1}, str(a.get("set_aside")))
-    check("apply line in plain words, 'parked (set aside)' wording", "Apply: 1 applied, 4 parked (set aside: " in txt
+          a.get("set_aside") == {"sent_check": 1, "captcha": 1, "question": 1, "signin": 2, "app_cap": 1},
+          str(a.get("set_aside")))
+    check("apply line in plain words, 'parked (set aside)' wording", "Apply: 1 applied, 5 parked (set aside: " in txt
           and "1 captcha wall" in txt and "), 2 failed" in txt and "1 may have been sent - check them" in txt
           and "1 dead listing" in txt and "set aside:" in txt and "HEALTH" not in txt, txt)
     check("no raw snake_case codes in the text", not re.search(r"\b[a-z]+_[a-z_]+\b", txt.replace("job_id", "")), txt)
@@ -329,12 +330,12 @@ def section_needs_you() -> None:
     rep = run(log_dir, db)
     rows = rep.runs[0].needs_you
     kinds = [(r["job_id"], r["kind"]) for r in rows]
-    check("signature rule used for the needs_g row is the real one",
+    check("the 'Continue with Google' stuck job (306) is a sign-in on the needs-you list, not a run-wide extra",
           rr.signature_for("stuck:The apply page only offers Continue with Google sign-in; no email route", "Wingtip")
-          == "signin:oauth_only")
-    check("parked and needs_g rows listed, most urgent first, wait-only cap and plain failures left out",
-          kinds == [(302, "may_have_been_sent"), (310, "may_have_been_sent"), (304, "needs_address"),
-                    (305, "needs_google_signin"), (303, "captcha_wall"), (306, "signin:oauth_only")], str(kinds))
+          == "signin:oauth_only" and not rep.runs[0].also_stuck)
+    check("needs-you rows come in list_needs order (question, captcha, signin, sent_check); wait-only cap and plain failures left out",
+          kinds == [(304, "question"), (303, "captcha"), (305, "signin"), (306, "signin"),
+                    (302, "sent_check"), (310, "sent_check")], str(kinds))
     by = {r["job_id"]: r for r in rows}
     check("each row has a reason", all(r["reason"] for r in rows))
     check("sent-park reason carries the detail", "ran out of usage" in by[302]["reason"])
@@ -344,6 +345,7 @@ def section_needs_you() -> None:
           and by[305]["link"] == "https://forms.example.com/f/abc123")
     check("a park from an earlier run is marked", by[310]["this_run"] is False and by[302]["this_run"] is True)
     txt = rs.render(rep)
+    check("an app cap is never listed as a need (it only waits)", 307 not in by)
     check("text shows reason + link and the earlier-run marker",
           "#302 Initech" in txt and "https://jobs.example.com/302" in txt and "[earlier run]" in txt, txt)
     clean = tmpdir()
@@ -354,6 +356,61 @@ def section_needs_you() -> None:
     logs = make_logs(clean)
     out = rs.render(run(logs, d2))
     check("nothing parked: 'Nothing needs you.' and no empty section", "Nothing needs you." in out and "Needs you now (" not in out)
+
+
+def section_one_definition() -> None:
+    print("\n== one definition: jobo status and jobo needs list the same jobs ==")
+    _root, log_dir, db = fixture()
+    engine = create_engine(f"sqlite:///{db}")
+    earlier = utc_of(datetime(2026, 12, 18, 9, 0))
+    stuck_dob = "stuck:Fabrikam portal requires Date of Birth, which is not in the candidate facts"
+    with Session(engine) as s:
+        question = needs_you.need_for_outcome("stuck", "Northwind form requires \"Preferred pronouns\", which is not in the candidate facts")
+        s.add_all([
+            # EARLIER runs' needs: the new marker, an old stuck text the list reads as a question, an old captcha
+            job(320, "Northwind", needs_you.status_for(question, "pronouns"), first_seen=earlier),
+            job(321, "Fabrikam", stuck_dob, first_seen=earlier),
+            job(322, "Contoso", "captcha_failed:An hCaptcha image challenge appeared on Submit", first_seen=earlier),
+            # not needs: a cool-down and an email draft only wait; a dropped job is not waiting
+            job(323, "Adatum", email_apply.draft_status("d-1", "jobs@example.com", "Application"), first_seen=earlier),
+            job(324, "Litware", stuck_dob, should_apply=False, first_seen=earlier),
+        ])
+        # a photo form stuck THIS run (run-report files it under needs_g): a cause, not a listed need
+        s.get(JobModel, 309).module4_last_status = "stuck:Woodgrove form requires a candidate photo upload, which is not in the candidate facts"
+        s.get(JobModel, 309).module4_outcome = "stuck"
+        s.commit()
+        listed = [j.id for j, _ in needs_you.list_needs(s)]
+    rep = run(log_dir, db)
+    st = rep.runs[0]
+    got = [r["job_id"] for r in st.needs_you]
+    check("jobo status's needs-you section is exactly needs_you.list_needs (same ids, same order)", got == listed, f"{got} vs {listed}")
+    check("jobs from EARLIER runs show, marked as such: needs_you: marker and legacy stuck/captcha_failed text",
+          {320, 321, 322} <= set(got) and all(not r["this_run"] for r in st.needs_you if r["job_id"] in (320, 321, 322)), str(got))
+    check("a dropped job and a cool-down are not needs", 324 not in got and 307 not in got)
+    check("the cool-down is still counted as waiting for this run, not as a need",
+          (st.apply or {}).get("set_aside", {}).get("app_cap") == 1)
+    check("a photo form stuck this run is shown OUTSIDE the needs-you section (a cause, not a need)",
+          [d["job_id"] for d in st.also_stuck] == [309] and 309 not in got, str(st.also_stuck))
+    txt = rs.render(rep)
+    head, _, rest = txt.partition("Needs you now (")
+    section = rest.split("\n\n")[0]
+    check("text: the extra is not inside the 'Needs you now' block", "#309" not in section and "#309" in txt
+          and "not on the needs-you list" in txt, txt)
+    check("text: an earlier run's need is in the block with its marker", "#320 Northwind" in section and "[earlier run]" in section, section)
+    # the CLI side: `jobo needs --json` over the same database
+    runner = CliRunner()
+    orig_session = jobo_main._needs_session
+    jobo_main._needs_session = lambda: Session(create_engine(f"sqlite:///{db}"))
+    try:
+        out = runner.invoke(jobo_main.cli, ["needs", "--json"])
+    finally:
+        jobo_main._needs_session = orig_session
+    needs_ids = [d["job_id"] for d in json.loads(out.output)]
+    check("`jobo needs --json` lists the same job ids, in the same order, as `jobo status`", out.exit_code == 0 and needs_ids == got,
+          f"{needs_ids} vs {got}")
+    engine.dispose()
+    for name in ("PARK_KINDS", "_parked_kind", "WAIT_ONLY", "_reason_for"):
+        check(f"no second needs-you predicate left in run_status ({name})", not hasattr(rs, name))
 
 
 def section_problems() -> None:
@@ -578,7 +635,7 @@ def section_selection() -> None:
     m_detail = re.search(r"(\d+) parked \(set aside.*?(\d+) may have been sent", detail)
     m_line = re.search(r"parked (\d+)\s+failed \d+\s+may-have-been-sent (\d+)", lines[0])
     check("--last counts parked and may-have-been-sent the same way as the detail view",
-          m_detail and m_line and m_detail.groups() == m_line.groups() == ("4", "1"),
+          m_detail and m_line and m_detail.groups() == m_line.groups() == ("5", "1"),
           f"{m_detail and m_detail.groups()} vs {m_line and m_line.groups()}")
     check("--last 99 is capped by what exists", len(run(log_dir, db, last=60).runs) == 2)
     rep = run(log_dir, db, last=2, now=datetime(2026, 12, 21, 23, 0))
@@ -1160,7 +1217,7 @@ def main() -> int:
         cleanup()
         return 0
     try:
-        for fn in (section_latest, section_replies, section_needs_you, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone, section_real_guards):
+        for fn in (section_latest, section_replies, section_needs_you, section_one_definition, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone, section_real_guards):
             try:
                 fn()
             except Exception as exc:  # a crash is a failure, not an early exit
