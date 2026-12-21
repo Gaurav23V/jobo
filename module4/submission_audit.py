@@ -42,9 +42,12 @@ _PASSWORD_KEY = re.compile(r"pass\s*word|passcode|\bpwd\b", re.I)
 REDACTED = "[redacted]"
 
 
-# Passwords this process fetched from Bitwarden or generated (tool_server.fill_password).
-# They live in memory only, for the life of the process, and make every scrubber below
-# (tool replies, the call log, the finish result, the event log the driver writes) redact them.
+# Passwords THIS PROCESS fetched from Bitwarden or generated (tool_server.fill_password). The set lives
+# only in the tool-server process: it makes the scrubbers below redact them in what that process
+# returns to the model (replies, page views, field listings), writes to its call log, state file and
+# finish result. The driver process never learns a password (the tool server does not send one back),
+# so its own scrub_passwords calls are a no-op for them: the guarantee there is that no password ever
+# reaches the driver, not that the driver scrubs one. Memory only, for the life of the process.
 _SECRETS: set[str] = set()
 
 
@@ -72,7 +75,9 @@ def _password_variants(pw: str) -> list[str]:
     import html
     from urllib.parse import quote, quote_plus
 
-    found = {pw, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
+    # the cleaned-up forms a page view or listing can show: quotes swapped, whitespace collapsed
+    squashed = re.sub(r"\s+", " ", pw).strip().replace('"', "'")
+    found = {pw, squashed, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
              json.dumps(pw)[1:-1], json.dumps(pw, ensure_ascii=False)[1:-1]}
     raw = pw.encode("utf-8", "replace")
     for enc in (base64.b64encode, base64.urlsafe_b64encode):

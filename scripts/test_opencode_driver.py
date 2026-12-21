@@ -1556,14 +1556,39 @@ def test_bitwarden_blocker_outcome():
     check("needs_you lists it as a sign-in need", need is not None and need.kind == needs_you.SIGNIN, str(need))
     check("the model's own words do not replace the fixed ones", "refused:" not in out.detail)
 
-    for label, result in (("captcha_failed", dict(model_says, status="captcha_failed", detail="a captcha")),
-                          ("closed", dict(model_says, status="closed", detail="posting closed")),
-                          ("email_apply", dict(model_says, status="email_apply", detail="mail", mailto="mailto:a@example.test")),
-                          ("a made-up status", dict(model_says, status="all good", detail="done")),
-                          ("stuck with a different reason", dict(model_says, detail="the form is broken"))):
+    for label, result in (("a made-up status", dict(model_says, status="all good", detail="done")),
+                          ("stuck with a different reason", dict(model_says, detail="the form is broken")),
+                          ("stuck, uppercase status", dict(model_says, status="STUCK"))):
         out = outcome(result, dict(STATE_OK, bitwarden_blocker=BLOCKER))
-        check(f"regardless of the model's finish ({label}): stuck, {expect[:30]}...",
+        check(f"model finish that is stuck ({label}): stuck, {expect[:30]}...",
               out.status == "stuck" and out.detail.startswith(expect), out.detail)
+
+    # Review finding: a blocker left in the state must not rewrite a verdict that is not a failure.
+    # (The tool server clears it when a later fill_password works, so it only ever means the LAST
+    # password attempt failed; it explains a job that got nowhere, not one that has a clear verdict.)
+    keep = {
+        "submitted": dict(FINISH_OK),
+        "closed": dict(model_says, status="closed", detail="posting closed"),
+        "already_applied": dict(model_says, status="already_applied", detail="the portal says applied"),
+        "blocked_employer": dict(model_says, status="blocked_employer", detail="goes to a blocked site"),
+        "captcha_failed": dict(model_says, status="captcha_failed", detail="a captcha"),
+        "captcha_wall": dict(model_says, status="captcha_wall", detail="hcaptcha on jobs.example.test"),
+        "paused_site": dict(model_says, status="paused_site", detail="site paused"),
+        "linkedin_signed_out": dict(model_says, status="linkedin_signed_out", detail="signed out"),
+        "email_apply": dict(model_says, status="email_apply", detail="mail", mailto="mailto:a@example.test"),
+    }
+    for label, result in keep.items():
+        plain = outcome(result, dict(STATE_OK))
+        out = outcome(result, dict(STATE_OK, bitwarden_blocker=BLOCKER))
+        check(f"a blocker does not rewrite a {label} verdict (same status and detail as without it)",
+              out.status == plain.status and out.detail == plain.detail
+              and "needs an account password" not in out.detail, f"{out.status}: {out.detail} / {plain.status}")
+        check(f"... {label}: the verdict is the model's own", plain.status == label or label == "captcha_wall",
+              plain.status)
+    out = outcome(dict(keep["closed"]), dict(STATE_OK, bitwarden_blocker=BLOCKER))
+    check("the reviewer's case: finish 'closed' with a blocker stays closed and is not a needs-you sign-in",
+          out.status == "closed" and needs_you.need_for_outcome(out.status, out.detail, "https://x.example/job") is None,
+          f"{out.status}: {out.detail}")
 
     out = outcome(dict(FINISH_OK), dict(STATE_OK, bitwarden_blocker=BLOCKER))
     check("a submitted job stays submitted (the application went through)", out.status == "submitted", str(out))
@@ -1572,6 +1597,11 @@ def test_bitwarden_blocker_outcome():
           out.status == "stuck" and out.detail.startswith(expect), out.detail)
     out = outcome(None, dict(STATE_OK, bitwarden_blocker=BLOCKER), error_type=od.QUOTA_ERROR)
     check("... also after a model error", out.status == "stuck" and out.detail.startswith(expect), out.detail)
+    for ended in ("step_budget", "deadline"):
+        rep = od.RunReport(model=PRIMARY, result=None, state=dict(STATE_OK, bitwarden_blocker=BLOCKER), ended=ended)
+        out = od.outcome_from_report(rep, base_budget=50, timeout_sec=600)
+        check(f"... and when the run ended by {ended} (already a stuck outcome)",
+              out.status == "stuck" and out.detail.startswith(expect), out.detail)
 
     out = outcome(model_says, STATE_OK)
     check("without a blocker the model's own verdict stands", out.status == "stuck" and "refused: Bitwarden is locked" in out.detail
@@ -1597,6 +1627,88 @@ def test_bitwarden_blocker_outcome():
     out = run_job(spawner, job_id=88110)
     check("through run_apply_agent: stuck needs an account password (Bitwarden is locked)",
           out.status == "stuck" and out.detail.startswith(expect), out.detail)
+
+
+def _old(path, age=2 * 3600):
+    t = time.time() - age
+    os.utime(path, (t, t), follow_symlinks=False)
+
+
+def _fake_work_dir(root: Path, name: str, *, age: int) -> Path:
+    wd = root / name
+    (wd / "private").mkdir(parents=True)
+    (wd / "private" / "bw_session").write_text(SESSION_SENTINEL)
+    (wd / "cwd").mkdir()
+    (wd / "run1.state.json").write_text("{}")
+    if age:
+        _old(wd / "private" / "bw_session", age)
+        _old(wd / "private", age)
+        _old(wd, age)
+    return wd
+
+
+def test_stale_private_dirs():
+    print("\n[17] private session dirs of killed runs are removed at the start of the next job")
+    root = TMP / "stale_root"
+    root.mkdir()
+    old = _fake_work_dir(root, "jobo-opencode-1-old", age=2 * 3600)
+    fresh = _fake_work_dir(root, "jobo-opencode-2-fresh", age=0)
+    old_dir_new_private = _fake_work_dir(root, "jobo-opencode-3-live", age=2 * 3600)
+    os.utime(old_dir_new_private / "private")            # a run that wrote its key just now
+    # a dir with fresh activity (a retry writes new files in it) but an old private dir is a live run too
+    busy = _fake_work_dir(root, "jobo-opencode-7-busy", age=2 * 3600)
+    os.utime(busy)
+    not_ours = _fake_work_dir(root, "other-tool-old", age=2 * 3600)
+    # a work dir whose `private` is a symlink to a directory outside the work root
+    outside = TMP / "stale_outside_target"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep me")
+    linked = root / "jobo-opencode-4-linked"
+    linked.mkdir()
+    os.symlink(outside, linked / "private")
+    _old(linked, 2 * 3600)
+    _old(linked / "private", 2 * 3600)
+    # a symlinked WORK dir (the link target holds an old private dir)
+    (TMP / "stale_link_target_root").mkdir()
+    target_wd = _fake_work_dir(TMP / "stale_link_target_root", "real", age=2 * 3600)
+    os.symlink(target_wd, root / "jobo-opencode-5-symlinked-workdir")
+    # a symlink INSIDE private: the file it points at is not ours to delete
+    inside = _fake_work_dir(root, "jobo-opencode-6-inner-link", age=0)
+    (inside / "private" / "link").symlink_to(outside / "precious.txt")
+    _old(inside / "private" / "link", 2 * 3600)
+    _old(inside / "private", 2 * 3600)
+    _old(inside, 2 * 3600)
+
+    n = od.clean_stale_private_dirs(root)
+    check("the old work dir's private dir (with the session file) is gone", not (old / "private").exists())
+    check("... the rest of that work dir is left alone", (old / "cwd").is_dir() and (old / "run1.state.json").is_file())
+    check("a fresh work dir keeps its session file", (fresh / "private" / "bw_session").read_text() == SESSION_SENTINEL)
+    check("an old work dir whose private dir is fresh (a live run) is kept",
+          (old_dir_new_private / "private" / "bw_session").exists())
+    check("an old private dir in a work dir with fresh activity (a live retry) is kept", (busy / "private" / "bw_session").exists())
+    check("a dir without the jobo-opencode- prefix is never touched", (not_ours / "private" / "bw_session").exists())
+    check("a symlink named private is removed as a link, its target survives",
+          not os.path.lexists(linked / "private") and (outside / "precious.txt").read_text() == "keep me")
+    check("a symlinked work dir is not followed",
+          (target_wd / "private" / "bw_session").exists() and os.path.islink(root / "jobo-opencode-5-symlinked-workdir"))
+    check("a symlink inside private is not followed when private is removed",
+          not (inside / "private").exists() and (outside / "precious.txt").read_text() == "keep me")
+    check("the count is the private dirs removed (old, linked, inner-link)", n == 3, str(n))
+    check("a second pass finds nothing more", od.clean_stale_private_dirs(root) == 0)
+    check("a missing root is fine", od.clean_stale_private_dirs(root / "no-such-dir") == 0)
+    check("the age limit is a parameter: with a huge one nothing is removed",
+          od.clean_stale_private_dirs(root, max_age_sec=10 ** 9) == 0)
+
+    # the job start does it, in the temp dir the work dirs are made in
+    left = _fake_work_dir(root, "jobo-opencode-88200-left-by-a-kill", age=3 * 3600)
+    lines = fixture("normal")
+    spawner = SessionSpawner({"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines)})
+    with patch.object(tempfile, "tempdir", str(root)), \
+            patch.dict(os.environ, {"BW_SESSION": SESSION_SENTINEL, "JOBO_BW_SESSION_FILE": str(TMP / "absent")}):
+        out = run_job(spawner, job_id=88201)
+    check("a job start removes a killed run's session file and still runs", out.status == "submitted"
+          and not (left / "private").exists() and (fresh / "private" / "bw_session").exists(), str(out))
+    check("... and its own work dir is gone afterwards", not list(root.glob("jobo-opencode-88201-*")))
 
 
 def test_harness_counts_these_suites():
@@ -1690,7 +1802,7 @@ def main() -> int:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget, test_budgets,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
                    test_runner_switch, test_model_in_audit_record, test_preflight, test_resume_evidence_across_processes, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
-                   test_vault_isolation, test_bitwarden_blocker_outcome, test_harness_counts_these_suites, test_fake_provider_events):
+                   test_vault_isolation, test_bitwarden_blocker_outcome, test_stale_private_dirs, test_harness_counts_these_suites, test_fake_provider_events):
             fn()
     finally:
         agent_driver._JOB = agent_driver._JobContext()

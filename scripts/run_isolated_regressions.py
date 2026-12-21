@@ -298,6 +298,56 @@ def production_fingerprint() -> dict:
     return {'pids_starttime': procs, 'listening_sockets': sorted(listeners)}
 
 
+# What the Bitwarden suites (test_bitwarden_client, test_bitwarden_import, test_bitwarden_passwords) start. The real `bw`
+# is never in this list: only the stub script, the suites' own throwaway look-alike scripts, binaries that do not exist,
+# and `main.py passwords ...` (a child process the runner's audit hook does not follow).
+BW_LOOKALIKE_SCRIPTS = ('leaky_bw', 'garbage_bw', 'not-executable-bw')  # written by test_bitwarden_client under TMPDIR
+BW_MISSING_NAMES = ('bw', 'no-such-bw')  # absolute paths that must not exist: "bw is not installed" cases
+MAIN_PASSWORDS_ARGS = (('passwords', '--help'), ('passwords', 'import'), ('passwords', 'import', '--yes'),
+                       ('passwords', 'import', '--help'))
+
+
+def bitwarden_stub_command_ok(executable, argv, repo: Path, python, root: Path) -> bool:
+    """True only for the subprocesses the Bitwarden suites need (pure: reads the file system, starts nothing).
+
+    * the stub `scripts/fake_bw.py` itself (its shebang makes the executable the script path);
+    * `python main.py passwords import [--yes]` / `passwords --help` / `passwords import --help`, nothing else of main.py;
+    * the look-alike scripts BW_LOOKALIKE_SCRIPTS, only as regular files below the suite root;
+    * a path named like BW_MISSING_NAMES that does not exist, under /nonexistent/ or below the suite root (nothing can run;
+      the suite expects the OSError). A missing /opt/homebrew/bin/bw is still refused: the rule must not depend on
+      whether the real bw happens to be installed on the machine running the suites.
+    Never the real bw (`/opt/homebrew/bin/bw`), a bare `bw` looked up on PATH, other main.py commands, other scripts."""
+    raw = os.fsdecode(executable)
+    args = [os.fsdecode(a) for a in argv]
+    exe = Path(raw).resolve()
+    if exe == (repo / 'scripts' / 'fake_bw.py').resolve():
+        return True
+    if exe == Path(python).resolve() and len(args) >= 2 and Path(args[1]).resolve() == (repo / 'main.py').resolve():
+        return tuple(args[2:]) in MAIN_PASSWORDS_ARGS
+    if exe.name in BW_LOOKALIKE_SCRIPTS and exe.is_file() and beneath(exe, root):
+        return True
+    if Path(raw).name in BW_MISSING_NAMES and not os.path.lexists(raw) and (
+            Path(raw).parts[:2] == (os.sep, 'nonexistent') or (os.path.isabs(raw) and beneath(raw, root))):
+        return True
+    return False
+
+
+def suite_exit_status(stop: SystemExit) -> int:
+    """The process exit status a SystemExit stands for (None -> 0, a number -> itself, anything else -> 1)."""
+    code = stop.code
+    return 0 if code is None else code if isinstance(code, int) else 1
+
+
+def load_suite(spec, module) -> None:
+    """Run a suite file. A script-style suite does its checks at import and ends with sys.exit(...): that is its
+    verdict, not a crash. Give it a `main` that returns the same status so the caller treats it like any other."""
+    try:
+        spec.loader.exec_module(module)
+    except SystemExit as stop:
+        status = suite_exit_status(stop)
+        module.main = lambda: status
+
+
 class Guards:
     def __init__(self, root: Path, port: int, launcher: Path):
         self.root, self.port, self.launcher = root, port, launcher
@@ -342,12 +392,8 @@ class Guards:
             driver = Path(argv[1]).resolve()
             if driver.name == 'cli.js' and 'playwright/driver/package' in str(driver):
                 return
-        # The stub Bitwarden CLI, run by the Bitwarden suites against a throwaway vault, and `main.py passwords
-        # import` (test_bitwarden_import). The real `bw` is never allowed: only this one script is.
-        if exe == (REPO / 'scripts' / 'fake_bw.py').resolve():
-            return
-        if exe == Path(sys.executable).resolve() and argv[1:2] and Path(argv[1]).resolve() == REPO / 'main.py' \
-                and argv[2:4] == ['passwords', 'import']:
+        # The stub Bitwarden CLI and friends (see bitwarden_stub_command_ok); the real `bw` is never allowed.
+        if bitwarden_stub_command_ok(executable, argv, REPO, sys.executable, self.root):
             return
         browser = exe == self.launcher.resolve() or exe.name in {
             'chromium', 'chromium-browser', 'chrome', 'chrome-headless-shell',
@@ -463,7 +509,7 @@ def child(name: str, root: Path, port: int) -> int:
             assert spec and spec.loader
             module = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = module
-            spec.loader.exec_module(module)
+            load_suite(spec, module)
             if name in LEGACY_BROWSER:
                 for attr in ('CDP', 'CDP_URL'):
                     if hasattr(module, attr):
@@ -741,6 +787,98 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(kill_owned_browsers(root, 0, root / 'profile'), [101, 102])
             self.assertEqual(send.call_args_list[0].args, (101, 'owned', signal.SIGSTOP))
             self.assertEqual({c.args[:2] for c in send.call_args_list}, {(101, 'owned'), (102, 'child')})
+
+    def test_bitwarden_stub_commands_allowed_and_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'suite'
+            (root / 'tmp').mkdir(parents=True)
+            repo, py = REPO, sys.executable
+            main_py, stub = str(repo / 'main.py'), str(repo / 'scripts' / 'fake_bw.py')
+
+            def ok(executable, argv):
+                return bitwarden_stub_command_ok(executable, argv, repo, py, root)
+
+            # allowed: the stub (called by path, shebang makes it the executable), the three main.py forms
+            self.assertTrue(ok(stub, [stub, '--nointeraction', 'status']))
+            self.assertTrue(ok(py, [py, main_py, 'passwords', 'import']))
+            self.assertTrue(ok(py, [py, main_py, 'passwords', 'import', '--yes']))
+            self.assertTrue(ok(py, [py, main_py, 'passwords', '--help']))
+            self.assertTrue(ok(py, [py, main_py, 'passwords', 'import', '--help']))
+            # refused: the real bw however it is spelled, other main.py commands, other scripts, other flags
+            self.assertFalse(ok('/opt/homebrew/bin/bw', ['/opt/homebrew/bin/bw', 'status']))
+            self.assertFalse(ok('/usr/local/bin/bw', ['/usr/local/bin/bw', 'list', 'items']))
+            self.assertFalse(ok('/nonexistent-but-real-looking/bin/bw', ['/x/bw']), 'only /nonexistent/ or the suite root')
+            self.assertFalse(ok('/home/user/.local/bin/bw', ['/home/user/.local/bin/bw']))
+            self.assertFalse(ok('bw', ['bw', 'status']))  # a bare name is looked up on PATH: never allowed
+            self.assertFalse(ok(py, [py, main_py, 'apply']))
+            self.assertFalse(ok(py, [py, main_py]))
+            self.assertFalse(ok(py, [py, main_py, 'passwords', 'export']))
+            self.assertFalse(ok(py, [py, main_py, 'passwords', 'import', '--yes', '--extra']))
+            self.assertFalse(ok(py, [py, main_py, 'passwords', 'import', '--yes', '&&', 'x']))
+            self.assertFalse(ok(py, [py, str(repo / 'other.py'), 'passwords', 'import']))
+            self.assertFalse(ok(py, [py, '-c', 'print(1)']))
+            self.assertFalse(ok(py, [py]))
+            self.assertFalse(ok(stub + '.bak', [stub + '.bak', 'status']))
+            self.assertFalse(ok('/bin/sh', ['/bin/sh', '-c', stub]))
+            # the suite's own look-alike scripts count only as real files below the suite root
+            for name in BW_LOOKALIKE_SCRIPTS:
+                script = root / 'tmp' / name
+                self.assertFalse(ok(str(script), [str(script), 'status']), 'not written yet: ' + name)
+                script.write_text('#!/bin/sh\n')
+                self.assertTrue(ok(str(script), [str(script), 'status']), name)
+            other = root / 'tmp' / 'opencode'
+            other.write_text('#!/bin/sh\n')
+            self.assertFalse(ok(str(other), [str(other), 'run']))
+            with tempfile.TemporaryDirectory() as outside:
+                elsewhere = Path(outside) / 'leaky_bw'
+                elsewhere.write_text('#!/bin/sh\n')
+                self.assertFalse(ok(str(elsewhere), [str(elsewhere)]), 'look-alike outside the suite root')
+            link = root / 'tmp' / 'garbage_bw'
+            link.unlink()
+            link.symlink_to('/bin/sh')  # resolves to /bin/sh, not a look-alike any more
+            self.assertFalse(ok(str(link), [str(link)]))
+            # "bw is not installed" cases: an absolute path that does not exist, named like a bw
+            self.assertTrue(ok('/nonexistent/dir/bw', ['/nonexistent/dir/bw', 'status']))
+            self.assertTrue(ok(str(root / 'tmp' / 'no-such-bw'), [str(root / 'tmp' / 'no-such-bw'), 'status']))
+            self.assertFalse(ok('/nonexistent/dir/opencode', ['/nonexistent/dir/opencode']))
+            self.assertFalse(ok(str(root / 'no-opencode'), [str(root / 'no-opencode')]))
+            before = os.getcwd()
+            os.chdir(root / 'tmp')  # a bare name is a PATH lookup, even when a file of that name could sit in the cwd
+            try:
+                self.assertFalse(ok('no-such-bw', ['no-such-bw', 'status']))
+                self.assertFalse(ok('bw', ['bw', 'status']))
+            finally:
+                os.chdir(before)
+            present = root / 'tmp' / 'bw'
+            present.write_text('#!/bin/sh\n')
+            self.assertFalse(ok(str(present), [str(present)]), 'an existing file named bw is not the stub')
+
+    def test_guards_apply_the_bitwarden_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guards = Guards(Path(tmp).resolve(), 40000, Path('/nonexistent/launcher'))
+            stub = str(REPO / 'scripts' / 'fake_bw.py')
+            guards.command(stub, [stub, 'status'])  # allowed: no exception
+            with self.assertRaises(IsolationError):
+                guards.command('/opt/homebrew/bin/bw', ['/opt/homebrew/bin/bw', 'status'])
+            with self.assertRaises(IsolationError):
+                guards.command(sys.executable, [sys.executable, str(REPO / 'main.py'), 'apply'])
+            self.assertEqual(len(guards.violations), 2)
+
+    def test_script_style_suite_exit_is_its_verdict(self):
+        self.assertEqual([suite_exit_status(SystemExit(c)) for c in (None, 0, 1, 3, 'boom')], [0, 0, 1, 3, 1])
+        with tempfile.TemporaryDirectory() as tmp:
+            def load(body: str):
+                path = Path(tmp) / 'suite.py'
+                path.write_text(body)
+                spec = importlib.util.spec_from_file_location('script_suite', path)
+                module = importlib.util.module_from_spec(spec)
+                load_suite(spec, module)
+                return module
+            self.assertEqual(load('import sys\nsys.exit(0)\n').main(), 0)
+            self.assertEqual(load('import sys\nsys.exit(1)\n').main(), 1)
+            self.assertEqual(load('def main():\n    return 4\n').main(), 4)
+            with self.assertRaises(RuntimeError):
+                load('raise RuntimeError("a real crash is still a crash")\n')
 
     def test_nonzero_emitted_checks(self):
         for text in ('', '0/0 passed', 'ALL CHECKS PASSED', 'HARNESS_TEST_COUNTS run=0'):

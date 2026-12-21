@@ -47,9 +47,11 @@ SECRET_KEYS = ("account_password", "account_password_env")
 BITWARDEN_NOTE = """\
     Job-site passwords live only in Bitwarden: jobo fetches and types them itself,
     and the apply agent never sees one. Nothing is asked or stored here.
-    One-time setup: install the Bitwarden CLI (bw), `bw login`, unlock it
-    (`bw unlock --raw > ~/.config/jobo/bw_session`, chmod 600), and create a login
-    item named "jobo job-site password". README: 'Job-site passwords (Bitwarden)'.
+    One-time setup: install the Bitwarden CLI (bw), `bw login`, then unlock it:
+    mkdir -p -m 700 ~/.config/jobo && (umask 077; bw unlock --raw > ~/.config/jobo/bw_session)
+    jobo only sees login items in the Bitwarden folder "jobo" (JOBO_BW_FOLDER):
+    create a login item named "jobo job-site password" there, and move any job-site
+    logins you want reused into that folder. README: 'Job-site passwords (Bitwarden)'.
     Old passwords in personal/secrets.json: `jobo passwords import` moves them."""
 
 

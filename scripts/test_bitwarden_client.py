@@ -10,6 +10,10 @@
   [6] writing: secrets only on stdin, item shape, password history, save failures
   [7] the cross-process lock (with a positive control: the stub does see overlap without it)
   [8] generate_password, child_session_file, child_environment, check_vault
+  [9] the jobo folder: items outside it are invisible and never editable, a missing folder is not
+      created by a read, the folder is created over stdin once, names match exactly
+  [10] archived items: hidden from lookups, found with archived=True, still folder-scoped
+  [11] the stub itself behaves like real bw 2026.11.2 (search rule, filters, password history)
 
 Offline: stub bw in a temp dir, no network, no browser, no model.
 """
@@ -30,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bw_test_support  # noqa: E402  (first: stub bw, tripwire on the real one)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bw_test_support import Vault, login_item  # noqa: E402
+from bw_test_support import JOBO_FOLDER_ID, Vault, login_item  # noqa: E402
 from module4 import bitwarden as bw  # noqa: E402
 
 PASSED = FAILED = 0
@@ -249,6 +253,8 @@ leaky.write_text(f"#!{sys.executable}\n"
                  "args = [a for a in sys.argv[1:] if a != '--nointeraction']\n"
                  "if args[:1] == ['status']:\n"
                  "    print(json.dumps({'status': 'unlocked'})); sys.exit(0)\n"
+                 "if args[:2] == ['list', 'folders']:\n"
+                 "    print(json.dumps([{'object': 'folder', 'id': 'folder-jobo', 'name': 'jobo'}])); sys.exit(0)\n"
                  f"sys.stdout.write('{{\"login\": {{\"password\": \"{SENTINEL}\"}}}}')\n"
                  f"sys.stderr.write('bad things {SENTINEL}')\n"
                  "sys.exit(1)\n")
@@ -338,7 +344,12 @@ adir = Path(vs5.tmp) / "a_directory"
 adir.mkdir(mode=0o700, exist_ok=True)
 check("a directory as session file -> UNSAFE_SESSION", reason(bw.Client(envf(adir)).status) == bw.UNSAFE_SESSION)
 
-repo_dir = Path(tempfile.mkdtemp(prefix="bwtest-", dir=bw.REPO))
+# "inside the repo" is decided against bw.REPO: point it at a fake repo under the suite's temp dir (the isolated
+# runner refuses writes into the real checkout, and a test should not write there anyway), then put it back.
+real_repo = bw.REPO
+repo_dir = (Path(vs5.tmp) / "fake-repo").resolve()
+repo_dir.mkdir(exist_ok=True)
+bw.REPO = repo_dir
 try:
     inrepo = repo_dir / "bw_session"
     inrepo.write_text(tok)
@@ -346,8 +357,7 @@ try:
     check("session file inside the repo -> UNSAFE_SESSION", reason(bw.Client(envf(inrepo)).status) == bw.UNSAFE_SESSION)
     check("check_vault says unsafe_session", bw.check_vault(envf(inrepo)).state == "unsafe_session")
 finally:
-    import shutil
-    shutil.rmtree(repo_dir, ignore_errors=True)
+    bw.REPO = real_repo
 
 check("env BW_SESSION beats the session file (wrong env key, right file -> locked)",
       bw.Client(vs5.env(extra={"BW_SESSION": "wrong", "JOBO_BW_SESSION_FILE": str(good)})).status() == "locked")
@@ -442,6 +452,21 @@ cw6.update_password("old1", NEW2)
 check("a further change stacks (newest first)",
       [h["password"] for h in vwr.item_named("old").get("passwordHistory") or []] == [NEW1, "OldPw-1"])
 check("update_password: secrets never in argv", not any(argv_leaks(vwr, s) for s in (NEW1, NEW2, "OldPw-1")))
+check("history: the old password was appended exactly once per change (3 edits, 2 changes)",
+      len(vwr.item_named("old")["passwordHistory"]) == 2)
+vh = vault_with([login_item("hist", "hist.example", "u", "P-0", item_id="h1")])
+ch = bw.Client(vh.env())
+for n in range(1, 8):
+    ch.update_password("h1", f"P-{n}")
+hist = [h["password"] for h in vh.item_named("hist")["passwordHistory"]]
+check("history: capped at five, newest first, oldest dropped", hist == ["P-6", "P-5", "P-4", "P-3", "P-2"])
+check("history: the current password is not in its own history", vh.item_named("hist")["login"]["password"] == "P-7"
+      and "P-7" not in hist)
+vh2 = vault_with([login_item("hist2", "hist2.example", "u", "Cur-1", item_id="h2",
+                             history=[{"lastUsedDate": "2025-01-01T00:00:00.000Z", "password": f"Old-{n}"} for n in range(5)])])
+bw.Client(vh2.env()).update_password("h2", "Cur-2")
+hist2 = [h["password"] for h in vh2.item_named("hist2")["passwordHistory"]]
+check("history: an item with five entries keeps five, the old password in front", hist2 == ["Cur-1", "Old-0", "Old-1", "Old-2", "Old-3"])
 edits = [e for e in vwr.argv_log() if "edit" in e["argv"]]
 check("edit payload came on stdin", len(edits) == 3 and all(e["stdin_bytes"] > 0 for e in edits))
 check("edit argv is only the id", edits[0]["argv"][-3:] == ["edit", "item", "old1"])
@@ -477,7 +502,7 @@ hammer(vc, 6)
 lines = vc.argv_log()
 check("lock: 6 parallel clients each ran their calls", len(lines) >= 6 * 4)
 check("lock: no stub invocation overlapped another", lines and not any(e["overlap"] for e in lines))
-check("lock: all six lookups completed", sum(1 for e in lines if "list" in e["argv"]) == 6)
+check("lock: all six lookups completed", sum(1 for e in lines if e["argv"][1:3] == ["list", "items"]) == 6)
 
 vc2 = vault_with([login_item("a", "a.example", "u", "pw")])
 vc2.update(sleep_sec=0.3)
@@ -575,6 +600,252 @@ try:
 except Exception:
     frozen = True
 check("check_vault returns a frozen value", frozen)
+
+# --- reasons -----------------------------------------------------------------------------
+check("NOT_INSTALLED text is 'Bitwarden CLI is not installed' (no parentheses)",
+      bw.NOT_INSTALLED == "Bitwarden CLI is not installed" and "(" not in bw.NOT_INSTALLED and ")" not in bw.NOT_INSTALLED)
+check("no reason contains parentheses (the stored needs-you status strips them)",
+      all("(" not in r and ")" not in r for r in bw.REASONS))
+check("ARCHIVED is a reason", bw.ARCHIVED in bw.REASONS and bw.ARCHIVED == "a matching Bitwarden item is archived")
+check("NO_STANDARD names the jobo folder", "jobo folder" in bw.NO_STANDARD)
+check("reasons are distinct", len(set(bw.REASONS)) == len(bw.REASONS))
+
+# --- [9] the jobo folder ----------------------------------------------------------------
+check("default folder name is jobo", bw.folder_name({}) == "jobo" and bw.DEFAULT_FOLDER == "jobo")
+check("JOBO_BW_FOLDER overrides the folder name", bw.folder_name({"JOBO_BW_FOLDER": " Applications "}) == "Applications")
+check("a blank JOBO_BW_FOLDER falls back to jobo", bw.folder_name({"JOBO_BW_FOLDER": "  "}) == "jobo")
+check("Client.folder is the folder name", bw.Client({}).folder == "jobo")
+
+OTHER = "folder-other"
+vf9 = vault_with([
+    login_item("inside", "scoped.example", "in@x.test", "pw-in", item_id="in1"),
+    login_item("outside", "scoped.example", "out@x.test", "pw-out", item_id="out1", folder_id=None),
+    login_item("elsewhere", "scoped.example", "else@x.test", "pw-else", item_id="else1", folder_id=OTHER),
+    login_item("only-out", "onlyout.example", "out@x.test", "pw-only-out", item_id="out2", folder_id=None),
+    login_item("only-else", "onlyelse.example", "out@x.test", "pw-only-else", item_id="else2", folder_id=OTHER),
+    login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-out", item_id="std-out", folder_id=None),
+], folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, {"object": "folder", "id": OTHER, "name": "other"}])
+c9 = bw.Client(vf9.env())
+check("folder: only the item in the jobo folder is returned for a host used outside too",
+      [x.item_id for x in c9.site_logins("scoped.example")] == ["in1"])
+check("folder: Login carries its folder id", c9.site_logins("scoped.example")[0].folder_id == JOBO_FOLDER_ID)
+check("folder: a login with no folder and the exact host is invisible", c9.site_logins("onlyout.example") == [])
+check("folder: a login in another folder and the exact host is invisible", c9.site_logins("onlyelse.example") == [])
+check("folder: find_site_login does not see items outside", c9.find_site_login("onlyout.example", "out@x.test") is None)
+check("folder: find_site_login does not become ambiguous because of outside items",
+      c9.find_site_login("scoped.example", "out@x.test").item_id == "in1")
+check("folder: the standard item outside the folder is not the standard item",
+      c9.standard_logins() == [] and reason(c9.standard_login) == bw.NO_STANDARD)
+log9 = [e["argv"] for e in vf9.argv_log() if e["argv"][1:3] == ["list", "items"]]
+check("folder: every items list is asked for the jobo folder id", log9 and all(a[a.index("--folderid") + 1] == JOBO_FOLDER_ID
+                                                                               for a in log9))
+check("folder: the folder is looked up by name", any(e["argv"][1:5] == ["list", "folders", "--search", "jobo"]
+                                                      for e in vf9.argv_log()))
+check("folder: nothing was created by the reads", not any("create" in e["argv"] for e in vf9.argv_log()))
+
+before9 = vf9.read()["items"]
+for victim in ("out1", "else1", "out2", "std-out", "missing-id"):
+    check(f"folder: update_password on {victim} (not in the folder) -> SAVE_FAILED",
+          reason(c9.update_password, victim, SENTINEL) == bw.SAVE_FAILED)
+check("folder: the vault items outside the folder are unchanged", vf9.read()["items"] == before9)
+check("folder: no `edit` ever reached bw for them", not any("edit" in e["argv"] for e in vf9.argv_log()))
+check("folder: the refused password was never in argv", not argv_leaks(vf9, SENTINEL))
+c9.update_password("in1", SENTINEL2)
+check("folder: an item in the folder is editable", vf9.items_in_folder("jobo")[0]["login"]["password"] == SENTINEL2)
+check("folder: items_in_folder lists only that folder", {i["id"] for i in vf9.items_in_folder("jobo")} == {"in1"})
+
+# the folder is missing: reads find nothing and create nothing
+vm = vault_with([login_item("outside", "missing.example", "u", "pw", item_id="m1", folder_id=None)], folder_exists=False)
+cm9 = bw.Client(vm.env())
+check("missing folder: vault has no folder", vm.folders() == [])
+check("missing folder: site_logins -> []", cm9.site_logins("missing.example") == [])
+check("missing folder: archived lookup -> []", cm9.site_logins("missing.example", archived=True) == [])
+check("missing folder: standard_logins -> []", cm9.standard_logins() == [] and cm9.standard_logins(archived=True) == [])
+check("missing folder: find_site_login -> None", cm9.find_site_login("missing.example", EMAIL) is None)
+check("missing folder: standard_login -> NO_STANDARD", reason(cm9.standard_login) == bw.NO_STANDARD)
+check("missing folder: check_vault -> no_standard_item", bw.check_vault(vm.env()).state == "no_standard_item")
+check("missing folder: update_password -> SAVE_FAILED", reason(cm9.update_password, "m1", "x-pw") == bw.SAVE_FAILED)
+check("missing folder: reading created no folder and no item",
+      vm.folders() == [] and len(vm.items()) == 1 and not any("create" in e["argv"] for e in vm.argv_log()))
+check("missing folder: no items list was even sent", not any(e["argv"][1:3] == ["list", "items"] for e in vm.argv_log()))
+check("missing folder: no edit was sent", not any("edit" in e["argv"] for e in vm.argv_log()))
+
+# first create_login creates the folder over stdin, then the item inside it
+cnew = bw.Client(vm.env())
+first = cnew.create_login("first.example", EMAIL, SENTINEL, "note")
+fl = vm.folders()
+check("create: the folder was created, named jobo", len(fl) == 1 and fl[0]["name"] == "jobo")
+check("create: the item is in the new folder", vm.item_named("first.example")["folderId"] == fl[0]["id"])
+all_log = vm.argv_log()
+fcreate = [e for e in all_log if e["argv"][1:3] == ["create", "folder"]]
+check("create: `bw create folder` ran once, payload on stdin, nothing after `folder` in argv",
+      len(fcreate) == 1 and fcreate[0]["argv"] == ["--nointeraction", "create", "folder"] and fcreate[0]["stdin_bytes"] > 0)
+check("create: the folder is created before the item",
+      [e["argv"][2] for e in all_log if e["argv"][1] == "create"] == ["folder", "item"])
+check("create: the new item is found afterwards in the folder",
+      [x.item_id for x in bw.Client(vm.env()).site_logins("first.example")] == [first])
+cnew.create_login("second.example", EMAIL, SENTINEL2)
+check("create: the same client reuses the folder (still one)", len(vm.folders()) == 1
+      and vm.item_named("second.example")["folderId"] == fl[0]["id"])
+bw.Client(vm.env()).create_login("third.example", EMAIL, SENTINEL2)
+check("create: a new client finds and reuses the folder (still one)", len(vm.folders()) == 1
+      and vm.item_named("third.example")["folderId"] == fl[0]["id"])
+check("create: exactly one folder create over the whole run",
+      sum(1 for e in vm.argv_log() if e["argv"][1:3] == ["create", "folder"]) == 1)
+check("create: the folder id is the stub's folder-NNN", fl[0]["id"] == "folder-001")
+check("create: secrets never in argv", not argv_leaks(vm, SENTINEL) and not argv_leaks(vm, SENTINEL2))
+sid9 = bw.Client(vm.env()).create_standard(SENTINEL)
+check("create_standard: the standard item is in the jobo folder",
+      vm.item_named(bw.DEFAULT_STANDARD_ITEM)["folderId"] == fl[0]["id"] and sid9 == vm.item_named(bw.DEFAULT_STANDARD_ITEM)["id"])
+check("create_standard: found by standard_login afterwards", bw.Client(vm.env()).standard_login().item_id == sid9)
+
+# create fails for the folder -> SAVE_FAILED and no item
+vm2 = vault_with([], folder_exists=False)
+vm2.update(fail_commands=["create"])
+check("folder create fails -> SAVE_FAILED", reason(bw.Client(vm2.env()).create_login, "x.example", "u", "pw") == bw.SAVE_FAILED)
+check("folder create fails: nothing stored", vm2.folders() == [] and vm2.items() == [])
+
+# a same-named folder in another case is not jobo's folder
+vcs = vault_with([login_item("upper", "case.example", "u", "pw-case", item_id="c1", folder_id="folder-up"),
+                  login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-case", item_id="c2", folder_id="folder-up")],
+                 folders=[{"object": "folder", "id": "folder-up", "name": "JOBO"},
+                          {"object": "folder", "id": "folder-part", "name": "jobo archive"},
+                          {"object": "folder", "id": "folder-part2", "name": "my jobo"}])
+ccs = bw.Client(vcs.env())
+check("case: the stub's folder search does find JOBO (so only the code can reject it)",
+      any(f["id"] == "folder-up" for f in json.loads(subprocess.run(
+          [str(bw_test_support.FAKE_BW), "list", "folders", "--search", "jobo"], env=vcs.env(), capture_output=True,
+          text=True).stdout)))
+check("case: folder_id() does not accept JOBO / 'jobo archive' / 'my jobo'", ccs.folder_id() == "")
+check("case: an item in the JOBO folder is invisible", ccs.site_logins("case.example") == [])
+check("case: the standard item in the JOBO folder is invisible", ccs.standard_logins() == [])
+cnew2 = bw.Client(vcs.env())
+cnew2.create_login("fresh-case.example", EMAIL, SENTINEL)
+names = [f["name"] for f in vcs.folders()]
+check("case: a separate folder jobo was created", names.count("jobo") == 1 and len(names) == 4)
+new_folder = next(f["id"] for f in vcs.folders() if f["name"] == "jobo")
+check("case: the new item is in it, not in JOBO", vcs.item_named("fresh-case.example")["folderId"] == new_folder
+      and new_folder != "folder-up")
+check("case: the JOBO item was not touched", vcs.item_named("upper")["login"]["password"] == "pw-case")
+
+# JOBO_BW_FOLDER
+vcu = vault_with([login_item("in-jobo", "custom.example", "u", "pw-jobo", item_id="k1")],
+                 folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}])
+ccu = bw.Client(vcu.env(extra={"JOBO_BW_FOLDER": "Applications"}))
+check("custom folder: the jobo folder is not scanned", ccu.folder == "Applications" and ccu.site_logins("custom.example") == [])
+ccu.create_login("made.example", EMAIL, SENTINEL)
+made = next(f for f in vcu.folders() if f["name"] == "Applications")
+check("custom folder: created with that name and the item is in it",
+      vcu.item_named("made.example")["folderId"] == made["id"] and len(vcu.folders()) == 2)
+check("custom folder: the new item is found by a custom-folder client, not by a default one",
+      [x.item_id for x in ccu.site_logins("made.example")] == ["item-002"]
+      and bw.Client(vcu.env()).site_logins("made.example") == [])
+
+# --- [10] archived items -----------------------------------------------------------------
+va = vault_with([
+    login_item("live", "live.example", "u", "pw-live", item_id="a-live"),
+    login_item("old", "arch.example", "u", "pw-arch", item_id="a-arch", archived=True),
+    login_item("old-out", "archout.example", "u", "pw-archout", item_id="a-out", archived=True, folder_id=None),
+    login_item("old-else", "archelse.example", "u", "pw-archelse", item_id="a-else", archived=True, folder_id=OTHER),
+    login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-arch", item_id="a-std", archived=True),
+], folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, {"object": "folder", "id": OTHER, "name": "other"}])
+ca = bw.Client(va.env())
+check("archived: a normal lookup does not return an archived item", ca.site_logins("arch.example") == [])
+check("archived: ... nor the archived standard item", ca.standard_logins() == [] and reason(ca.standard_login) == bw.NO_STANDARD)
+found_a = ca.site_logins("arch.example", archived=True)
+check("archived: archived=True returns it, flagged archived", [x.item_id for x in found_a] == ["a-arch"] and found_a[0].archived)
+check("archived: a live item is not archived", ca.site_logins("live.example")[0].archived is False)
+check("archived: archived=True does not return a live item", ca.site_logins("live.example", archived=True) == [])
+check("archived: archived=True is still scoped to the folder (no folder / other folder)",
+      ca.site_logins("archout.example", archived=True) == [] and ca.site_logins("archelse.example", archived=True) == [])
+check("archived: standard_logins(archived=True) finds the archived standard item in the folder",
+      [x.item_id for x in ca.standard_logins(archived=True)] == ["a-std"])
+check("archived: find_site_login ignores archived items", ca.find_site_login("arch.example", EMAIL) is None)
+list_calls = [e["argv"] for e in va.argv_log() if e["argv"][1:3] == ["list", "items"]]
+arch_calls = [a for a in list_calls if "--archived" in a]
+norm_calls = [a for a in list_calls if "--archived" not in a]
+check("archived: the archived call is not combined with --folderid (bw would OR them)",
+      arch_calls and all("--folderid" not in a for a in arch_calls))
+check("archived: the normal call uses --folderid and no --archived", norm_calls and all("--folderid" in a for a in norm_calls))
+check("archived: every archived call still has a --search", all("--search" in a for a in arch_calls))
+
+# --- [11] the stub itself is like real bw -----------------------------------------------
+def stub(vault: Vault, *args: str, session: bool = True):
+    done = subprocess.run([str(bw_test_support.FAKE_BW), "--nointeraction", *args], env=vault.env(session=session),
+                          capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+
+
+def stub_ids(vault: Vault, *args: str) -> list[str]:
+    code, out, _ = stub(vault, "list", "items", *args)
+    return sorted(i["id"] for i in json.loads(out)) if code == 0 else ["ERR"]
+
+
+vs11 = vault_with([
+    login_item("Alpha", "alpha.example", "Pat.User@x.test", "pw-1", item_id="s-alpha"),
+    login_item("beta", "beta.example", "u", "pw-2", item_id="s-beta", folder_id=None),
+    login_item("gamma", "gamma.example", "u", "pw-3", item_id="s-gamma", archived=True),
+    login_item("delta", "delta.example", "u", "pw-4", item_id="s-delta", archived=True, folder_id=None),
+    login_item("epsilon", "epsilon.example", "u", "pw-5", item_id="s-eps", folder_id=OTHER),
+], folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, {"object": "folder", "id": OTHER, "name": "other"}])
+d11 = vs11.read()
+byid = {i["id"]: i for i in d11["items"]}
+byid["s-alpha"]["login"]["uris"] = [{"match": 1, "uri": "https://alpha.example/careers/pathword?q=queryword"}]
+byid["s-alpha"]["notes"] = "Remember the NOTEWORD"
+d11["items"] = list(byid.values())
+vs11.write(d11)
+check("stub: a search matches the item name (case-insensitive)", stub_ids(vs11, "--search", "ALPHA") == ["s-alpha"])
+check("stub: a search matches the URI host", stub_ids(vs11, "--search", "alpha.example") == ["s-alpha"])
+check("stub: a search does NOT match the URI path", stub_ids(vs11, "--search", "pathword") == [])
+check("stub: a search does NOT match the URI query", stub_ids(vs11, "--search", "queryword") == [])
+check("stub: a search does NOT match the scheme", stub_ids(vs11, "--search", "https") == [])
+check("stub: a search matches the username (a login's subtitle)", stub_ids(vs11, "--search", "pat.user") == ["s-alpha"])
+check("stub: a search matches the notes", stub_ids(vs11, "--search", "noteword") == ["s-alpha"])
+check("stub: every term must match (AND)", stub_ids(vs11, "--search", "alpha nothing") == []
+      and stub_ids(vs11, "--search", "alpha pat.user") == ["s-alpha"])
+check("stub: an empty search lists all non-archived items", stub_ids(vs11, "--search", "") == ["s-alpha", "s-beta", "s-eps"])
+check("stub: a normal list hides archived items", "s-gamma" not in stub_ids(vs11) and "s-delta" not in stub_ids(vs11))
+check("stub: --archived shows only archived items", stub_ids(vs11, "--archived") == ["s-delta", "s-gamma"])
+check("stub: --archived + --search narrows", stub_ids(vs11, "--archived", "--search", "gamma") == ["s-gamma"])
+check("stub: --folderid filters by folder", stub_ids(vs11, "--folderid", JOBO_FOLDER_ID) == ["s-alpha"])
+check("stub: --folderid null is the items without a folder", stub_ids(vs11, "--folderid", "null") == ["s-beta"])
+check("stub: --search AND --folderid", stub_ids(vs11, "--search", "beta", "--folderid", JOBO_FOLDER_ID) == []
+      and stub_ids(vs11, "--search", "alpha", "--folderid", JOBO_FOLDER_ID) == ["s-alpha"])
+check("stub: --archived with --folderid is a union of the two filters (bw ORs filters)",
+      stub_ids(vs11, "--archived", "--folderid", JOBO_FOLDER_ID) == ["s-alpha", "s-delta", "s-gamma"])
+check("stub: get item returns an archived item", json.loads(stub(vs11, "get", "item", "s-gamma")[1])["id"] == "s-gamma")
+code_nf, _, err_nf = stub(vs11, "get", "item", "s-none")
+check("stub: get item of an unknown id fails", code_nf == 1 and "Not found" in err_nf)
+folders_out = json.loads(stub(vs11, "list", "folders")[1])
+check("stub: list folders includes real bw's 'No Folder' entry", any(f["name"] == "No Folder" and f["id"] is None for f in folders_out)
+      and {f["name"] for f in folders_out} >= {"jobo", "other"})
+check("stub: list folders --search is a case-insensitive contains",
+      [f["name"] for f in json.loads(stub(vs11, "list", "folders", "--search", "JOB")[1])] == ["jobo"])
+check("stub: locked vault -> list folders fails", stub(vault_with([], state="locked"), "list", "folders")[0] == 1)
+check("stub: no session -> list items fails", stub(vs11, "list", "items", session=False)[0] == 1)
+
+# edit item: history is the stub's own, whatever is sent
+forged = {"object": "item", "type": 1, "name": "Alpha", "folderId": JOBO_FOLDER_ID,
+          "login": {"username": "u", "password": "pw-new", "uris": []},
+          "passwordHistory": [{"lastUsedDate": "2000-01-01T00:00:00.000Z", "password": "FORGED"}]}
+payload = base64.b64encode(json.dumps(forged).encode()).decode()
+code_e, out_e, _ = stub(vs11, "edit", "item", "s-alpha", payload)
+hist_e = json.loads(out_e).get("passwordHistory") or []
+check("stub edit: a sent passwordHistory is ignored, the old password is appended instead",
+      code_e == 0 and [h["password"] for h in hist_e] == ["pw-1"] and "FORGED" not in out_e)
+forged["login"]["password"] = "pw-newer"
+hist_e = json.loads(stub(vs11, "edit", "item", "s-alpha", base64.b64encode(json.dumps(forged).encode()).decode())[1])["passwordHistory"]
+check("stub edit: a second change gives two entries, newest first", [h["password"] for h in hist_e] == ["pw-new", "pw-1"])
+forged["login"]["password"] = "pw-newer"
+hist_e = json.loads(stub(vs11, "edit", "item", "s-alpha", base64.b64encode(json.dumps(forged).encode()).decode())[1])["passwordHistory"]
+check("stub edit: an unchanged password adds nothing", [h["password"] for h in hist_e] == ["pw-new", "pw-1"])
+forged_create = dict(forged, passwordHistory=[{"lastUsedDate": "2000-01-01T00:00:00.000Z", "password": "FORGED"}])
+forged_create.pop("id", None)
+out_c = stub(vs11, "create", "item", base64.b64encode(json.dumps(forged_create).encode()).decode())[1]
+check("stub create: a sent passwordHistory is ignored", "FORGED" not in out_c and "passwordHistory" not in json.loads(out_c))
+check("stub create folder: stdin payload, folder-NNN id", json.loads(subprocess.run(
+    [str(bw_test_support.FAKE_BW), "create", "folder"], env=vs11.env(), input=base64.b64encode(b'{"name": "x"}').decode(),
+    capture_output=True, text=True).stdout)["id"] == "folder-001")
 
 bw_test_support.cleanup()
 print(f"{PASSED}/{PASSED + FAILED} passed")

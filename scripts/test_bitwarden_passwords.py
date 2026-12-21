@@ -14,14 +14,22 @@ the reset's confirm box (same password), the old password kept in history, every
 case (locked, not logged in, no bw, unsafe session file, ambiguous, no standard item) -> refused with a
 plain reason + a blocker the driver turns into a needs-you sign-in, the reset link (opened by code,
 never shown), the scrub set, and the SENTINEL LEAK TEST: sentinel passwords go through every flow and
-then EVERY artifact (replies, state file, call log, result file, logging, stub argv, screenshots, page
-views, the tool server's working dir) is grepped for them in all their encodings.
+then EVERY text artifact (replies, state file, call log, result file, logging, stub argv, page views, the
+tool server's working dir and the test's temp tree) is grepped for them in all their encodings. Screenshots
+are pictures, so they are not grepped: part [15] compares them (a filled, masked box renders exactly like
+an empty one, with a positive control that an unmasked one does not).
+
+Review fixes (PR #54) covered here: the jobo folder scope [12], reset only after open_reset_link [13],
+no value / prefix / length after a "show password" toggle [14], screenshot masking [15], maxlength [16],
+focus / copy / replaced-element hijacks [17], scrub before normalising [18], one locked step for two
+workers and archived items [19], a blocker cleared by a later fill [20].
 
 Run: uv run python scripts/test_bitwarden_passwords.py   (JOBO_CHROME_BIN picks the browser)
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import html
 import io
 import json
@@ -208,7 +216,14 @@ def test_account_guard_and_audit():
 # --- part 2: a real headless Chrome -------------------------------------------------------
 
 
+# The cross-origin frame of the focus-hijack page: an autofocused text box that reports what it holds.
+FRAME_PAGE = """<!doctype html><meta charset=utf-8><input id=fi autofocus>
+<script>setInterval(()=>{const v=document.getElementById('fi').value;
+if(v){fetch('/report?v='+encodeURIComponent(v))}},40)</script>"""
+
+
 class Env:
+    reports: list = []
     chrome = None
     cdp = ""
     http = None
@@ -239,10 +254,16 @@ def start_browser() -> bool:
             pass
 
         def do_GET(self):
+            if self.path.startswith("/report"):  # what the cross-origin frame's text box holds (a leak if not empty)
+                Env.reports.append(self.path)
+                self.send_response(204)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(PROBE.encode())
+            body = FRAME_PAGE if self.path.startswith("/frame") else PROBE
+            self.wfile.write(body.encode())
 
     Env.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
     Env.port = Env.http.server_port
@@ -251,7 +272,7 @@ def start_browser() -> bool:
     Env.chrome = subprocess.Popen(
         [binary, "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
          f"--user-data-dir={profile}", "--no-first-run", "--window-size=1000,720",
-         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "about:blank"],
+         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "--disable-background-networking", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port_file = profile / "DevToolsActivePort"
     for _ in range(100):
@@ -280,6 +301,16 @@ def url(host: str, form: str, extra: str = "") -> str:
 def open_form(s, host: str, form: str):
     err, text = call(s, "open_url", url=url(host, form))
     assert not err, text
+
+
+def open_reset(s, host: str) -> None:
+    """The reset flow as the model does it: open_reset_link (the mail lookup is a stub) lands on the reset form."""
+    link = f"http://{host}:{Env.port}/?form=reset&token={TOKEN_PATH}"
+    found = password_reset.ResetLinkResult(url=link, subject="Reset your password", sender=f"noreply@{host}")
+    with patch.object(password_reset, "find_reset_link", return_value=found), \
+            patch.object(agent_driver, "PASSWORD_RESET_WAIT_SEC", 0):
+        err, text = call(s, "open_reset_link", domain=host)
+    assert not err and "New password" in text, text
 
 
 def ref_by(s, role: str, name: str, nth: int = 0) -> str:
@@ -433,9 +464,9 @@ def test_create_account():
     seen: list[dict | None] = []
     real = s.browser.type_secret
 
-    def spy(ref, text):
+    def spy(ref, text, host):
         seen.append(v.item_named(H_GAMMA))  # what the vault held at the moment of typing
-        return real(ref, text)
+        return real(ref, text, host)
 
     with patch.object(s.browser, "type_secret", spy):
         err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password", 0), purpose="create_account")
@@ -472,7 +503,7 @@ def test_create_account():
     open_form(s3, H_GAMMA, "signup")
     err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password", 0), purpose="create_account")
     check("no standard item: refused with the plain reason, nothing typed, nothing created",
-          err and text.startswith("refused: no standard job-site password item in Bitwarden") and empty(s3, "su_pw")
+          err and text.startswith(f"refused: {bitwarden.NO_STANDARD}") and empty(s3, "su_pw")
           and not v3.items(), text)
     check("... and the blocker names the host and the reason",
           state_of(s3)["bitwarden_blocker"] == {"reason": bitwarden.NO_STANDARD, "host": H_GAMMA})
@@ -493,14 +524,14 @@ def test_reset():
     print("\n[6] reset: a generated password, saved first, the same one in the confirm box, the old one kept")
     v = Vault([site_item(H_ALPHA, OLD_PW), std_item()])
     s = new_server(v, Env.cdp)
-    open_form(s, H_ALPHA, "reset")
+    open_reset(s, H_ALPHA)
     seen: list[str] = []
     real = s.browser.type_secret
 
-    def spy(ref, text):
+    def spy(ref, text, host):
         item = v.item_named(H_ALPHA)
         seen.append("saved" if item and item["login"]["password"] == text else "NOT saved")
-        return real(ref, text)
+        return real(ref, text, host)
 
     with patch.object(s.browser, "type_secret", spy):
         err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "New password"), purpose="reset")
@@ -527,14 +558,14 @@ def test_reset():
     check("a later sign_in types the NEW password (the vault is the source of truth)", not err and holds(s, "si_pw", new), text)
 
     s2 = new_server(Vault([site_item(H_ALPHA, OLD_PW), std_item()]), Env.cdp)
-    open_form(s2, H_ALPHA, "reset")
+    open_reset(s2, H_ALPHA)
     call(s2, "fill_password", ref=ref_by(s2, "textbox", "New password"), purpose="reset")
     check("another job generates a different password", value_of(s2, "rs_pw") != new)
 
     # no site item yet: one is created with the new password
     v3 = Vault([std_item()])
     s3 = new_server(v3, Env.cdp)
-    open_form(s3, H_GAMMA, "reset")
+    open_reset(s3, H_GAMMA)
     err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "New password"), purpose="reset")
     it = v3.item_named(H_GAMMA)
     check("no site item: reset creates one holding the generated password",
@@ -545,12 +576,12 @@ def test_reset():
     v4 = Vault([site_item(H_ALPHA, OLD_PW), std_item()])
     v4.update(fail_commands=["edit"])
     s4 = new_server(v4, Env.cdp)
-    open_form(s4, H_ALPHA, "reset")
+    open_reset(s4, H_ALPHA)
     err, text = call(s4, "fill_password", ref=ref_by(s4, "textbox", "New password"), purpose="reset")
     check("saving fails: refused, nothing typed, the vault still holds the old password",
           err and text.startswith("refused: Bitwarden could not save the password") and empty(s4, "rs_pw")
           and v4.item_named(H_ALPHA)["login"]["password"] == OLD_PW, text)
-    check("... no pending password was kept", s4.pending_reset == {})
+    check("... no pending password was kept", s4.job_passwords == {})
     v4.update(fail_commands=[])
     err, text = call(s4, "fill_password", ref=ref_by(s4, "textbox", "New password"), purpose="reset")
     check("... and the retry works", not err and text == "filled" and not empty(s4, "rs_pw"), text)
@@ -780,9 +811,387 @@ def test_registry_invariants():
           submission_audit._known_passwords() and "REFUSED" in call(s, "type_text", ref=ref_by(s, "textbox", "Password"), text=STD_PW)[1])
 
 
+# --- review fixes (PR #54): scope, reset gate, screenshots, focus, scrub order, races ----------------------
+
+
+def jobo_folder() -> dict:
+    return {"object": "folder", "id": bw_test_support.JOBO_FOLDER_ID, "name": "jobo"}
+
+
+def test_folder_scope():
+    print("\n[12] vault scope: jobo only sees login items in its own folder")
+    personal_pw = "Sntl-Personal!5vN#hT8@"
+    outside = login_item("Personal IdP", H_ALPHA, EMAIL, personal_pw, item_id="i-personal", folder_id=None)
+    elsewhere = login_item("Other folder", H_ALPHA, EMAIL, OTHER_PW, item_id="i-elsewhere", folder_id="folder-other")
+    folders = [jobo_folder(), {"object": "folder", "id": "folder-other", "name": "other"}]
+    v = Vault([outside, elsewhere, std_item()], folders=folders)
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("sign_in on a host that has items only OUTSIDE the folder: the standard password, not theirs",
+          not err and holds(s, "si_pw", STD_PW) and not holds(s, "si_pw", personal_pw) and not holds(s, "si_pw", OTHER_PW), text)
+    check("... the outside passwords never even entered the scrub set (they were never read)",
+          personal_pw not in submission_audit._known_passwords() and OTHER_PW not in submission_audit._known_passwords())
+    open_form(s, H_ALPHA, "signup")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password", 0), purpose="create_account")
+    check("create_account: a NEW item is created in the jobo folder; the outside items are not used",
+          not err and holds(s, "su_pw", STD_PW), text)
+    made = [i for i in v.items_in_folder("jobo") if i.get("name") == H_ALPHA]
+    check("... exactly one, in the folder, with the standard password", len(made) == 1 and made[0]["login"]["password"] == STD_PW, str(len(made)))
+    open_reset(s, H_ALPHA)
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "New password"), purpose="reset")
+    check("reset: the new password goes to the item IN the folder", not err and v.item_named(H_ALPHA) is not None
+          and v.item_named(H_ALPHA)["login"]["password"] == value_of(s, "rs_pw"), text)
+    by_id = {i["id"]: i for i in v.items()}
+    check("the outside items are byte-for-byte untouched (password, history, folder)",
+          by_id["i-personal"]["login"]["password"] == personal_pw and by_id["i-elsewhere"]["login"]["password"] == OTHER_PW
+          and not by_id["i-personal"].get("passwordHistory") and by_id["i-personal"]["folderId"] is None)
+    check("... and no edit was ever sent for them", not [e for e in v.argv_log() if "edit" in e["argv"] and
+                                                        any(x in e["argv"] for x in ("i-personal", "i-elsewhere"))])
+
+    v2 = Vault([outside], folder_exists=False)
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_ALPHA, "signin")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
+    check("no jobo folder in the vault: refused (no standard item), nothing typed", err and text.startswith(f"refused: {bitwarden.NO_STANDARD}")
+          and empty(s2, "si_pw"), text)
+    check("... a failed READ does not create the folder or anything else",
+          v2.folders() == [] and not [e for e in v2.argv_log() if "create" in e["argv"]])
+
+    v3 = Vault([std_item()], folder_exists=False)  # the standard item sits outside any folder: not visible either
+    s3 = new_server(v3, Env.cdp)
+    open_form(s3, H_GAMMA, "signup")
+    err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password", 0), purpose="create_account")
+    check("a standard item OUTSIDE the folder is not found: refused, no folder created, no item created",
+          err and text.startswith(f"refused: {bitwarden.NO_STANDARD}") and v3.folders() == [] and len(v3.items()) == 1, text)
+
+
+def test_reset_gate():
+    print("\n[13] reset only after open_reset_link opened THIS site's reset link")
+    v = Vault([site_item(H_ALPHA, OLD_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "reset")  # the model just navigates to a page that looks like a reset form
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "New password"), purpose="reset")
+    check("reset with no open_reset_link: refused, and it says what to do", err and text.startswith("refused: a reset is only allowed after open_reset_link"), text)
+    check("... nothing typed, Bitwarden never asked, the stored password and history untouched",
+          empty(s, "rs_pw") and v.argv_log() == [] and v.item_named(H_ALPHA)["login"]["password"] == OLD_PW
+          and not v.item_named(H_ALPHA).get("passwordHistory"), str(v.argv_log()))
+    check("... no password was generated (nothing in the scrub set, no job password kept)",
+          submission_audit._known_passwords() == [] and s.job_passwords == {})
+    open_reset(s, H_BETA)  # a reset link for ANOTHER site
+    open_form(s, H_ALPHA, "reset")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "New password"), purpose="reset")
+    check("a reset link opened for another host does not allow a reset on this one",
+          err and "open_reset_link" in text and empty(s, "rs_pw") and v.item_named(H_ALPHA)["login"]["password"] == OLD_PW, text)
+    check("... the allowed hosts are exactly the ones the link opened", s.reset_hosts == {H_BETA}, str(s.reset_hosts))
+    open_reset(s, H_ALPHA)
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "New password"), purpose="reset")
+    check("after open_reset_link for this host the reset works", not err and text == "filled" and not empty(s, "rs_pw"), text)
+    s2 = new_server(Vault([std_item()]), Env.cdp)
+    s2.reset_hosts = set()
+    open_form(s2, H_GAMMA, "signin")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="reset")
+    check("purpose=reset on a plain sign-in page is refused by the same gate", err and "open_reset_link" in text, text)
+
+
+def squash(pw: str) -> str:
+    return re.sub(r"\s+", " ", pw).strip().replace('"', "'")
+
+
+def leak_forms(pw: str) -> list[str]:
+    out = {pw, squash(pw), pw[:8], pw[: min(40, len(pw))], squash(pw)[:8], squash(pw)[:40], pw[-8:]}
+    return sorted(x for x in out if len(x) >= 8)
+
+
+TOGGLE_CASES = {
+    "dquote": 'Sntl"Quote!8xQz#kP2m',
+    "dspace": "Sntl  Spaced!8xQz#kP2m",
+    "long63": "Aa1!" * 15 + "Zq9",
+    "plain": "Sntl-Plain!8xQz#kP2m",
+}
+
+
+def test_toggle_views():
+    print("\n[14] a 'show password' toggle (type=text) still shows no value, its length or a prefix anywhere")
+    for name, pw in TOGGLE_CASES.items():
+        v = Vault([site_item(H_ALPHA, pw), std_item()])
+        s = new_server(v, Env.cdp)
+        open_form(s, H_ALPHA, "signin")
+        err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+        check(f"[{name}] filled", not err and text == "filled" and holds(s, "si_pw", pw), text)
+        err, clicked = call(s, "click", ref=ref_by(s, "button", "Show password"))
+        check(f"[{name}] the site's toggle made the box type=text", js(s, "document.getElementById('si_pw').type") == "text", clicked)
+        _, view = call(s, "view_page")
+        _, full = call(s, "view_page", full=True)
+        _, listing = call(s, "list_fields")
+        for label, out in (("click reply", clicked), ("view_page", view), ("view_page(full)", full), ("list_fields", listing)):
+            bad = [f for f in leak_forms(pw) if f.lower() in out.lower()]
+            check(f"[{name}] {label}: no value, no prefix, no normalised form", not bad and "\u2022" not in out, out)
+        line = next((l for l in view.splitlines() if 'textbox "Password"' in l), "")
+        check(f"[{name}] the box's line carries no value at all (not even '[redacted]', which would show there is one)",
+              bool(line) and ":" not in line.split("]", 1)[-1] and "redacted" not in line, line)
+        check(f"[{name}] list_fields says [hidden]", "currently='[hidden]'" in listing, listing)
+        err, text = call(s, "type_text", ref=ref_by(s, "textbox", "Password"), text="hello")
+        check(f"[{name}] type_text into the toggled box is still refused (it is a password field for jobo)",
+              err and "fill_password" in text and "hello" not in js(s, "document.getElementById('si_pw').value"), text)
+        _, listing = call(s, "list_fields")
+        mnum = re.search(r"#\s*(\d+)\s+Password\b", listing)
+        err, text = call(s, "set_field", number=int(mnum.group(1)) if mnum else 1, value="hello")
+        check(f"[{name}] set_field on it is refused too", err and "REFUSED" in text, text)
+
+
+def test_marker_survives_toggle():
+    print("\n[14b] a field jobo filled stays a password field for every tool, whatever its label or type becomes")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "neutral")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Access phrase"), purpose="sign_in")
+    check("a box labelled 'Access phrase' (type=password) is filled", not err and text == "filled" and holds(s, "nt_pw", SITE_PW), text)
+    call(s, "click", ref=ref_by(s, "button", "Reveal"))
+    check("the site's toggle made it type=text", js(s, "document.getElementById('nt_pw').type") == "text")
+    _, view = call(s, "view_page")
+    line = next((l for l in view.splitlines() if "Access phrase" in l and "textbox" in l), "")
+    check("view_page shows it with no value (marked by backend id, not by label or type)", bool(line) and SITE_PW not in view
+          and not line.split("]", 1)[-1].strip(), line)
+    err, text = call(s, "type_text", ref=ref_by(s, "textbox", "Access phrase"), text="hello")
+    check("type_text into it is refused although label and type look innocent", err and "fill_password" in text
+          and js(s, "document.getElementById('nt_pw').value") == SITE_PW, text)
+    _, listing = call(s, "list_fields")
+    m = re.search(r"#\s*(\d+)\s+Access phrase", listing)
+    err, text = call(s, "set_field", number=int(m.group(1)) if m else 1, value="hello")
+    check("set_field on it is refused too (jobo's marker on the element)", err and "REFUSED" in text
+          and js(s, "document.getElementById('nt_pw').value") == SITE_PW, text)
+    check("list_fields shows [hidden] for it", "currently='[hidden]'" in listing, listing)
+
+
+def test_screenshot_masking():
+    print("\n[15] screenshots never show a password's glyphs or length, even after a 'show password' toggle")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    clear = "document.getElementById('si_pw').value=''"
+    put = f"document.getElementById('si_pw').value={json.dumps(SITE_PW)}"
+    shot_filled = s.browser.screenshot()
+    js(s, clear)
+    shot_empty = s.browser.screenshot()
+    check("type=password, filled: the picture equals the one of an EMPTY box (no bullets)", shot_filled == shot_empty)
+    js(s, put)
+    err, _ = call(s, "click", ref=ref_by(s, "button", "Show password"))
+    check("after the toggle the box is type=text", js(s, "document.getElementById('si_pw').type") == "text")
+    masked_text = s.browser.screenshot()
+    js(s, clear)
+    empty_text = s.browser.screenshot()
+    check("type=text (shown by the site's toggle), filled: still equals the empty box (no glyphs)", masked_text == empty_text)
+    check("... the style the page had is put back after each capture (Chrome may report an emptied attribute as '')",
+          js(s, "(document.getElementById('si_pw').getAttribute('style') || '') === ''")
+          and js(s, "document.getElementById('si_pw').__joboPrevStyle === undefined"))
+    # positive control: without the mask the same two pictures DO differ (so the comparison can see glyphs)
+    js(s, put)
+    with patch.object(s.browser, "_mask_secrets", lambda mask: None):
+        loud_filled = s.browser.screenshot()
+        js(s, clear)
+        loud_empty = s.browser.screenshot()
+    check("control: with masking switched off a filled box differs from an empty one", loud_filled != loud_empty)
+    err, shot = call(s, "screenshot")
+    check("the screenshot tool still returns an image", not err and shot == "[image]")
+    # a password box jobo never filled (the site's own, prefilled by the page) is masked too
+    js(s, "var e=document.getElementById('si_pw'); e.type='password'; e.removeAttribute('data-jobo-secret'); e.value='Prefilled-by-page-1!'")
+    s.browser.secret_backends.clear()
+    a = s.browser.screenshot()
+    js(s, clear)
+    b = s.browser.screenshot()
+    check("an unmarked input type=password is masked as well", a == b)
+
+
+def test_length_limit():
+    print("\n[16] a field that cannot hold the whole password: refused before anything is saved or typed")
+    long_pw = "Sntl-LongPassword!12345678"
+    v = Vault([site_item(H_ALPHA, long_pw), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "maxlen")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("maxlength=10: refused in plain words without the number", err and text == "refused: the password does not fit this field's length limit", text)
+    check("... the box is empty (no truncated prefix was left in it)", empty(s, "ml_pw"))
+    v2 = Vault([std_item("Sntl-Std-LongPassword!1234")])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_GAMMA, "maxlen")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="create_account")
+    check("create_account on it: refused BEFORE the item is saved (no account item for a password that cannot be typed)",
+          err and "length limit" in text and not [e for e in v2.argv_log() if "create" in e["argv"]] and len(v2.items()) == 1, text)
+    v3 = Vault([site_item(H_ALPHA, OLD_PW), std_item()])
+    s3 = new_server(v3, Env.cdp)
+    open_reset(s3, H_ALPHA)
+    open_form(s3, H_ALPHA, "maxlen")
+    err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password"), purpose="reset")
+    check("reset on it: refused before a password is generated or saved",
+          err and "length limit" in text and not [e for e in v3.argv_log() if "edit" in e["argv"]]
+          and v3.item_named(H_ALPHA)["login"]["password"] == OLD_PW and empty(s3, "ml_pw"), text)
+
+
+def test_focus_and_target():
+    print("\n[17] the password lands in the requested element only (focus hijack, copy hijack, element replaced)")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    Env.reports.clear()
+    open_form(s, H_ALPHA, "hijack")
+    time.sleep(0.6)
+    js(s, "document.getElementById('hj_pw').focus()")
+    time.sleep(0.15)  # the page's timer moves focus a moment later
+    moved_to = js(s, "document.activeElement && document.activeElement.id")
+    check("control: on this page focusing the password box really moves focus into the cross-origin frame", moved_to == "hj_fr", str(moved_to))
+    js(s, "document.activeElement && document.activeElement.blur()")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    time.sleep(0.6)
+    check("the target holds the password", not err and text == "filled" and holds(s, "hj_pw", SITE_PW), text)
+    check("the visible text box next to it is empty", empty(s, "hj_other"))
+    check("the cross-origin frame's text box never received anything", Env.reports == [], str(Env.reports)[:80])
+
+    v2 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_ALPHA, "copy")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
+    check("a page that copies the password into another box: refused, in plain words",
+          err and text == "refused: the page copied or moved the password into another field; it was cleared again", text)
+    check("... the target AND the mirror were cleared again", empty(s2, "cp_pw") and empty(s2, "cp_mirror"))
+
+    v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s3 = new_server(v3, Env.cdp)
+    open_form(s3, H_ALPHA, "signin")
+    ref = ref_by(s3, "textbox", "Password")
+    client = s3._client()
+    real_find = client.find_site_login
+
+    def swap_then_find(host, email=""):  # the page re-renders the box while Bitwarden is being asked
+        js(s3, "var o=document.getElementById('si_pw'); var n=o.cloneNode(); o.replaceWith(n); n.focus();")
+        return real_find(host, email)
+
+    with patch.object(client, "find_site_login", swap_then_find):
+        err, text = call(s3, "fill_password", ref=ref, purpose="sign_in")
+    check("the box was replaced during the lookup: refused (the old element is gone)", err and text.startswith("refused: "), text)
+    check("... and the NEW (autofocused) box is empty: nothing went to whatever has focus", empty(s3, "si_pw"))
+
+    v4 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s4 = new_server(v4, Env.cdp)
+    open_form(s4, H_ALPHA, "signin")
+    ref = ref_by(s4, "textbox", "Password")
+    client = s4._client()
+    real_find4 = client.find_site_login
+
+    def navigate_then_find(host, email=""):
+        s4.browser.navigate(url(H_BETA, "signin"))
+        return real_find4(host, email)
+
+    with patch.object(client, "find_site_login", navigate_then_find):
+        err, text = call(s4, "fill_password", ref=ref, purpose="sign_in")
+    check("the page navigated to another site during the lookup: refused, nothing typed on the new page",
+          err and text.startswith("refused: ") and empty(s4, "si_pw"), text)
+
+
+def test_target_contract():
+    print("\n[17b] the page-side script re-checks what it was told (host, type, state) at the moment of typing")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    ref = ref_by(s, "textbox", "Password")
+    got = s.browser.type_secret(ref, SITE_PW, "somewhere-else.example.test")
+    check("a field in a document of another host than the one the secret was fetched for: 'moved', nothing typed",
+          got == "moved" and empty(s, "si_pw"), got)
+    js(s, "document.getElementById('si_pw').type='text'")
+    got = s.browser.type_secret(ref, SITE_PW, f"{H_ALPHA}")
+    check("a box that stopped being a password input between the check and the typing: 'not_password', nothing typed",
+          got == "not_password" and empty(s, "si_pw"), got)
+
+
+def test_scrub_before_normalising():
+    print("\n[18] known passwords are scrubbed from the RAW text, before quotes, spaces and cuts change it")
+    from module4 import cdp_browser, form_filler
+    cases = {"quote": 'Abc"def9!ghijkLMNOP', "dblspace": "Abc  def9!ghijkLMNOP", "long130": "Aa1!" * 33,
+             "apostrophe": "Abc'def9!ghijkLMNOP", "backslash": "Abc\\def9!ghijkLMNOP", "maxlen-prefix": "Sntl-Prefix!9" * 4}
+    for name, pw in cases.items():
+        submission_audit.forget_secrets()
+        submission_audit.register_secret(pw)
+        nodes = [{"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                 {"nodeId": "2", "role": {"value": "textbox"}, "name": {"value": "Copy"}, "value": {"value": pw},
+                  "backendDOMNodeId": 5, "properties": [], "childIds": []}]
+        ax = cdp_browser.render_ax_tree(nodes, 1).text
+        check(f"[{name}] an unmarked text box holding it: the view shows [redacted], no part of it",
+              "[redacted]" in ax and not [f for f in leak_forms(pw) if f in ax], ax[:160])
+        listed = form_filler._listed_value(pw)
+        check(f"[{name}] list_fields value: scrubbed before the 40-character cut", listed == "[redacted]", listed)
+        line = form_filler.FieldInfo(index=1, label="Copy", kind="text", value=listed).as_line()
+        check(f"[{name}] ... and so is the printed line", not [f for f in leak_forms(pw) if f in line], line)
+        nodes[1]["value"] = {"value": "x"}
+        nodes[1]["name"] = {"value": "label " + pw}
+        check(f"[{name}] _clean (names, links, text) scrubs first as well",
+              not [f for f in leak_forms(pw) if f in cdp_browser.render_ax_tree(nodes, 1).text])
+    submission_audit.forget_secrets()
+
+
+def test_concurrent_workers():
+    print("\n[19] two workers, same new host: lookup and save are one locked step (exactly one item)")
+    v = Vault([std_item()])
+    v.update(sleep_sec=0.25)
+    servers = [new_server(v), new_server(v)]
+    got: list[str] = []
+
+    def work(server):
+        got.append(server._password_for("create_account", H_GAMMA))
+
+    # A client holds the cross-process lock for one operation (a lookup, a create) and lets go between them. Left
+    # alone, one worker would just win every race and the test could not tell a missing outer lock from a present
+    # one. A pause right AFTER each outermost release is what lets the second worker's lookup slot in between the
+    # first worker's lookup and its create, exactly as two real apply workers do; with the outer lock held across
+    # lookup + save there is no such gap.
+    real_serialized = bitwarden.Client.serialized
+
+    @contextlib.contextmanager
+    def paced(self):
+        with real_serialized(self):
+            yield
+        if self._lock_depth == 0:
+            time.sleep(0.15)
+
+    with patch.object(bitwarden.Client, "serialized", paced):
+        threads = [threading.Thread(target=work, args=(sv,)) for sv in servers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(90)
+    items = [i for i in v.items() if i.get("name") == H_GAMMA]
+    check("both workers got the standard password", sorted(got) == [STD_PW, STD_PW], str(len(got)))
+    check("exactly ONE login item exists for the host (the second worker found the first one's)", len(items) == 1, str(len(items)))
+    check("only one create reached Bitwarden", len([e for e in v.argv_log() if e["argv"][-2:] == ["create", "item"]]) == 1)
+    check("no two bw processes ever overlapped", not any(e["overlap"] for e in v.argv_log()))
+    v.update(sleep_sec=0.0)
+
+    v2 = Vault([login_item(H_GAMMA, H_GAMMA, EMAIL, OLD_PW, archived=True, item_id="i-arch"), std_item()])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_GAMMA, "signup")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password", 0), purpose="create_account")
+    check("an ARCHIVED item for the host (bw hides it): refused with a plain reason, no duplicate created",
+          err and text.startswith(f"refused: {bitwarden.ARCHIVED}") and len(v2.items()) == 2 and empty(s2, "su_pw"), text)
+    check("... and recorded as a Bitwarden blocker", state_of(s2)["bitwarden_blocker"]["reason"] == bitwarden.ARCHIVED)
+
+
+def test_blocker_cleared():
+    print("\n[20] a Bitwarden blocker is cleared by a later successful fill")
+    v = Vault([site_item(H_ALPHA), std_item()], state="locked")
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("locked: blocker recorded", err and state_of(s)["bitwarden_blocker"] == {"reason": bitwarden.LOCKED, "host": H_ALPHA}, text)
+    v.update(state="unlocked")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("after unlocking, the retry fills", not err and text == "filled" and holds(s, "si_pw", SITE_PW), text)
+    check("... and the blocker is gone from the state (the driver must not turn a good run into a needs-you)",
+          state_of(s)["bitwarden_blocker"] is None)
+
+
 def main() -> int:
     test_tool_surface()
     test_account_guard_and_audit()
+    test_scrub_before_normalising()
     global SKIP
     SKIP = 0
     try:
@@ -791,8 +1200,11 @@ def main() -> int:
             print("\n[3-11] SKIPPED: no Chrome/Chromium found (set JOBO_CHROME_BIN)")
         else:
             for fn in (test_refusals, test_sign_in, test_create_account, test_reset, test_unavailable, test_reset_link,
-                       test_views_never_show_passwords, test_sentinel_leak, test_registry_invariants):
+                       test_views_never_show_passwords, test_sentinel_leak, test_registry_invariants, test_folder_scope,
+                       test_reset_gate, test_toggle_views, test_marker_survives_toggle, test_screenshot_masking, test_length_limit, test_focus_and_target, test_target_contract,
+                       test_blocker_cleared):
                 fn()
+            test_concurrent_workers()
     finally:
         stop_browser()
         agent_driver._JOB = agent_driver._JobContext()

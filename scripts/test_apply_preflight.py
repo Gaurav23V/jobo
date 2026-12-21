@@ -334,7 +334,7 @@ def t6_dry_run_skips() -> None:
           not result.apply_unusable and any("browser startup failed" in d for d in result.details), str(result.details))
 
 
-def main_() -> int:
+def main() -> int:
     for t in (t1_runner_refuses, t2_worker_stops_the_run, t3_parallel_refuses, t4_cli_refuses,
               t5_healthy_passes, t6_dry_run_skips, t7_bitwarden_warns_only):
         t()
@@ -347,7 +347,7 @@ def main_() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main_())
+        sys.exit(main())
     finally:
         import shutil
 

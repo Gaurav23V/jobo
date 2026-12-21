@@ -7,6 +7,11 @@ Job-site passwords now live only in Bitwarden (module4/bitwarden.py); jobo ignor
   * `site_passwords{host}`  -> one login item per host (username = the candidate email), unless
                                Bitwarden already has an item with that exact host.
 
+Everything is read and written in jobo's Bitwarden folder only (JOBO_BW_FOLDER, default "jobo"): an item with
+the same host outside that folder does not count as existing (jobo could not use it), while an ARCHIVED item
+in the folder does (bw hides archived items, and a second item would only confuse). The folder is created
+by `--yes` when the first item is saved; a dry run never creates it.
+
 The default is a DRY RUN: it prints which items it would create or skip and writes nothing. `--yes`
 writes. Output names hosts and the standard item's name only: never a password, its length or a hint.
 Running it again changes nothing (everything exists, so everything is skipped).
@@ -29,17 +34,27 @@ class Step:
     action: str  # create | skip
     kind: str  # standard | site
     label: str  # the standard item's name, or the host (never a secret)
+    archived: bool = False  # skipped because the existing item is archived
 
 
 def plan(client: bitwarden.Client, standard_password: str, sites: dict[str, str]) -> list[Step]:
     """What the import would do. Raises BitwardenUnavailable when the vault cannot be read."""
     steps: list[Step] = []
     if standard_password:
-        exists = bool(client.standard_logins())
-        steps.append(Step(SKIP if exists else CREATE, "standard", client.standard_name))
+        steps.append(_step("standard", client.standard_name, bool(client.standard_logins()),
+                           lambda: bool(client.standard_logins(archived=True))))
     for host in sorted(sites):
-        steps.append(Step(SKIP if client.site_logins(host) else CREATE, "site", host))
+        steps.append(_step("site", host, bool(client.site_logins(host)),
+                           lambda host=host: bool(client.site_logins(host, archived=True))))
     return steps
+
+
+def _step(kind: str, label: str, exists: bool, archived_exists: Callable[[], bool]) -> Step:
+    if exists:
+        return Step(SKIP, kind, label)
+    if archived_exists():
+        return Step(SKIP, kind, label, archived=True)
+    return Step(CREATE, kind, label)
 
 
 def run(yes: bool = False, *, client: bitwarden.Client | None = None, echo: Callable[[str], None] = print) -> int:
@@ -57,7 +72,7 @@ def run(yes: bool = False, *, client: bitwarden.Client | None = None, echo: Call
 
     for step in steps:
         if step.action == SKIP:
-            echo(f"skip (exists): {step.label}")
+            echo(f"skip (exists, archived): {step.label}" if step.archived else f"skip (exists): {step.label}")
         elif not yes:
             echo(f"would create: {step.label}")
     todo = [s for s in steps if s.action == CREATE]

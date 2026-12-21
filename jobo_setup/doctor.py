@@ -8,7 +8,8 @@ OAuth client and token, the LinkedIn session and OpenCode's sign-in (made with
 `opencode auth login`) - report ``SKIP (needs login)`` instead of failing.
 
 Job-site passwords live only in Bitwarden: the Bitwarden row checks that `bw` is
-usable and the standard item exists, and never reads or prints a password.
+usable and the standard item exists in the jobo folder. `check_vault` reads the standard
+item in memory to prove it exists; it never returns or prints it.
 
 Everything that touches the machine (PATH lookups, ``crontab -l``, the Ollama
 HTTP API) goes through the injectable ``Probe`` so the regression suite can
@@ -119,9 +120,9 @@ def _vault_not_probed():
     return bitwarden.VaultCheck(True, "ready", "not probed")
 
 
+BITWARDEN_UNLOCK_COMMAND = "mkdir -p -m 700 ~/.config/jobo && (umask 077; bw unlock --raw > ~/.config/jobo/bw_session)"
 BITWARDEN_FIXES = {
-    "locked": "unlock: bw unlock --raw > ~/.config/jobo/bw_session && chmod 600 ~/.config/jobo/bw_session "
-              "(or export BW_SESSION), see README 'Job-site passwords (Bitwarden)'",
+    "locked": f"unlock once: {BITWARDEN_UNLOCK_COMMAND} (or export BW_SESSION), see README 'Job-site passwords (Bitwarden)'",
     "not_logged_in": "log in once: bw login",
     "not_installed": "install the Bitwarden CLI (https://bitwarden.com/help/cli/) or set JOBO_BW_BIN",
     "unsafe_session": "keep the session file outside the repo, a regular file, mode 600: chmod 600 ~/.config/jobo/bw_session",
@@ -133,8 +134,9 @@ def bitwarden_hint(state: str) -> str:
     if state == "no_standard_item":
         from module4 import bitwarden
 
-        return (f"create a login item named {bitwarden.standard_item_name()!r} in Bitwarden (see README) "
-                "or run `jobo passwords import`")
+        return (f"the item {bitwarden.standard_item_name()!r} must be in the Bitwarden folder "
+                f"{bitwarden.folder_name()!r} (JOBO_BW_FOLDER): create it there or move it there "
+                "(see README), or run `jobo passwords import`")
     return BITWARDEN_FIXES.get(state, "see README 'Job-site passwords (Bitwarden)'")
 
 

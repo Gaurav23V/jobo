@@ -57,6 +57,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -381,6 +382,53 @@ def bw_session_file_for_job(work_dir: Path) -> str:
         logger.warning("Bitwarden session not handed to the tool server: could not write the "
                        "private session file (%s)", type(e).__name__)
     return ""
+
+
+WORK_DIR_PREFIX = "jobo-opencode-"
+# A job runs at most ~30 minutes plus grants (agent_driver.AGENT_TIMEOUT_*), so a work dir
+# untouched for an hour belongs to a run that was killed.
+STALE_PRIVATE_SEC = 3600
+
+
+def clean_stale_private_dirs(root: Path | str | None = None, *, max_age_sec: int = STALE_PRIVATE_SEC,
+                             now: float | None = None) -> int:
+    """Delete the `private` dir (the session key file) of work dirs that a killed run left behind.
+
+    Looks only at `<root>/jobo-opencode-*` (default root: the temp dir), real directories we own
+    (never a symlink), whose own mtime AND private dir's mtime are older than `max_age_sec`
+    (a live job wrote its session file at its start, which is well inside the hour).
+    The rest of the work dir is left alone. A symlink named `private` is removed as a link,
+    never followed. Returns how many private dirs were removed; never raises."""
+    removed = 0
+    try:
+        root = Path(root) if root else Path(tempfile.gettempdir())
+        cutoff = (time.time() if now is None else now) - max_age_sec
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        with os.scandir(root) as it:
+            entries = [e for e in it if e.name.startswith(WORK_DIR_PREFIX)]
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or (uid is not None and st.st_uid != uid) or st.st_mtime > cutoff:
+                continue
+            private = os.path.join(entry.path, PRIVATE_DIR)
+            pst = os.lstat(private)
+            if pst.st_mtime > cutoff:
+                continue
+            if stat.S_ISLNK(pst.st_mode):
+                os.unlink(private)  # the link itself; its target is not ours
+            elif stat.S_ISDIR(pst.st_mode):
+                shutil.rmtree(private, ignore_errors=True)  # rmtree never follows a symlink inside
+            else:
+                continue
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info("Removed %d stale private session dir(s) left by killed runs.", removed)
+    return removed
 
 
 def _drop_session_file(work_dir: Path, session_file: str) -> None:
@@ -827,10 +875,16 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
                       else "agent produced no output and no verdict") + note)
     # Storable text only: a lone surrogate here would raise in persist/audit and end the stage.
     blocker = _bitwarden_blocker(report.state)
-    if blocker and outcome.status != "submitted":
-        # Bitwarden could not supply a password: whatever the model's finish said, this job
-        # needs the user (needs_you lists "needs an account password" as a sign-in need).
-        outcome.status = "stuck"
+    # The tool server clears `bitwarden_blocker` when a later fill_password succeeds, so a
+    # blocker still in the state means the LAST password attempt failed. Even so it only
+    # explains a job that did not get anywhere: it may replace a `stuck` verdict (the model's
+    # own, or the budget / deadline / error outcomes above, which are all `stuck`). Every other
+    # status is a verdict about the page that the blocker does not contradict (submitted,
+    # closed, already_applied, blocked_employer, captcha_*, paused_site, email_apply, ...), so
+    # it stands: overriding it would re-queue or mis-park a job whose outcome is already known.
+    if blocker and outcome.status == "stuck":
+        # Bitwarden could not supply a password: this job needs the user (needs_you lists
+        # "needs an account password" as a sign-in need).
         outcome.detail = f"needs an account password: {blocker[0]} ({blocker[1]})" + note
     outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
     outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
@@ -900,7 +954,8 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
         logger.info("[%s] %s is blocked until %s; this job runs on %s.", job_id, quota_from,
                     blocked_until(), model)
     steps_used = 0
-    work_root = Path(tempfile.mkdtemp(prefix=f"jobo-opencode-{int(job_id)}-"))
+    clean_stale_private_dirs()
+    work_root = Path(tempfile.mkdtemp(prefix=f"{WORK_DIR_PREFIX}{int(job_id)}-"))
     try:
         for attempt in (1, 2):
             logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, attempt, model,

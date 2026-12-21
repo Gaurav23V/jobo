@@ -6,23 +6,36 @@ real headless Chrome and the real tool server). The model is the FAKE provider o
 scripts/opencode_fake_provider.py on 127.0.0.1, scripted to call jobo_fill_password; the vault is the
 stub `bw` (scripts/fake_bw.py, the real Bitwarden is never run); the "job site" is a local server that
 serves scripts/bitwarden_password_probe.html under *.example.test (Chrome maps that to 127.0.0.1). No real
-model, site, account or personal data (JOBO_PERSONAL_DIR is a temp copy of personal.example).
+model, site, account or personal data (JOBO_PERSONAL_DIR is a temp copy of personal.example). JOBO_MAIL_TOOLS=0
+for every job, and the test asserts from each request body that open_reset_link / get_email_code are not
+even offered to the model: Gmail can never be reached.
 
-One `od.run_apply_agent` job per scenario, each on a fresh stub vault:
-  1 sign_in         site item for the page's exact host (a look-alike tenant item must not be used)
-  2 create_account  no site item: standard password in BOTH boxes, a site item saved BEFORE the first keystroke
-  3 reset           new + confirm boxes equal, differ from the old password, vault updated first, old one in history
-  4 locked vault    fill_password refused "Bitwarden is locked" -> finish(stuck, 'needs an account password: ...')
+jobo only sees login items in the Bitwarden folder `jobo`. One `od.run_apply_agent` job per scenario, each on a
+fresh stub vault:
+  1 sign_in         site item for the page's exact host (a look-alike tenant item must not be used); the password
+                    is set on the element itself, then a scripted jobo_screenshot: the next model request must
+                    carry an image part (the model got a picture) and no password in text
+  2 create_account  no site item: standard password in BOTH boxes, a site item saved BEFORE the first keystroke,
+                    in the jobo folder
+  3 reset gate      the model calls fill_password(reset) on a reset page without open_reset_link (which would read
+                    Gmail, so it cannot run here): refused, nothing typed, the vault item untouched (no edit, no
+                    history), the model ends with finish(stuck)
+  4 outside folder  an item for the page's exact host OUTSIDE the jobo folder plus the standard item: sign_in types
+                    the standard password, never the outside one
+  5 locked vault    fill_password refused "Bitwarden is locked" -> finish(stuck, 'needs an account password: ...')
                     -> the driver's outcome and needs_you's sign-in need name it
 
 Then EVERY artifact is grepped (raw bytes and decoded text, case-insensitively) for the sentinel
-passwords (site, standard, look-alike tenant, old, the generated reset one) in the forms raw / lower /
+passwords (site, standard, look-alike tenant, old, outside-the-folder, locked-site) in the forms raw / lower /
 UPPER / url-quoted / quote_plus / base64 (standard + urlsafe, padded and not) / html-escaped / JSON-escaped,
 and for the stub's session token: the isolated opencode HOME/XDG tree (db, sessions, logs, config), the
 driver's events dir (events jsonl + tools.log copy), the fake provider's request bodies (everything the
 model was sent), each job's work dir (state, result, tools.log, stderr; scanned before the driver deletes
 it), the stub's argv.log, this test's stdout/stderr and logging, and the outcomes. Only vault.json and the
-probe page's DOM may hold a password; both are positive controls of the grep.
+probe page's DOM may hold a password; both are positive controls of the grep. (A screenshot reaches the model
+as JPEG bytes, base64 in the request body: the text greps cannot see into pixels. That the password box is
+drawn transparent for the capture is the unit tests' job; here the screenshot only proves the picture is sent
+and that nothing else in the request leaks.)
 
   env -u JOBO_CHROME_BIN uv run python scripts/test_bitwarden_opencode_e2e.py [--keep]
 """
@@ -103,7 +116,7 @@ OPENCODE_ISOLATION = {  # applied to the opencode process only (the spawn seam b
 
 import bw_test_support  # noqa: E402  (before anything touches Bitwarden: stub bw + tripwire on the real one)
 import opencode_fake_provider as fakeprov  # noqa: E402
-from bw_test_support import Vault, login_item  # noqa: E402
+from bw_test_support import JOBO_FOLDER_ID, Vault, login_item  # noqa: E402
 from module4 import agent_driver, browser_session, cdp_browser, needs_you, prompts_tools  # noqa: E402
 from module4 import opencode_driver as od  # noqa: E402
 from policy import personal  # noqa: E402
@@ -121,7 +134,8 @@ RUN = secrets.token_hex(4)
 CANARY = f"canary-{RUN}"  # in a URL the model opens: it must show up in opencode's own storage (grep positive control)
 TOKEN = f"SESSTOK-{secrets.token_hex(12)}"
 HOSTS = {"signin": "jobs.alpha.example.test", "signup": "jobs.beta.example.test",
-         "reset": "jobs.gamma.example.test", "locked": "jobs.delta.example.test"}
+         "reset": "jobs.gamma.example.test", "locked": "jobs.delta.example.test",
+         "outside": "jobs.epsilon.example.test"}
 # Sentinels with quotes, backslash, <>, & so JSON / HTML / URL escaping all differ from the raw text.
 PW = {
     "site_alpha": f"Al-{secrets.token_hex(6)}&x<y>\"q\\'#1",
@@ -129,6 +143,7 @@ PW = {
     "standard": f"St-{secrets.token_hex(6)}$%Zz9!w",
     "old_gamma": f"Ol-{secrets.token_hex(6)}&x<y>\"q\\'#3",
     "site_delta": f"De-{secrets.token_hex(6)}&x<y>\"q\\'#4",
+    "outside": f"Ou-{secrets.token_hex(6)}&x<y>\"q\\'#5",  # an item for the page's host, but outside the jobo folder
 }
 STANDARD_NAME = "jobo job-site password"
 
@@ -282,7 +297,7 @@ def launch_chrome(profile: Path) -> tuple[subprocess.Popen, str]:
     proc = subprocess.Popen(
         [chrome_binary(), "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
          f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--window-size=1000,720",
-         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "about:blank"],
+         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "--disable-background-networking", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port_file = profile / "DevToolsActivePort"
     for _ in range(100):
@@ -343,14 +358,18 @@ def make_script(kind: str, host: str):
     done = lambda detail: ("finish", lambda c, r, v: (  # noqa: E731
         "jobo_finish", {"status": "stuck", "detail": detail, "fields_filled": {}}))
     if kind == "signin":
-        return [openu, view, fill("fill_pw", "Password", "sign_in"), view, done("e2e probe: sign-in password filled")]
+        shot = ("shot", lambda c, r, v: ("jobo_screenshot", {}))
+        view_after = ("view_after", lambda c, r, v: ("jobo_view_page", {}))
+        return [openu, view, fill("fill_pw", "Password", "sign_in"), shot, view_after, done("e2e probe: sign-in password filled")]
     if kind == "signup":
         return [openu, view, fill("fill_email_box", "Email", "create_account"), fill("fill_pw", "Password", "create_account"),
                 fill("fill_confirm", "Confirm password", "create_account"), view,
                 fill("fill_disabled", "Locked password", "create_account"), done("e2e probe: sign-up passwords filled")]
-    if kind == "reset":
+    if kind == "reset":  # the reset gate: no open_reset_link (it reads Gmail: never in a test), straight to fill_password
         return [openu, view, fill("fill_new", "New password", "reset"), fill("fill_confirm", "Confirm new password", "reset"),
-                view, done("e2e probe: reset passwords filled")]
+                view, done("e2e probe: reset refused, no reset link was opened")]
+    if kind == "outside":
+        return [openu, view, fill("fill_pw", "Password", "sign_in"), view, done("e2e probe: outside-folder password not used")]
 
     def finish_as_told(c, reply, v):  # the model copies the instruction the refusal gave it
         m = re.search(r"detail='([^']*)'", reply)
@@ -359,10 +378,35 @@ def make_script(kind: str, host: str):
     return [openu, view, fill("fill_pw", "Password", "sign_in"), ("finish", finish_as_told)]
 
 
+def image_parts(body: dict) -> list[dict]:
+    """Image parts in the messages after the last assistant message (what the model is newly sent)."""
+    msgs = body.get("messages", [])
+    last = max([i for i, m in enumerate(msgs) if m.get("role") == "assistant"], default=-1)
+    found: list[dict] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") in ("image_url", "image", "input_image", "file") or \
+                    (isinstance(node.get("url"), str) and node["url"].startswith("data:image/")):
+                found.append(node)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+        elif isinstance(node, str) and node.startswith("data:image/"):
+            found.append({"data_url": node})
+    walk(msgs[last + 1:])
+    return found
+
+
 def model(ctx):
     cur = Site.cur
     try:
         turn = ctx["turn"]
+        cur["tools_offered"].update(ctx.get("tools_offered") or [])
+        cur["images"][turn] = len(image_parts(ctx["body"]))
+        cur["image_is_jpeg"][turn] = [json.dumps(p).count("/9j/") > 0 or "image/jpeg" in json.dumps(p) for p in image_parts(ctx["body"])]
         reply = flat(ctx["tool_results"])
         if turn > 0:
             cur["replies"][turn - 1] = reply
@@ -437,9 +481,9 @@ def run_job(kind: str, job_id: int, items: list, state: str, cdp: str, port: int
     host = HOSTS[kind]
     vault = Vault(items, state=state, token=TOKEN)
     os.environ["BW_SESSION"] = vault.token  # jobo's own session: the driver must hand it on as a 0600 file only
-    form = {"signin": "signin", "signup": "signup", "reset": "reset", "locked": "signin"}[kind]
+    form = {"signin": "signin", "signup": "signup", "reset": "reset", "locked": "signin", "outside": "signin"}[kind]
     Site.cur = {"vault": vault, "job_id": job_id, "port": port, "form": form, "replies": {}, "labels": {}, "errors": [],
-                "script": make_script(kind, host)}
+                "tools_offered": set(), "images": {}, "image_is_jpeg": {}, "script": make_script(kind, host)}
     cur = Site.cur
     resume = str(PERSONAL / "resume.pdf")
     url = f"http://{host}:{port}/apply?form={form}&canary={CANARY}"
@@ -470,7 +514,16 @@ def fill_replies(cur: dict, label_prefix: str = "fill") -> dict[str, str]:
     return {cur["labels"][i]: cur["replies"].get(i, "") for i in sorted(cur["labels"]) if cur["labels"][i].startswith(label_prefix)}
 
 
-def common_checks(tag: str, cur: dict) -> None:
+def reply_after(cur: dict, label: str) -> str:
+    """The tool reply to the model's call labelled `label` (it is what the NEXT request carried)."""
+    return next((cur["replies"].get(i, "") for i in sorted(cur["labels"]) if cur["labels"][i] == label), "")
+
+
+def turn_of(cur: dict, label: str) -> int:
+    return next((i for i in sorted(cur["labels"]) if cur["labels"][i] == label), -1)
+
+
+def common_checks(tag: str, cur: dict, vault_used: bool = True) -> None:
     o = cur["outcome"]
     check(f"{tag}: no scripting error, the model ran its whole script",
           not cur["errors"] and len(cur["labels"]) == len(cur["script"]), cur["errors"] or cur["labels"])
@@ -485,10 +538,18 @@ def common_checks(tag: str, cur: dict) -> None:
           cur["snapshot"].get("session_file_left") == [], cur["snapshot"].get("session_file_left"))
     check(f"{tag}: no tool server / opencode process left behind", not cur["leftover"], cur["leftover"])
     check(f"{tag}: the page was served under the mapped host", cur["host"] in Site.hosts_seen, Site.hosts_seen)
+    offered = cur["tools_offered"]
+    check(f"{tag}: JOBO_MAIL_TOOLS=0: open_reset_link and get_email_code are not offered to the model (Gmail is unreachable)",
+          bool(offered) and not any(("reset_link" in t or "email_code" in t) for t in offered) and "jobo_fill_password" in offered,
+          sorted(offered))
     # the page host the vault lookup used is the page's own host, so the stub saw `list items --search <host>`
     argv = cur["vault_obj"].argv_log()
-    check(f"{tag}: the stub saw the session only in the environment (has_session, token never in argv)",
-          any(a["has_session"] for a in argv) and TOKEN not in cur["vault_obj"].argv_text(), len(argv))
+    if vault_used:
+        check(f"{tag}: the stub saw the session only in the environment (has_session, token never in argv)",
+              any(a["has_session"] for a in argv) and TOKEN not in cur["vault_obj"].argv_text(), len(argv))
+    else:  # a refusal that comes before any vault access: the vault was not even asked
+        check(f"{tag}: the stub was never invoked (the refusal comes before any vault access), the token is not in argv.log",
+              not argv and TOKEN not in cur["vault_obj"].argv_text(), argv)
 
 
 def scenario_signin(cdp, port):
@@ -503,7 +564,7 @@ def scenario_signin(cdp, port):
     check("1: not the look-alike tenant's, not the standard one", dom.get("si_pw") not in (PW["lookalike"], PW["standard"]))
     check("1: the email box was left alone", dom.get("si_user") == "")
     check("1: the model's only reply to fill_password was exactly `filled`", rep.get("fill_pw", "").strip() == "filled", rep)
-    after_view = cur["replies"].get(3, "")
+    after_view = reply_after(cur, "view_after")
     pw_line = next((ln for ln in after_view.splitlines() if 'textbox "Password"' in ln), "")
     check("1: the page view after the fill lists the password box ...", bool(pw_line), after_view)
     check("1: ... with no value and no length hint (no bullets, nothing after the ref)",
@@ -514,6 +575,14 @@ def scenario_signin(cdp, port):
     check("1: outcome is the model's own finish (stuck, no Bitwarden blocker)",
           o.status == "stuck" and "e2e probe: sign-in password filled" in o.detail and not (cur["snapshot"]["state"].get("bitwarden_blocker")),
           o.detail)
+    # The scripted screenshot after the fill: the request that follows it must carry a picture.
+    t_shot = turn_of(cur, "shot")
+    check("1: the model's next request after jobo_screenshot carries an image part (it got a picture) ...",
+          t_shot >= 0 and cur["images"].get(t_shot + 1, 0) >= 1, cur["images"])
+    check("1: ... a JPEG, and no earlier request carried one", bool(cur["image_is_jpeg"].get(t_shot + 1)) and all(cur["image_is_jpeg"].get(t_shot + 1, [])) and
+          not any(n for t, n in cur["images"].items() if t != t_shot + 1), (cur["images"], cur["image_is_jpeg"]))
+    check("1: ... and the screenshot text reply holds no password (the sentinel greps below also cover the whole request)",
+          not grep(reply_after(cur, "shot").encode(), PW), reply_after(cur, "shot")[:80])
     return cur
 
 
@@ -537,6 +606,7 @@ def scenario_signup(cdp, port):
     item = mine[0] if mine else {"login": {}}
     check("2: ... with the candidate's email as username and the standard password",
           item["login"].get("username") == EMAIL and item["login"].get("password") == PW["standard"], item["login"].get("username"))
+    check("2: ... in the jobo folder (a new site item must be visible to jobo again)", item.get("folderId") == JOBO_FOLDER_ID, item.get("folderId"))
     check("2: ... and a note that account creation may not have completed", "may not have completed" in (item.get("notes") or ""), item.get("notes"))
     first = (cur.get("first_input") or {}).get("su_pw")
     saved_first = bool(first) and any(v[3] == EMAIL and v[0] == PW["standard"] and any(host in u for u in v[2]) for v in first.values())
@@ -549,58 +619,72 @@ def scenario_signup(cdp, port):
     return cur
 
 
-def scenario_reset(cdp, port):
-    print("\n[3] reset: new + confirm equal, differ from the old password; vault updated first, old one in history", flush=True)
+def scenario_reset_gate(cdp, port):
+    print("\n[3] reset gate: fill_password(reset) without open_reset_link is refused, nothing typed, vault untouched", flush=True)
     items = [login_item("gamma jobs", HOSTS["reset"], EMAIL, PW["old_gamma"], item_id="item-gamma"),
              login_item(STANDARD_NAME, None, "", PW["standard"])]
     cur = run_job("reset", 99973, items, "unlocked", cdp, port)
-    common_checks("3", cur)
+    common_checks("3", cur, vault_used=False)
     dom, rep = cur["dom"], fill_replies(cur)
+    o = cur["outcome"]
+    for label in ("fill_new", "fill_confirm"):
+        check(f"3: {label}: the tool reply is `refused: a reset is only allowed after open_reset_link ...`",
+              rep.get(label, "").startswith("refused: a reset is only allowed after open_reset_link"), rep.get(label))
+    check("3: nothing was typed: the new and the confirm box are both empty in the DOM", dom.get("rs_pw") == "" and dom.get("rs_pw2") == "", dom)
     item = next((i for i in cur["vault_obj"].items() if i.get("id") == "item-gamma"), {"login": {}})
-    new = (item["login"] or {}).get("password") or ""
-    if new:
-        PW["generated_reset"] = new  # now a sentinel too (read from the vault, as the task says)
-    check("3: replies: `filled` for new and confirm", rep.get("fill_new", "").strip() == "filled" and rep.get("fill_confirm", "").strip() == "filled", rep)
-    check("3: new and confirm boxes hold the same value", bool(dom.get("rs_pw")) and dom.get("rs_pw") == dom.get("rs_pw2"))
-    check("3: ... which is the new password now in the vault item", dom.get("rs_pw") == new and bool(new))
-    check("3: ... and differs from the old password", new != PW["old_gamma"] and dom.get("rs_pw") != PW["old_gamma"])
-    check("3: the generated password is long and mixed (>=16, upper, lower, digit, symbol)",
-          len(new) >= 16 and re.search(r"[A-Z]", new) and re.search(r"[a-z]", new) and re.search(r"\d", new) and re.search(r"[^A-Za-z0-9]", new))
-    hist = item.get("passwordHistory") or []
-    check("3: the old password is in the item's passwordHistory", any(h.get("password") == PW["old_gamma"] for h in hist), len(hist))
-    check("3: still exactly one item for the host (updated, not duplicated)",
-          sum(1 for i in cur["vault_obj"].items() if any(HOSTS["reset"] in u.get("uri", "") for u in (i.get("login") or {}).get("uris", []))) == 1)
-    first = (cur.get("first_input") or {}).get("rs_pw")
-    updated_first = bool(first) and first.get("item-gamma") and first["item-gamma"][0] != PW["old_gamma"] \
-        and any(h.get("password") == PW["old_gamma"] for h in (first["item-gamma"][1] or []))
-    check("3: the vault already held the new password (old in history) at the FIRST keystroke", updated_first, first is None)
-    edits = [a for a in cur["vault_obj"].argv_log() if a["argv"][1:3] == ["edit", "item"]]
-    check("3: `bw edit item` got its data on stdin, not in argv", len(edits) == 1 and edits[0]["stdin_bytes"] > 0 and len(edits[0]["argv"]) == 4, edits)
+    check("3: the vault item's password is unchanged ...", (item["login"] or {}).get("password") == PW["old_gamma"])
+    check("3: ... with no passwordHistory", not item.get("passwordHistory"), item.get("passwordHistory"))
+    log = cur["vault_obj"].argv_log()
+    check("3: no `edit` (and no `create`) in the stub's argv.log", not any(len(a["argv"]) > 1 and a["argv"][1] in ("edit", "create") for a in log),
+          [a["argv"][1:3] for a in log])
+    check("3: still exactly the two items the vault started with", len(cur["vault_obj"].items()) == 2, len(cur["vault_obj"].items()))
+    check("3: the model ended with finish(stuck, ...) (no verdict was forced, no Bitwarden blocker recorded)",
+          o.status == "stuck" and "e2e probe: reset refused" in o.detail and not cur["snapshot"]["state"].get("bitwarden_blocker"), (o.status, o.detail))
+    return cur
+
+
+def scenario_outside(cdp, port):
+    print("\n[4] outside the jobo folder: an item for the page's exact host that is not in the folder is never used", flush=True)
+    items = [login_item("epsilon jobs (no folder)", HOSTS["outside"], EMAIL, PW["outside"], item_id="item-outside", folder_id=None),
+             login_item(STANDARD_NAME, None, "", PW["standard"])]
+    cur = run_job("outside", 99975, items, "unlocked", cdp, port)
+    common_checks("4", cur)
+    dom, rep = cur["dom"], fill_replies(cur)
+    check("4: the password box holds the STANDARD password", dom.get("si_pw") == PW["standard"], dom.get("si_pw") == PW["outside"])
+    check("4: ... not the outside-the-folder item's", dom.get("si_pw") != PW["outside"])
+    check("4: the reply was exactly `filled`", rep.get("fill_pw", "").strip() == "filled", rep)
+    out = next((i for i in cur["vault_obj"].items() if i.get("id") == "item-outside"), {"login": {}})
+    check("4: the outside item is untouched and nothing was created or edited",
+          (out["login"] or {}).get("password") == PW["outside"] and len(cur["vault_obj"].items()) == 2
+          and not any(len(a["argv"]) > 1 and a["argv"][1] in ("edit", "create") for a in cur["vault_obj"].argv_log()))
+    o = cur["outcome"]
+    check("4: outcome is the model's own finish (stuck, no Bitwarden blocker)",
+          o.status == "stuck" and "e2e probe: outside-folder" in o.detail and not cur["snapshot"]["state"].get("bitwarden_blocker"), o.detail)
     return cur
 
 
 def scenario_locked(cdp, port):
-    print("\n[4] locked vault: refused, finish(stuck, ...), outcome + needs-you name Bitwarden", flush=True)
+    print("\n[5] locked vault: refused, finish(stuck, ...), outcome + needs-you name Bitwarden", flush=True)
     items = [login_item("delta jobs", HOSTS["locked"], EMAIL, PW["site_delta"]),
              login_item(STANDARD_NAME, None, "", PW["standard"])]
     cur = run_job("locked", 99974, items, "locked", cdp, port)
-    common_checks("4", cur)
+    common_checks("5", cur)
     dom, rep, o = cur["dom"], fill_replies(cur), cur["outcome"]
     host = HOSTS["locked"]
-    check("4: fill_password was refused with `Bitwarden is locked`", rep.get("fill_pw", "").startswith("refused") and "Bitwarden is locked" in rep.get("fill_pw", ""), rep)
-    check("4: the refusal tells the model to finish stuck with the needs-an-account-password detail",
+    check("5: fill_password was refused with `Bitwarden is locked`", rep.get("fill_pw", "").startswith("refused") and "Bitwarden is locked" in rep.get("fill_pw", ""), rep)
+    check("5: the refusal tells the model to finish stuck with the needs-an-account-password detail",
           f"needs an account password: {host} (Bitwarden is locked)" in rep.get("fill_pw", ""), rep)
-    check("4: nothing was typed", dom.get("si_pw") == "")
+    check("5: nothing was typed", dom.get("si_pw") == "")
     state = cur["snapshot"].get("state", {})
-    check("4: the tool server's state file recorded the blocker", state.get("bitwarden_blocker") == {"reason": "Bitwarden is locked", "host": host},
+    check("5: the tool server's state file recorded the blocker", state.get("bitwarden_blocker") == {"reason": "Bitwarden is locked", "host": host},
           state.get("bitwarden_blocker"))
-    check("4: the driver outcome is stuck with `needs an account password: <host> (Bitwarden is locked)`",
+    check("5: the driver outcome is stuck with `needs an account password: <host> (Bitwarden is locked)`",
           o.status == "stuck" and o.detail.startswith(f"needs an account password: {host} (Bitwarden is locked)"), (o.status, o.detail))
     need = needs_you.need_for_outcome(o.status, o.detail, f"http://{host}/job")
-    check("4: needs_you lists it as a sign-in need whose reason names Bitwarden is locked",
+    check("5: needs_you lists it as a sign-in need whose reason names Bitwarden is locked",
           need is not None and need.kind == needs_you.SIGNIN and "Bitwarden is locked" in need.reason, need)
     cmds = {a["argv"][1] for a in cur["vault_obj"].argv_log() if len(a["argv"]) > 1}
-    check("4: the stub vault saw only `status` calls (no list / get / create / edit)", cmds <= {"status"}, cmds)
+    check("5: the stub vault saw only `status` calls (no list / get / create / edit)", cmds <= {"status"}, cmds)
     if need is not None:
         add_text("need job 99974", repr(need) + need.needed + need.detail)
     return cur
@@ -610,36 +694,35 @@ def scenario_locked(cdp, port):
 
 
 def final_scan(vault_dirs: list[Path]) -> None:
-    print("\n[5] grep every artifact for the sentinel passwords and the session token", flush=True)
-    # 5a: the grep itself works, on every form (synthetic) ...
+    print("\n[6] grep every artifact for the sentinel passwords and the session token", flush=True)
+    # 6a: the grep itself works, on every form (synthetic) ...
     probe = "Zz-" + secrets.token_hex(4) + "&<>\"\\'!"
     missed = [k for k, v in variants(probe).items() if not grep(("junk " + v + " junk").encode(), {"p": probe})]
     # inside a JSON document (what opencode's db and the event logs hold), the raw text is escaped
     missed += ["in-json-" + k for k in ("raw", "upper") if not grep(json.dumps({"x": variants(probe)[k]}).encode(), {"p": probe})]
-    check("5a: the grep finds a sentinel in each of its forms (raw/lower/UPPER/quote/quote_plus/b64 x4/html/json)", not missed, missed)
-    check("5a: ... and does not flag unrelated text", not grep(b"nothing to see here " + os.urandom(64), {"p": probe}))
+    check("6a: the grep finds a sentinel in each of its forms (raw/lower/UPPER/quote/quote_plus/b64 x4/html/json)", not missed, missed)
+    check("6a: ... and does not flag unrelated text", not grep(b"nothing to see here " + os.urandom(64), {"p": probe}))
     # ... and on the real positive controls: only vault.json may hold a password
     vault_text = b"".join((d / "vault.json").read_bytes() for d in vault_dirs)
-    check("5a: positive control: the stub's vault.json holds the sentinels (site, standard, look-alike, old, delta)",
-          all(grep(vault_text, {n: PW[n]}) for n in ("site_alpha", "standard", "lookalike", "old_gamma", "site_delta")), grep(vault_text, PW))
-    check("5a: positive control: vault.json holds the generated reset password and the session token",
-          bool(grep(vault_text, {"g": PW.get("generated_reset", "<none>")})) and bool(grep(vault_text, {"t": TOKEN})))
-    check("5a: positive control: the probe page's DOM held each password the jobs typed",
-          all(DOM_SEEN.get(n) for n in ("site_alpha", "standard", "generated_reset")), DOM_SEEN)
+    check("6a: positive control: the stub's vault.json holds the sentinels (site, standard, look-alike, old, delta, outside)",
+          all(grep(vault_text, {n: PW[n]}) for n in PW), grep(vault_text, PW))
+    check("6a: positive control: vault.json holds the session token", bool(grep(vault_text, {"t": TOKEN})))
+    check("6a: positive control: the probe page's DOM held each password the jobs typed (and never the outside one)",
+          all(DOM_SEEN.get(n) for n in ("site_alpha", "standard", "standard_outside")) and not DOM_SEEN.get("outside"), DOM_SEEN)
     # opencode really stored its session inside the isolated tree: the URL the model opened (canary) is there
     oc_files = {label: data for label, data in ARTIFACTS if label.startswith("opencode ")}
     canary_hits = [label for label, data in oc_files.items() if CANARY.encode() in data]
-    check("5b: opencode's storage is inside the isolated tree and greppable (the canary URL is in it)", bool(canary_hits), len(oc_files))
+    check("6b: opencode's storage is inside the isolated tree and greppable (the canary URL is in it)", bool(canary_hits), len(oc_files))
     print(f"       opencode files scanned: {len(oc_files)}; canary found in: {[Path(c).name for c in canary_hits][:5]}", flush=True)
     tool_text_hits = [label for label, data in oc_files.items() if b"Choose a new password" in data and b"Bitwarden is locked" in data]
-    check("5b: opencode stored what the tools returned to the model (page view, refusal text): a leaked password there would be found",
+    check("6b: opencode stored what the tools returned to the model (page view, refusal text): a leaked password there would be found",
           bool(tool_text_hits), len(oc_files))
     user_store = Path.home() / ".local/share/opencode"  # read-only look for this run's canary, nothing printed
     outside = [f.name for f in (user_store / "opencode.db", user_store / "opencode.db-wal", user_store / "log")
                if f.is_file() and file_contains(f, CANARY.encode())]
     outside += [f.name for f in sorted((user_store / "log").glob("*"))[-3:] if f.is_file() and file_contains(f, CANARY.encode())]
-    check("5b: nothing of this run reached the user's own ~/.local/share/opencode/opencode.db", not outside)
-    # 5c: the real scan
+    check("6b: nothing of this run reached the user's own ~/.local/share/opencode/opencode.db", not outside)
+    # 6c: the real scan
     add_text("test stdout", STDOUT_LOG.getvalue())
     add_text("test stderr", STDERR_LOG.getvalue())
     add_text("python logging", LOG_BUF.getvalue())
@@ -655,7 +738,7 @@ def final_scan(vault_dirs: list[Path]) -> None:
         groups[re.sub(r" job \d+| vault-\w+| \(job \d+\)", "", key)] = groups.get(re.sub(r" job \d+| vault-\w+| \(job \d+\)", "", key), 0) + 1
     print(f"       artifacts grepped: {len(ARTIFACTS)} files/blobs, {total / 1e6:.1f} MB, {len(secret_map)} sentinels x "
           f"{len(variants('x'))} forms; groups: {dict(sorted(groups.items()))}; skipped: {len(SKIPPED)}", flush=True)
-    check("5c: NO sentinel password or session token appears in any artifact", not leaks, [(l, h) for l, h in leaks][:6])
+    check("6c: NO sentinel password or session token appears in any artifact", not leaks, [(l, h) for l, h in leaks][:6])
     kinds = {"opencode tree": any(l.startswith("opencode ") for l, _ in ARTIFACTS),
              "events jsonl": any(l.endswith(".events.jsonl") for l, _ in ARTIFACTS),
              "events tools.log": any(l.startswith("events/") and l.endswith(".tools.log") for l, _ in ARTIFACTS),
@@ -667,12 +750,12 @@ def final_scan(vault_dirs: list[Path]) -> None:
              "stub argv.log": any(l.endswith("argv.log") for l, _ in ARTIFACTS),
              "stdout/stderr/logging": any(l in ("test stdout", "python logging") for l, _ in ARTIFACTS),
              "outcomes": any(l.startswith("outcome job") for l, _ in ARTIFACTS)}
-    check("5c: every artifact class was really collected: " + ", ".join(kinds), all(kinds.values()), [k for k, v in kinds.items() if not v])
+    check("6c: every artifact class was really collected: " + ", ".join(kinds), all(kinds.values()), [k for k, v in kinds.items() if not v])
     bullets = [l for l, d in ARTIFACTS if l.startswith("fake provider requests/") and (("\u2022" * 3).encode() in d or b"\\u2022\\u2022\\u2022" in d)]
-    check("5c: nothing the model was sent shows a masked-password bullet run (its length would leak)", not bullets,
+    check("6c: nothing the model was sent shows a masked-password bullet run (its length would leak)", not bullets,
           f"{len(bullets)} request bodies, e.g. {bullets[:2]}")
     n_req = sum(1 for l, _ in ARTIFACTS if l.startswith("fake provider requests/req_"))
-    check("5c: the model-request logs cover all four jobs (>=15 requests)", n_req >= 15, n_req)
+    check("6c: the model-request logs cover all five jobs (>=25 requests)", n_req >= 25, n_req)
 
 
 DOM_SEEN: dict[str, bool] = {}
@@ -692,7 +775,7 @@ def main() -> int:
     t0 = time.monotonic()
     try:
         runs = []
-        for fn in (scenario_signin, scenario_signup, scenario_reset, scenario_locked):
+        for fn in (scenario_signin, scenario_signup, scenario_reset_gate, scenario_outside, scenario_locked):
             cur = fn(cdp, srv.server_port)
             vault_dirs.append(cur["vault_obj"].dir)
             runs.append(cur)
@@ -700,7 +783,8 @@ def main() -> int:
         DOM_SEEN.update({
             "site_alpha": runs[0]["dom"].get("si_pw") == PW["site_alpha"],
             "standard": runs[1]["dom"].get("su_pw") == PW["standard"],
-            "generated_reset": bool(PW.get("generated_reset")) and runs[2]["dom"].get("rs_pw") == PW.get("generated_reset")})
+            "standard_outside": runs[3]["dom"].get("si_pw") == PW["standard"],
+            "outside": PW["outside"] in runs[3]["dom"].values()})
         # opencode's own storage + everything else produced
         n = add_tree("opencode home", HOME)
         for label, d in (("events", ISO / "events"), ("state", ISO / "state"), ("copies", ISO / "copies"),

@@ -127,8 +127,7 @@ the only apply runner; the earlier Hermes runner was removed after commit
   jobo's own code reads recent mail from your Gmail with a sender filter and a
   fresh time window; the model only receives the code, or the page the reset
   link opens (never the link). `JOBO_MAIL_TOOLS=0` turns both tools off.
-- Per-job logs (the event stream and the tool server's call log, passwords
-  scrubbed) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
+- Per-job logs (the event stream and the tool server's call log) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
   `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until`; `JOBO_TOOL_MAX_CALLS`
   caps the tool calls of one job.
 - Offline tests: `uv run python scripts/test_opencode_tool_server.py`,
@@ -559,39 +558,57 @@ Keep these files truthful. The apply agent copies from them into real forms.
 Job-site passwords live only in Bitwarden. jobo's own code fetches and types
 them; the apply agent only names the field and why (`fill_password(ref,
 purpose)`) and gets back `filled` or `refused: <reason>`. It never receives the
-password, its length, a hint, or which item was used, and jobo scrubs every
-password it handles from tool replies, logs and the audit record. The apply
-agent runs in a process that has no Bitwarden session in its environment.
+password, its length, a hint, or which item was used. The real guarantee is
+that neither the model nor the driver process (the one that runs the model) ever
+receives a password: the apply agent runs in a process that has no Bitwarden
+session in its environment, and only the tool-server process talks to Bitwarden.
+As a second net, that tool-server process remembers every password it handles
+and scrubs it from what it writes: the replies sent to the model, its call log,
+the finish result and its state file. The driver process does not know the
+passwords, and its own logs are not scrubbed against them (it has none to scrub).
+
+jobo only sees login items in one Bitwarden **folder**, named `jobo` (change it
+with `JOBO_BW_FOLDER`). Items outside that folder are invisible: never typed,
+never edited. A job-site login you want jobo to reuse must be **moved** into
+that folder (Bitwarden web or desktop app: open the item, Edit, Folder, `jobo`,
+Save). The standard item and `jobo passwords import` use the same folder; jobo
+creates it if it is missing.
 
 **One-time setup**
 
 1. Install the Bitwarden CLI (`bw`, https://bitwarden.com/help/cli/) and run
    `bw login`.
 2. Unlock it and give jobo the session key, either way:
-   - `bw unlock --raw > ~/.config/jobo/bw_session`, then `chmod 600
-     ~/.config/jobo/bw_session` (jobo refuses a session file that is group- or
-     world-readable, a symlink, or inside the repo), or
+   - this one command (the file is created private from the start):
+     `mkdir -p -m 700 ~/.config/jobo && (umask 077; bw unlock --raw > ~/.config/jobo/bw_session)`
+     (jobo refuses a session file that is group- or world-readable, a symlink,
+     or inside the repo), or
    - `export BW_SESSION=...` in the shell that starts jobo (cron needs the file).
 3. Create a login item named exactly `jobo job-site password` (change the name
-   with `JOBO_BW_STANDARD_ITEM`). Its password is the one jobo uses for every
-   new account it creates. There must be exactly one such item.
+   with `JOBO_BW_STANDARD_ITEM`) **in the `jobo` folder**. Its password is the
+   one jobo uses for every new account it creates. There must be exactly one
+   such item in the folder. Then move into the same folder every existing
+   job-site login you want jobo to reuse.
    Already have passwords in `personal/secrets.json` from an earlier version?
    Run `jobo passwords import` instead: it is a dry run that prints only host
    names and what it would create; `jobo passwords import --yes` writes the
-   standard item and one login item per recorded site (existing ones are
+   standard item and one login item per recorded site, all in the `jobo`
+   folder (an item that already exists there, even an archived one, is
    skipped). The old keys stay in `secrets.json` but jobo ignores them; delete
    them once the import looks right.
 4. Run `jobo doctor`: the `Bitwarden` row says whether `bw` is installed, logged
-   in, unlocked and the standard item is there. It is a warning, not a failure.
+   in, unlocked and the standard item is in the folder. It is a warning, not a failure.
 
 **What jobo does with it**
 
 - *Sign in*: the item for the site, else the standard password. A site's item
-  is a login whose URI has exactly the host of the page the password field is on
+  is a login in the `jobo` folder whose URI has exactly the host of the page the
+  password field is on
   (lowercase, `www.` removed). Subdomains are different sites: one
   `*.myworkdayjobs.com` employer never gets another's password. If two items
   match, the one whose username is your email wins; if that does not decide it,
-  the job needs you.
+  the job needs you. Bitwarden hides archived items from its lists, so jobo does not
+  see an archived item and never types its password: unarchive the item.
 - *New account*: jobo first saves a login item for the host and your email
   (the standard password) to Bitwarden, and only then types it. If the save
   fails nothing is typed. The item exists even if the site then rejects the
@@ -600,8 +617,12 @@ agent runs in a process that has no Bitwarden session in its environment.
   site's item first (the old password stays in the item's password history,
   or a new item is made), then types it into the new and confirm fields.
   `open_reset_link` reads the site's reset mail from your Gmail and opens the
-  link; the model sees only the page.
-- *Bitwarden locked, logged out, unreachable, or the standard item missing*:
+  link; the model sees only the page. `reset` only works after `open_reset_link`
+  succeeded for the same host in the same job: otherwise nothing is generated or
+  saved and `fill_password` answers `refused`. Bitwarden itself keeps the last 5
+  old passwords in the item's history.
+- *Bitwarden locked, logged out, not installed, unreachable, or the standard item
+  missing from the folder*:
   the job goes on the `jobo needs` list with a plain reason (for example
   "Bitwarden is locked"), is never charged an attempt and is never retried by
   itself. Unlock, then `jobo needs answer <job> done` to queue it once more.
@@ -612,6 +633,7 @@ agent runs in a process that has no Bitwarden session in its environment.
 | ------- | ------- | ---- |
 | `JOBO_BW_BIN` | `bw` on `PATH` | the Bitwarden CLI binary |
 | `JOBO_BW_SESSION_FILE` | `~/.config/jobo/bw_session` | file holding the unlock session key (mode 600); `BW_SESSION` in the environment wins |
+| `JOBO_BW_FOLDER` | `jobo` | the only Bitwarden folder jobo reads, creates and edits login items in; items outside it are invisible to jobo |
 | `JOBO_BW_STANDARD_ITEM` | `jobo job-site password` | name of the item holding the password for new accounts |
 | `JOBO_BW_LOCK_FILE` | `~/.config/jobo/bw.lock` | lock file that makes parallel apply workers take turns with `bw` |
 | `JOBO_BW_TIMEOUT_SEC` | `45` | seconds before a `bw` call is given up (the job then needs you) |

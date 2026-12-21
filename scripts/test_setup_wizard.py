@@ -34,6 +34,8 @@ from module4 import bitwarden  # noqa: E402
 from policy import personal  # noqa: E402
 
 ANSWERS = json.loads((REPO / "setup.answers.example.json").read_text())
+# The one-time Bitwarden setup command, word for word: README, the doctor's fix hint and the wizard note all carry it.
+UNLOCK_COMMAND = "mkdir -p -m 700 ~/.config/jobo && (umask 077; bw unlock --raw > ~/.config/jobo/bw_session)"
 PASSWORD = "Sentinel-Old-Wiz-3!"  # an old password: must never be asked for, saved, printed or used
 results: list[tuple[str, bool]] = []
 
@@ -117,6 +119,9 @@ def main() -> int:
         base = Path(tmp)
         fakes = Fakes(base)
         os.environ["JOBO_BROWSER_PROFILE"] = str(base / "browser-profile")
+        # The isolated runner points JOBO_OPENCODE_BIN at a path that does not exist (no real agent): the doctor would
+        # then report the binary missing and have no sign-in row. This suite supplies its own fake opencode.
+        os.environ.pop("JOBO_OPENCODE_BIN", None)
         os.environ["JOBO_ACCOUNT_PASSWORD"] = PASSWORD  # the retired env var must change nothing
         root = make_root(base)
         pdir = root / "personal"
@@ -150,6 +155,8 @@ def main() -> int:
             check("the wizard prints the Bitwarden note instead of asking for a password",
                   "Job-site passwords (Bitwarden)" in out and "jobo job-site password" in out
                   and "jobo passwords import" in out)
+            check("the wizard note has the one-time unlock command, exactly, and names the jobo folder",
+                  UNLOCK_COMMAND in out and "JOBO_BW_FOLDER" in out and 'folder "jobo"' in out)
             check("an old account_password answer is ignored with a note, never printed",
                   st.get("answers file") == "IGNORED" and PASSWORD not in out)
             check("no 'password' step is reported any more", "password" not in st)
@@ -224,6 +231,19 @@ def main() -> int:
                 check(f"Bitwarden {state}: a warning never makes the machine NOT READY",
                       doctor.exit_code(rows) == doctor.exit_code(online))
             check("no_standard_item hint names the item to create", bitwarden.DEFAULT_STANDARD_ITEM in row.hint)
+            check("no_standard_item hint says the item must be in the jobo folder (JOBO_BW_FOLDER)",
+                  "folder" in row.hint and "'jobo'" in row.hint and "JOBO_BW_FOLDER" in row.hint, row.hint)
+            os.environ["JOBO_BW_FOLDER"] = "Work Logins"
+            check("no_standard_item hint follows JOBO_BW_FOLDER", "'Work Logins'" in doctor.bitwarden_hint("no_standard_item"))
+            del os.environ["JOBO_BW_FOLDER"]
+            locked = doctor.bitwarden_hint("locked")
+            check("locked hint is the exact one-time setup command", UNLOCK_COMMAND in locked
+                  and doctor.BITWARDEN_UNLOCK_COMMAND == UNLOCK_COMMAND, locked)
+            check("the old two-step unlock (redirect, then chmod) is gone from the hint", "chmod" not in locked)
+            readme = (REPO / "README.md").read_text()
+            check("README has the same unlock command", UNLOCK_COMMAND in readme)
+            check("README documents the jobo folder, JOBO_BW_FOLDER and moving items into it",
+                  "| `JOBO_BW_FOLDER` | `jobo` |" in readme and "**moved**" in readme and "archived" in readme)
             fakes.vault = bitwarden.VaultCheck(True, "ready", "Bitwarden is unlocked and the standard job-site password item exists")
             secrets_path = pdir / personal.SECRETS_FILE
             keep = secrets_path.read_text()

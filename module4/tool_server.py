@@ -22,7 +22,9 @@ Tools (names reach the model as jobo_<name>):
 Passwords: the model never has one. type_text and set_field refuse every password input;
 fill_password(ref, purpose) is the only way to put a password into one. CODE fetches it from
 Bitwarden (module4/bitwarden.py) or generates it (reset), saves a new one to Bitwarden BEFORE
-it is typed, types it through CDP, and answers only `filled` or `refused: <plain reason>`.
+it is typed, sets it on the target element itself (no focus, no key events: a script on that element
+sets the value and proves in the page that only it changed), and answers only `filled` or
+`refused: <plain reason>`.
 Whatever was fetched or generated joins the in-memory scrub set (submission_audit.register_secret),
 so no reply, log line, state file or result can carry it. Bitwarden locked / not logged in / no
 item: the call is refused, a `bitwarden_blocker` goes into the state file, and the driver turns
@@ -273,6 +275,10 @@ def tool_definitions(mail_tools: bool) -> list[dict]:
     return tools
 
 
+class _FieldRefusal(Exception):
+    """fill_password refuses for a reason about the page's field (plain words, never a value)."""
+
+
 class ToolServer:
     """State and handlers of one job's tool server (one instance per process)."""
 
@@ -325,7 +331,8 @@ class ToolServer:
         self.long_form_extra = False
         self.otp_codes: set[str] = set()
         self.bw = bw_client  # a bitwarden.Client; built on first use from this server's environment
-        self.pending_reset: dict[str, str] = {}  # host -> the password generated for this job's reset
+        self.job_passwords: dict[tuple[str, str], str] = {}  # ("create"|"reset", host) -> the password of this job's sign-up / reset
+        self.reset_hosts: set[str] = set()  # hosts whose reset link open_reset_link opened in this job
         self.password_fills = 0
         self.bitwarden_blocker: dict | None = None
         self.hidden_urls: list[str] = []  # reset links: never shown to the model again
@@ -679,7 +686,7 @@ class ToolServer:
         info = self.browser.node_info(ref)
         label = info.get("label", "")
         itype = info.get("type") or ""
-        if itype == "password":
+        if itype == "password" or self.browser.is_secret(ref):
             # The live input type decides. No label can excuse typing into a password input.
             return self._PASSWORD_REFUSAL
         if agent_driver._is_password_field(itype or "text", label) and not self._PW_NAME_EXCEPTION.search(label):
@@ -781,7 +788,7 @@ class ToolServer:
             sig = sigs[number - 1] if 0 < number <= len(sigs) else ""
             expr = ("(function(i, sig) {" + form_filler._COLLECT_JS + """
               const out = [];
-              const add = c => { if (c && c.el) out.push({type: (c.el.getAttribute('type') || c.el.type || '').toLowerCase(),
+              const add = c => { if (c && c.el) out.push({type: c.el.hasAttribute('data-jobo-secret') ? 'password' : (c.el.getAttribute('type') || c.el.type || '').toLowerCase(),
                                  tag: c.el.tagName.toLowerCase(), label: String(c.label || c.meta || '')}); };
               add(controls[i]);
               if (sig) controls.filter(c => c.sig === sig).forEach(add);
@@ -944,35 +951,57 @@ class ToolServer:
             if lg is not None:
                 submission_audit.register_secret(lg.password)
 
-    def _password_for(self, purpose: str, host: str) -> str:
-        """The password to type (raises BitwardenUnavailable). Saves BEFORE returning anything a new
-        account or a reset will be submitted with."""
+    def _fits(self, password: str, max_len: int) -> None:
+        """A password longer than the field's maxlength would never be typed in full. Said without the number."""
+        if max_len is not None and max_len >= 0 and len(password) > max_len:
+            raise _FieldRefusal("the password does not fit this field's length limit")
+
+    def _password_for(self, purpose: str, host: str, max_len: int = -1) -> str:
+        """The password to type (raises BitwardenUnavailable / _FieldRefusal). ONE locked step: the
+        lookup and the save that depends on it cannot interleave with another worker's (two workers on the
+        same new host must end with exactly one item). A new account or a reset is saved BEFORE the
+        password is returned; the password of a sign-up or reset is remembered per host for the job (the
+        confirm box must get the same one)."""
         client = self._client()
+        with client.serialized():
+            return self._password_for_locked(client, purpose, host, max_len)
+
+    def _password_for_locked(self, client, purpose: str, host: str, max_len: int) -> str:
         email = personal.email()
         today = datetime.now().strftime("%Y-%m-%d")
         if purpose == "sign_in":
             site = client.find_site_login(host, email)
             self._have(site)
             if site:
+                self._fits(site.password, max_len)
                 return site.password
             std = client.standard_login()
             self._have(std)
+            self._fits(std.password, max_len)
             return std.password
         if purpose == "create_account":
-            if host in self.pending_reset:  # the confirm box of the same sign-up
-                return self.pending_reset[host]
+            if ("create", host) in self.job_passwords:  # the confirm box of the same sign-up
+                return self.job_passwords[("create", host)]
             site = client.find_site_login(host, email)
             self._have(site)
             if site:
-                return site.password
-            std = client.standard_login()
-            self._have(std)
-            client.create_login(host, email, std.password,
-                                f"created by jobo for a job application on {today}; account creation may not have completed")
-            return std.password
+                self._fits(site.password, max_len)
+                password = site.password
+            else:
+                if client.site_logins(host, archived=True):  # bw hides archived items; do not duplicate one
+                    raise bitwarden.BitwardenUnavailable(bitwarden.ARCHIVED)
+                std = client.standard_login()
+                self._have(std)
+                self._fits(std.password, max_len)
+                client.create_login(host, email, std.password,
+                                    f"created by jobo for a job application on {today}; account creation may not have completed")
+                password = std.password
+            self.job_passwords[("create", host)] = password
+            return password
         # reset: generate once per job and host, save first, type the same one into the confirm box
-        if host in self.pending_reset:
-            return self.pending_reset[host]
+        if ("reset", host) in self.job_passwords:
+            return self.job_passwords[("reset", host)]
+        self._fits("x" * bitwarden.GENERATED_LENGTH, max_len)
         fresh = bitwarden.generate_password()
         submission_audit.register_secret(fresh)
         site = client.find_site_login(host, email)
@@ -980,9 +1009,20 @@ class ToolServer:
         if site:
             client.update_password(site.item_id, fresh)
         else:
+            if client.site_logins(host, archived=True):
+                raise bitwarden.BitwardenUnavailable(bitwarden.ARCHIVED)
             client.create_login(host, email, fresh, f"created by jobo during a password reset on {today}")
-        self.pending_reset[host] = fresh
+        self.job_passwords[("reset", host)] = fresh
         return fresh
+
+    _TYPE_FAILED = {
+        "gone": "the password field went away while it was being filled",
+        "moved": "the page changed under the password field while it was being filled",
+        "not_password": "that field is not a password field (any more), disabled or read-only",
+        "too_long": "the password does not fit this field's length limit",
+        "not_kept": "the page did not keep the typed password (the field changed or cleared it)",
+        "other_changed": "the page copied or moved the password into another field; it was cleared again",
+    }
 
     def t_fill_password(self, a: dict) -> dict:
         purpose = str(a.get("purpose") or "").strip().lower()
@@ -991,9 +1031,10 @@ class ToolServer:
         if self.password_fills >= MAX_PASSWORD_FILLS:
             return self._refused("too many password fills in this job; call finish with what you have")
         self._need_browser()
+        ref = a.get("ref")
         try:
-            self._live_ref(a.get("ref"))
-            info = self.browser.password_input_info(a.get("ref"))
+            self._live_ref(ref)
+            info = self.browser.password_input_info(ref)
         except cdp_browser.CdpError as e:
             return self._refused(submission_audit.scrub_passwords(str(e)))
         # The LIVE element decides, never the view's label.
@@ -1001,29 +1042,42 @@ class ToolServer:
             return self._refused("that field is not a password field")
         if info.get("disabled") or info.get("readOnly") or not info.get("visible"):
             return self._refused("that password field is disabled or hidden")
-        host = bitwarden.site_host(str(info.get("host") or ""))
+        raw_host = str(info.get("host") or "")
+        host = bitwarden.site_host(raw_host)
         if not host:
             return self._refused("cannot tell which site this password field belongs to")
         if account_guard._is_protected_host(host):
             return self._refused("passwords are never typed on LinkedIn or Google pages (the candidate's own accounts)")
-        blocked = self._gate("browser_type", {"ref": f"@{str(a.get('ref')).lstrip('@')}", "text": ""})
+        if purpose == "reset" and host not in self.reset_hosts:
+            # A reset rewrites the stored password of an account. It is only allowed on the site whose reset
+            # mail jobo itself found and opened in this job: nothing is generated, nothing is saved otherwise.
+            return self._refused("a reset is only allowed after open_reset_link opened this site's reset link: click "
+                                 "'Forgot password' on the site, then call open_reset_link(domain)")
+        blocked = self._gate("browser_type", {"ref": f"@{str(ref).lstrip('@')}", "text": ""})
         if blocked:
             return self._refused(blocked)
         self.password_fills += 1
         try:
-            password = self._password_for(purpose, host)
+            password = self._password_for(purpose, host, int(info.get("maxLength", -1) if info.get("maxLength") is not None else -1))
         except bitwarden.BitwardenUnavailable as e:
             return self._bitwarden_refusal(e.reason, host)
+        except _FieldRefusal as e:
+            return self._refused(str(e))
         submission_audit.register_secret(password)
         try:
-            kept = self.browser.type_secret(a.get("ref"), password)
+            status = self.browser.type_secret(ref, password, raw_host)
         except cdp_browser.CdpError as e:
+            self.browser.clear_secret(ref)
             return self._refused("could not type into that field: " + submission_audit.scrub_passwords(str(e))[:120])
         except Exception as e:  # nothing about the exception: it may have been raised with the password in flight
+            self.browser.clear_secret(ref)
             logger.warning("fill_password failed while typing (%s)", type(e).__name__)
             return self._refused("could not type into that field (internal error)")
-        if not kept:
-            return self._refused("the page did not keep the typed password (the field changed or cleared it)")
+        if status != "ok":
+            return self._refused(self._TYPE_FAILED.get(status, "could not type into that field"))
+        if self.bitwarden_blocker:  # a blocker in the state always means "the LAST password attempt failed"
+            self.bitwarden_blocker = None
+            self._write_state()
         return _text("filled")
 
     def t_open_reset_link(self, a: dict) -> dict:
@@ -1046,6 +1100,9 @@ class ToolServer:
             return _error(blocked)
         self.browser.navigate(url)
         self._close_listing_tab()
+        # fill_password(reset) is allowed on the host of the mail's link and of the page it landed on.
+        landed = str(self.browser.current_page().get("url", "") or "")
+        self.reset_hosts.update(h for h in (bitwarden.site_host(url), bitwarden.site_host(landed)) if h)
         return _text(self.page_view("opened the password-reset link from the site's email (address hidden)",
                                     hide_url=True)
                      + "\n\n[jobo] Fill the new-password and confirm-password boxes with fill_password(ref, 'reset').")

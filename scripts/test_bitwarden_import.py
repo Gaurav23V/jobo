@@ -7,6 +7,8 @@
   [4] skip what exists (exact host; the standard item), idempotent second run
   [5] Bitwarden unavailable (locked, not logged in, no bw): fixed reason, non-zero, nothing written
   [6] a failing save: reported by host, fixed reason, non-zero, no value
+  [9] the jobo folder: items are created in it (the folder on --yes only, never on a dry run), "exists" is
+      decided inside it, archived items count, same host outside the folder does not
   [7] (every section above also checks the sentinel passwords never reach output or argv)
   [8] end to end through `main.py passwords import` in a subprocess
 
@@ -28,7 +30,7 @@ import bw_test_support  # noqa: E402  (first: stub bw, tripwire on the real one)
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from bw_test_support import Vault, login_item  # noqa: E402
+from bw_test_support import JOBO_FOLDER_ID, Vault, login_item  # noqa: E402
 
 PERSONAL = Path(tempfile.mkdtemp(prefix="jobo-pwimport-"))
 shutil.copytree(REPO / "personal.example", PERSONAL / "p")
@@ -120,6 +122,8 @@ items = v.items()
 std = v.item_named(STD_NAME)
 check("--yes: exit 0", code == 0)
 check("--yes: 4 items created", len(items) == 4)
+check("--yes: all four are in the jobo folder", len(v.items_in_folder("jobo")) == 4)
+check("--yes: no folder was created (it existed)", len(v.folders()) == 1)
 check("--yes: standard item holds the standard password", std is not None and std["login"]["password"] == STD_PW)
 check("--yes: standard item has no URI", std["login"]["uris"] == [])
 check("--yes: standard item is a login", std["type"] == 1)
@@ -266,6 +270,96 @@ check("vault locks mid-way: non-zero, says why, stops (the next host is not trie
 check("vault locks mid-way: the first two items were created", v.item_named(STD_NAME) is not None
       and v.item_named("a.example") is not None)
 
+# --- [9] the jobo folder ----------------------------------------------------------------
+set_secrets(secrets_all())
+OUT_FOLDER = {"object": "folder", "id": "folder-other", "name": "other"}
+# a dry run with no folder: prints the same lines and creates nothing (no folder either)
+v = Vault([], folder_exists=False)
+before = v.read()
+code, out = do(v)
+check("no folder, dry run: same lines as with a folder", out == want and code == 0)
+check("no folder, dry run: no folder and no item created", v.folders() == [] and v.items() == [] and v.read() == before)
+check("no folder, dry run: no `create` call", not calls(v, "create"))
+check("no folder, dry run: no 'would create folder' line", not any("folder" in x for x in out))
+# --yes creates the folder once, then all four items in it
+code, out = do(v, yes=True)
+check("no folder, --yes: exit 0 and four created lines", code == 0 and len([x for x in out if x.startswith("created: ")]) == 4)
+check("no folder, --yes: exactly one folder, named jobo", [f["name"] for f in v.folders()] == ["jobo"])
+fid = v.folders()[0]["id"]
+check("no folder, --yes: every item is in the new folder", len(v.items()) == 4 and all(i["folderId"] == fid for i in v.items()))
+check("no folder, --yes: `bw create folder` ran once, before the items, payload on stdin",
+      [e["argv"][2] for e in calls(v, "create")] == ["folder", "item", "item", "item", "item"]
+      and calls(v, "create")[0]["argv"] == ["--nointeraction", "create", "folder"] and calls(v, "create")[0]["stdin_bytes"] > 0)
+check("no folder, --yes: no output line mentions the folder", not any("folder" in x for x in out))
+check("no folder, --yes: no sentinel anywhere", no_secret(*out, v.argv_text()))
+# idempotent: the second run, with the folder now there
+n_before = len(calls(v, "create"))
+code, out = do(v, yes=True)
+check("no folder, second --yes: four skips, nothing created, still one folder",
+      code == 0 and out.count("skip (exists): " + "a.example") == 1 and len([x for x in out if x.startswith("skip (exists)")]) == 4
+      and len(calls(v, "create")) == n_before and len(v.folders()) == 1 and len(v.items()) == 4)
+
+# the same hosts OUTSIDE the folder (no folder / another folder) do not make the import skip
+v = Vault([login_item(STD_NAME, None, "", "pw-out-std", item_id="o-std", folder_id=None),
+           login_item("a", "a.example", EMAIL, "pw-out-a", item_id="o-a", folder_id=None),
+           login_item("b", "jobs.b.example", EMAIL, "pw-out-b", item_id="o-b", folder_id="folder-other"),
+           login_item("c", "acme.myworkdayjobs.com", EMAIL, "pw-out-c", item_id="o-c", folder_id="folder-other")],
+          folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, OUT_FOLDER])
+code, out = do(v)
+check("outside the folder, dry run: all four would be created", out[:4] == [f"would create: {STD_NAME}", "would create: a.example",
+      "would create: acme.myworkdayjobs.com", "would create: jobs.b.example"] and "4 to create, 0 already in Bitwarden." in out)
+code, out = do(v, yes=True)
+check("outside the folder, --yes: four created, none skipped",
+      code == 0 and len([x for x in out if x.startswith("created: ")]) == 4 and not any(x.startswith("skip") for x in out))
+check("outside the folder: the four new items are in the jobo folder", len(v.items_in_folder("jobo")) == 4)
+check("outside the folder: the outside items are untouched",
+      {i["id"]: (i["folderId"], i["login"]["password"]) for i in v.items() if i["id"].startswith("o-")}
+      == {"o-std": (None, "pw-out-std"), "o-a": (None, "pw-out-a"), "o-b": ("folder-other", "pw-out-b"),
+          "o-c": ("folder-other", "pw-out-c")})
+check("outside the folder: no edit call", not calls(v, "edit"))
+check("outside the folder: the standard item is the new one in the folder",
+      bw.Client(v.env()).standard_login().password == STD_PW)
+code, out = do(v, yes=True)
+check("outside the folder: a second run skips all four (idempotent)",
+      len([x for x in out if x.startswith("skip (exists): ")]) == 4 and len(v.items()) == 8)
+
+# archived items in the folder count as existing (bw hides them from a normal list)
+v = Vault([login_item(STD_NAME, None, "", "pw-arch-std", item_id="x-std", archived=True),
+           login_item("a", "a.example", EMAIL, "pw-arch-a", item_id="x-a", archived=True),
+           login_item("b", "jobs.b.example", EMAIL, "pw-live-b", item_id="x-b"),
+           login_item("c-out", "acme.myworkdayjobs.com", EMAIL, "pw-arch-c", item_id="x-c", archived=True, folder_id=None)])
+code, out = do(v)
+check("archived, dry run: archived items are 'skip (exists, archived)', live ones 'skip (exists)', the rest created",
+      out[:4] == [f"skip (exists, archived): {STD_NAME}", "skip (exists, archived): a.example",
+                  "would create: acme.myworkdayjobs.com", "skip (exists): jobs.b.example"]
+      and "1 to create, 3 already in Bitwarden." in out)
+snap = v.read()["items"]
+code, out = do(v, yes=True)
+check("archived, --yes: only the host whose archived item is outside the folder is created",
+      code == 0 and [x for x in out if x.startswith("created: ")] == ["created: acme.myworkdayjobs.com"] and len(v.items()) == 5)
+check("archived, --yes: archived and live items untouched", v.read()["items"][:4] == snap)
+code, out = do(v, yes=True)
+check("archived: a second run creates nothing", code == 0 and not any(x.startswith("created") for x in out)
+      and len(v.items()) == 5 and "0 to create, 4 already in Bitwarden." in out)
+check("archived: only the standard/site lookups asked for archived items", any("--archived" in e["argv"] for e in v.argv_log()))
+check("archived: no sentinel in output or argv", no_secret(*out, v.argv_text()))
+
+# only the standard item is archived
+set_secrets({"account_password": STD_PW})
+v = Vault([login_item(STD_NAME, None, "", "pw-arch-std", item_id="x-std", archived=True)])
+code, out = do(v, yes=True)
+check("archived standard item: skipped, nothing created", out[0] == f"skip (exists, archived): {STD_NAME}" and v.items() and len(v.items()) == 1
+      and not calls(v, "create"))
+set_secrets(secrets_all())
+
+# JOBO_BW_FOLDER: the import follows the custom folder
+v = Vault([login_item("a", "a.example", EMAIL, "pw-in-jobo")])
+code, out = do(v, yes=True, env=v.env(extra={"JOBO_BW_FOLDER": "Applications"}))
+apps = [f for f in v.folders() if f["name"] == "Applications"]
+check("custom folder: created, the import does not see a.example in the jobo folder, all four go into it",
+      code == 0 and len(apps) == 1 and "created: a.example" in out
+      and len([i for i in v.items() if i["folderId"] == apps[0]["id"]]) == 4)
+
 # --- [8] end to end through main.py -----------------------------------------------------
 set_secrets(secrets_all())
 v = Vault([])
@@ -306,6 +400,22 @@ r = cli("passwords", "import")
 check("main.py no legacy: exit 0 and says so", r.returncode == 0 and "Nothing to import" in r.stdout)
 r = cli("passwords", "--help")
 check("main.py passwords --help works and lists import", r.returncode == 0 and "import" in r.stdout)
+set_secrets(secrets_all())
+v = Vault([], folder_exists=False)
+base_env = v.env(extra={"JOBO_PERSONAL_DIR": str(PERSONAL / "p"), "PYTHON_DOTENV_DISABLED": "1", "JOBO_ATTACH_CANARY": "0"})
+base_env.pop("JOBO_CHROME_BIN", None)
+r = cli("passwords", "import")
+check("main.py, no folder, dry run: exit 0, nothing created (not even the folder)",
+      r.returncode == 0 and v.folders() == [] and v.items() == [] and r.stdout.count("would create: ") == 4)
+r = cli("passwords", "import", "--yes")
+check("main.py, no folder, --yes: the folder is created and holds the four items",
+      r.returncode == 0 and [f["name"] for f in v.folders()] == ["jobo"] and len(v.items_in_folder("jobo")) == 4
+      and len(v.items()) == 4)
+r = cli("passwords", "import", "--yes")
+check("main.py, no folder, again: idempotent", r.returncode == 0 and len(v.items()) == 4 and len(v.folders()) == 1
+      and r.stdout.count("skip (exists): ") == 4)
+check("main.py, no folder: no sentinel on stdout/stderr/argv", no_secret(r.stdout, r.stderr, v.argv_text()))
+set_secrets({})
 r = cli("passwords", "import", "--help")
 check("main.py import --help mentions --yes and the dry run", r.returncode == 0 and "--yes" in r.stdout
       and "dry run" in r.stdout.lower())

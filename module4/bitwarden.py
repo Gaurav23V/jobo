@@ -21,6 +21,12 @@ symlink, not owned by you, or readable by group/other (mode must be 0600) is ref
 Lookups for a site match the item's URI host EXACTLY (lowercased, `www.` stripped), in code:
 Bitwarden's own domain matching would lump every tenant of a shared ATS domain
 (*.myworkdayjobs.com) together.
+
+Scope: jobo only ever reads, creates or edits login items in ONE Bitwarden folder (JOBO_BW_FOLDER,
+default "jobo"). Items outside it are invisible to jobo: never typed, never edited. Every list is
+filtered by folder id in code as well as by `--folderid` (bw ORs several filters together), and an
+edit re-checks the item's folder first. The folder is created (over stdin, like items) the first
+time something is saved.
 """
 
 from __future__ import annotations
@@ -39,7 +45,6 @@ import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -50,19 +55,23 @@ REPO = Path(__file__).resolve().parents[1]
 # The fixed reasons. These are the only texts that ever describe a Bitwarden problem.
 LOCKED = "Bitwarden is locked"
 NOT_LOGGED_IN = "Bitwarden is not logged in"
-NOT_INSTALLED = "Bitwarden CLI (bw) is not installed"
+NOT_INSTALLED = "Bitwarden CLI is not installed"  # no parentheses: the stored needs-you status strips them
 UNSAFE_SESSION = "Bitwarden session file is unsafe"
 NO_ANSWER = "Bitwarden did not answer"
-NO_STANDARD = "no standard job-site password item in Bitwarden"
+NO_STANDARD = "no standard job-site password item in the Bitwarden jobo folder"
 AMBIGUOUS = "several Bitwarden items match this site"
 SAVE_FAILED = "Bitwarden could not save the password"
-REASONS = (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION, NO_ANSWER, NO_STANDARD, AMBIGUOUS, SAVE_FAILED)
+ARCHIVED = "a matching Bitwarden item is archived"
+REASONS = (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION, NO_ANSWER, NO_STANDARD, AMBIGUOUS, SAVE_FAILED,
+           ARCHIVED)
 
 BIN_ENV = "JOBO_BW_BIN"
 SESSION_FILE_ENV = "JOBO_BW_SESSION_FILE"
 STANDARD_ITEM_ENV = "JOBO_BW_STANDARD_ITEM"
 LOCK_FILE_ENV = "JOBO_BW_LOCK_FILE"
 TIMEOUT_ENV = "JOBO_BW_TIMEOUT_SEC"
+FOLDER_ENV = "JOBO_BW_FOLDER"
+DEFAULT_FOLDER = "jobo"
 DEFAULT_STANDARD_ITEM = "jobo job-site password"
 DEFAULT_TIMEOUT_SEC = 45.0
 LOCK_WAIT_SEC = 120.0
@@ -98,6 +107,11 @@ def lock_file_path(env: Mapping | None = None) -> Path:
 def standard_item_name(env: Mapping | None = None) -> str:
     raw = str((os.environ if env is None else env).get(STANDARD_ITEM_ENV, "") or "").strip()
     return raw or DEFAULT_STANDARD_ITEM
+
+
+def folder_name(env: Mapping | None = None) -> str:
+    raw = str((os.environ if env is None else env).get(FOLDER_ENV, "") or "").strip()
+    return raw or DEFAULT_FOLDER
 
 
 def site_host(value: str) -> str:
@@ -199,6 +213,8 @@ class Login:
     username: str
     password: str = field(repr=False)
     hosts: tuple[str, ...] = ()
+    folder_id: str = ""
+    archived: bool = False
 
 
 def _uri_hosts(item: dict) -> tuple[str, ...]:
@@ -214,14 +230,14 @@ def _login_of(item: dict) -> Login | None:
     if not isinstance(password, str) or not password:
         return None
     return Login(item_id=str(item.get("id") or ""), name=str(item.get("name") or ""),
-                 username=str(login.get("username") or ""), password=password, hosts=_uri_hosts(item))
+                 username=str(login.get("username") or ""), password=password, hosts=_uri_hosts(item),
+                 folder_id=str(item.get("folderId") or ""), archived=bool(item.get("archivedDate")))
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+GENERATED_LENGTH = 22
 
 
-def generate_password(length: int = 22) -> str:
+def generate_password(length: int = GENERATED_LENGTH) -> str:
     """A new site password: long, upper + lower + digit + symbol, starts with a letter, and only
     characters every ATS accepts in a password box (no quotes, backslash, angle brackets, space)."""
     upper, lower, digits, symbols = string.ascii_uppercase, string.ascii_lowercase, string.digits, "!@#$%^*-_=+"
@@ -256,6 +272,8 @@ class Client:
         except ValueError:
             self.timeout = DEFAULT_TIMEOUT_SEC
         self.standard_name = standard_item_name(self.env)
+        self.folder = folder_name(self.env)
+        self._folder_id: str | None = None
         self._lock_fh = None
         self._lock_depth = 0
         self._synced = False
@@ -378,20 +396,51 @@ class Client:
         except BitwardenUnavailable:
             pass  # offline: the local copy is what there is
 
-    def _search(self, text: str) -> list[dict]:
+    def folder_id(self, *, create: bool = False) -> str:
+        """The id of jobo's folder ("" when it does not exist and `create` is false). Exact name match."""
+        if self._folder_id:
+            return self._folder_id
+        key = self.require_unlocked()
+        with self.serialized():
+            found = self._json(["list", "folders", "--search", self.folder], session=key)
+            for f in found if isinstance(found, list) else []:
+                if isinstance(f, dict) and f.get("id") and str(f.get("name") or "") == self.folder:
+                    self._folder_id = str(f["id"])
+                    return self._folder_id
+            if not create:
+                return ""
+            try:
+                made = self._json(["create", "folder"], session=key, stdin_text=_encode({"name": self.folder}))
+            except BitwardenUnavailable:
+                raise BitwardenUnavailable(SAVE_FAILED) from None
+        if not isinstance(made, dict) or not made.get("id"):
+            raise BitwardenUnavailable(SAVE_FAILED)
+        self._folder_id = str(made["id"])
+        return self._folder_id
+
+    def _search(self, text: str, *, archived: bool = False) -> list[dict]:
+        """Items matching `text` that are IN jobo's folder (filtered in code too). Nothing if the folder is missing."""
         key = self.require_unlocked()
         with self.serialized():
             self._sync_once(key)
-            items = self._json(["list", "items", "--search", text], session=key)
-        return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+            folder = self.folder_id()
+            if not folder:
+                return []
+            # one filter + search: bw ANDs a search with a filter but ORs two filters, so --archived
+            # is not combined with --folderid; the folder is enforced in code below.
+            args = ["list", "items", "--search", text] + (["--archived"] if archived else ["--folderid", folder])
+            items = self._json(args, session=key)
+        return [i for i in items if isinstance(i, dict) and i.get("folderId") == folder
+                and bool(i.get("archivedDate")) == archived] if isinstance(items, list) else []
 
-    def site_logins(self, host: str) -> list[Login]:
-        """Login items with a URI whose host equals `host` exactly (and a password)."""
+    def site_logins(self, host: str, *, archived: bool = False) -> list[Login]:
+        """Login items in jobo's folder with a URI whose host equals `host` exactly (and a password).
+        archived=True looks at archived items instead (bw hides them from a normal list)."""
         host = site_host(host)
         if not host:
             return []
         out = []
-        for item in self._search(host):
+        for item in self._search(host, archived=archived):
             login = _login_of(item)
             if login and host in login.hosts:
                 out.append(login)
@@ -408,9 +457,9 @@ class Client:
             return mine[0]
         raise BitwardenUnavailable(AMBIGUOUS)
 
-    def standard_logins(self) -> list[Login]:
+    def standard_logins(self, *, archived: bool = False) -> list[Login]:
         want = self.standard_name.strip().lower()
-        return [lg for lg in (_login_of(i) for i in self._search(self.standard_name))
+        return [lg for lg in (_login_of(i) for i in self._search(self.standard_name, archived=archived))
                 if lg and lg.name.strip().lower() == want]
 
     def standard_login(self) -> Login:
@@ -430,6 +479,12 @@ class Client:
 
     def _create(self, item: dict) -> str:
         key = self.require_unlocked()
+        try:
+            item["folderId"] = self.folder_id(create=True)
+        except BitwardenUnavailable as e:
+            if e.reason in (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION):
+                raise
+            raise BitwardenUnavailable(SAVE_FAILED) from None
         try:
             data = self._json(["create", "item"], session=key, stdin_text=_encode(item))
         except BitwardenUnavailable:
@@ -455,20 +510,18 @@ class Client:
             notes or "created by jobo: the one password jobo uses for job-site accounts it creates"))
 
     def update_password(self, item_id: str, new_password: str) -> None:
-        """Set the item's password; the old one goes into the item's passwordHistory explicitly."""
+        """Set the item's password. Only an item in jobo's folder is touched. The old password goes into
+        the item's history by bw itself (its edit appends it once, keeps five); nothing is sent for that."""
         if not item_id or not new_password:
             raise BitwardenUnavailable(SAVE_FAILED)
         key = self.require_unlocked()
         try:
             with self.serialized():
+                folder = self.folder_id()
                 item = self._json(["get", "item", item_id], session=key)
-                if not isinstance(item, dict) or not isinstance(item.get("login"), dict):
+                if (not folder or not isinstance(item, dict) or item.get("folderId") != folder
+                        or not isinstance(item.get("login"), dict) or item.get("deletedDate")):
                     raise BitwardenUnavailable(SAVE_FAILED)
-                old = item["login"].get("password")
-                history = [h for h in (item.get("passwordHistory") or []) if isinstance(h, dict)]
-                if old and old != new_password and not (history and history[0].get("password") == old):
-                    history.insert(0, {"lastUsedDate": _now_iso(), "password": old})
-                item["passwordHistory"] = history or None
                 item["login"]["password"] = new_password
                 done = self._json(["edit", "item", item_id], session=key, stdin_text=_encode(item))
         except BitwardenUnavailable:

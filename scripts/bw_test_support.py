@@ -11,10 +11,16 @@ The real `bw` is never run by any test. Importing this module:
     vault.json  {"state": "unlocked" | "locked" | "unauthenticated",
                  "session_token": "<token BW_SESSION must equal>",
                  "items": [<bw item JSON>...], "next_id": 1,
+                 "folders": [{"object": "folder", "id": "folder-jobo", "name": "jobo"}], "next_folder_id": 1,
                  "sleep_sec": 0.0,            # every invocation sleeps this long (concurrency tests)
                  "fail_commands": ["edit"]}   # these commands exit 1 (save-fails tests)
     argv.log    one JSON object per invocation: {"argv": [...], "stdin_bytes": N, "has_session": bool,
                                                   "overlap": bool}  (overlap: another invocation was running)
+
+The stub follows real bw 2026.11.2 where jobo depends on it: `--search` matches name / username / URI host /
+notes / id prefix (never the URI path), a search plus a filter is AND, two filters (--archived, --folderid)
+are OR, archived items are hidden unless --archived, and `edit item` ignores any sent passwordHistory and
+appends the old password itself (keeping five). Items live in the folder "jobo" (JOBO_FOLDER_ID) by default.
 """
 
 from __future__ import annotations
@@ -28,6 +34,8 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+JOBO_FOLDER_ID = "folder-jobo"
+ARCHIVED_DATE = "2026-01-02T03:04:05.000Z"
 FAKE_BW = REPO / "scripts" / "fake_bw.py"
 _REAL = shutil.which("bw")
 REAL_BW = os.path.realpath(_REAL) if _REAL else ""
@@ -97,11 +105,12 @@ def cleanup() -> None:
 
 
 def login_item(name: str, host: str | None, username: str, password: str, *, item_id: str = "", history=None,
-               match: int = 1) -> dict:
-    """A bw login item (type 1)."""
+               match: int = 1, folder_id: str | None = JOBO_FOLDER_ID, archived: bool = False) -> dict:
+    """A bw login item (type 1). It is in the jobo folder unless folder_id is None (no folder) or another id;
+    archived=True sets archivedDate."""
     uris = [{"match": match, "uri": f"https://{host}/login"}] if host else []
-    item = {"type": 1, "name": name, "notes": "", "favorite": False, "organizationId": None, "folderId": None,
-            "reprompt": 0, "fields": [], "deletedDate": None,
+    item = {"type": 1, "name": name, "notes": "", "favorite": False, "organizationId": None, "folderId": folder_id,
+            "reprompt": 0, "fields": [], "deletedDate": None, "archivedDate": ARCHIVED_DATE if archived else None,
             "login": {"username": username, "password": password, "totp": None, "uris": uris}}
     if item_id:
         item["id"] = item_id
@@ -113,7 +122,9 @@ def login_item(name: str, host: str | None, username: str, password: str, *, ite
 class Vault:
     """A stub vault in its own temp dir. `env()` is what a Client / tool server must run with."""
 
-    def __init__(self, items=None, *, state: str = "unlocked", token: str = "stub-session-token-0001"):
+    def __init__(self, items=None, *, state: str = "unlocked", token: str = "stub-session-token-0001",
+                 folders=None, folder_exists: bool = True):
+        """folders: explicit folder list (wins); else the jobo folder, or none at all if folder_exists is False."""
         self.tmp = guard_environment()
         self.dir = Path(tempfile.mkdtemp(prefix="vault-", dir=self.tmp))
         self.token = token
@@ -122,7 +133,10 @@ class Vault:
             item.setdefault("id", f"item-{n:03d}")
         self.path = self.dir / "vault.json"
         self.argv_path = self.dir / "argv.log"
+        if folders is None:
+            folders = [{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}] if folder_exists else []
         self.write({"state": state, "session_token": token, "items": items, "next_id": len(items) + 1,
+                    "folders": [dict(f) for f in folders], "next_folder_id": 1,
                     "sleep_sec": 0.0, "fail_commands": []})
         self.argv_path.write_text("")
 
@@ -142,6 +156,14 @@ class Vault:
 
     def items(self) -> list[dict]:
         return self.read()["items"]
+
+    def folders(self) -> list[dict]:
+        return self.read().get("folders") or []
+
+    def items_in_folder(self, name: str) -> list[dict]:
+        """Items whose folderId is the id of a folder called exactly `name`."""
+        ids = {f.get("id") for f in self.folders() if f.get("name") == name}
+        return [i for i in self.items() if i.get("folderId") in ids and i.get("folderId") is not None]
 
     def item_named(self, name: str) -> dict | None:
         return next((i for i in self.items() if i.get("name") == name), None)

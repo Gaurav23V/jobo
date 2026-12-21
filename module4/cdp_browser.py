@@ -31,6 +31,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from module4 import submission_audit
+
 try:  # websocket-client is a project dependency
     import websocket
 except ImportError:  # pragma: no cover
@@ -153,6 +155,9 @@ _HOLDS_TEXT = {"button", "link", "heading", "option", "tab", "menuitem", "checkb
 
 
 def _clean(text: str, limit: int = 300) -> str:
+    # Scrub the RAW text first: once quotes are swapped and whitespace is collapsed, a password with a
+    # `"` or a double space no longer matches itself (and a cut at `limit` would leave a prefix).
+    text = submission_audit.scrub_passwords(str(text or ""))
     text = re.sub(r"\s+", " ", str(text or "")).strip().replace('"', "'")
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -172,7 +177,7 @@ class Snapshot:
     title: str = ""
 
 
-def render_ax_tree(nodes: list[dict], first_ref: int, *, full: bool = False) -> Snapshot:
+def render_ax_tree(nodes: list[dict], first_ref: int, *, full: bool = False, secret=frozenset()) -> Snapshot:
     """Accessibility nodes (Accessibility.getFullAXTree) -> `- role "name" [ref=eN]` lines."""
     by_id = {n["nodeId"]: n for n in nodes}
     if not nodes:
@@ -216,8 +221,10 @@ def render_ax_tree(nodes: list[dict], first_ref: int, *, full: bool = False) -> 
                         line += f" [url={_clean(href, 200)}]"
                 # A password box. Chrome does not always set `protected`; it shows the value as a run
                 # of bullets, whose COUNT is the password's length: never print that either.
-                protected = _prop(node, "protected") in (True, "true") or (
-                    isinstance(value, str) and value != "" and set(value) <= _MASK_CHARS)
+                # `secret`: backend ids of every element fill_password filled, masked whatever their type is NOW
+                # (a site's "show password" toggle flips type=password to text and the value would be shown).
+                protected = (_prop(node, "protected") in (True, "true") or backend in secret or (
+                    isinstance(value, str) and value != "" and set(value) <= _MASK_CHARS))
                 if (value not in (None, "") and not protected
                         and role in ("textbox", "searchbox", "combobox", "spinbutton", "slider")):
                     line += f": {_clean(value, 120)}"
@@ -301,9 +308,85 @@ _PASSWORD_INFO_JS = """function() {
   const doc = this.ownerDocument;
   return {tag, type: String(this.type || '').toLowerCase(), disabled: !!this.disabled, readOnly: !!this.readOnly,
           visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none',
-          host: String((doc && doc.location && doc.location.hostname) || '')};
+          host: String((doc && doc.location && doc.location.hostname) || ''), maxLength: this.maxLength};
 }"""
-_HOLDS_JS = "function(t) { return this.value === t; }"
+# Set a password on THIS element only (native setter + input/change), in the element's own document,
+# and prove it from inside the page: the target holds exactly the text, no other field of this page or of
+# any same-origin frame changed. Returns a short status word, never a value. On any failure everything
+# that could have received the text is cleared again.
+_SET_SECRET_JS = """async function(text, expectedHost) {
+  const el = this;
+  if (!el.isConnected || !(el instanceof HTMLInputElement)) return 'gone';
+  const doc = el.ownerDocument;
+  if (String((doc.location && doc.location.hostname) || '') !== expectedHost) return 'moved';
+  if (el.type !== 'password' || el.disabled || el.readOnly) return 'not_password';
+  if (el.maxLength >= 0 && text.length > el.maxLength) return 'too_long';
+  const docs = [];
+  const gather = (d) => { docs.push(d);
+    for (const f of d.querySelectorAll('iframe,frame')) { try { if (f.contentDocument) gather(f.contentDocument); } catch (e) {} } };
+  let root = doc; try { root = window.top.document; } catch (e) {}
+  gather(root); if (!docs.includes(doc)) gather(doc);
+  const fields = () => docs.flatMap(d => [...d.querySelectorAll('input,textarea,select')]);
+  const before = new Map(fields().map(f => [f, f.value]));
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  const fire = (n) => { n.dispatchEvent(new Event('input', {bubbles: true})); n.dispatchEvent(new Event('change', {bubbles: true})); };
+  el.setAttribute('data-jobo-secret', '1');
+  setter.call(el, text);
+  fire(el);
+  await new Promise(r => setTimeout(r, 60));   // let the page's own handlers run before judging
+  const others = fields().filter(f => f !== el);
+  const changed = (f) => (before.has(f) ? before.get(f) !== f.value : f.value !== '');
+  const moved = others.some(changed);
+  const kept = el.isConnected && el.value === text;
+  if (kept && !moved) return 'ok';
+  const wipe = (n) => { try { setter.call(n, ''); fire(n); } catch (e) { n.value = ''; } };
+  wipe(el);
+  for (const f of others) { if (changed(f) && String(f.value).includes(text)) { try { f.value = before.get(f) || ''; fire(f); } catch (e) {} } }
+  return moved ? 'other_changed' : 'not_kept';
+}"""
+_CLEAR_SECRET_JS = """function() {
+  try {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(this, '');
+    this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true}));
+  } catch (e) {}
+  return true;
+}"""
+# Screenshot mask: glyphs of password boxes (and of every element fill_password filled, whatever its type
+# is now) are drawn transparent while the picture is taken; the previous inline style is put back after.
+_MASK_ONE_JS = """function() {
+  if (this.__joboPrevStyle !== undefined) return true;
+  this.__joboPrevStyle = this.getAttribute('style');
+  for (const [k, v] of [['-webkit-text-fill-color', 'transparent'], ['color', 'transparent'],
+                        ['text-shadow', 'none'], ['caret-color', 'transparent']]) this.style.setProperty(k, v, 'important');
+  return true;
+}"""
+_UNMASK_ONE_JS = """function() {
+  if (this.__joboPrevStyle === undefined) return true;
+  const prev = this.__joboPrevStyle; delete this.__joboPrevStyle;
+  if (prev === null) this.removeAttribute('style'); else this.setAttribute('style', prev);
+  return true;
+}"""
+_MASK_PAGE_JS = """(function(mask) {
+  const docs = [];
+  const gather = (d) => { docs.push(d);
+    for (const f of d.querySelectorAll('iframe,frame')) { try { if (f.contentDocument) gather(f.contentDocument); } catch (e) {} } };
+  try { gather(window.top.document); } catch (e) { gather(document); }
+  let n = 0;
+  for (const d of docs) for (const el of d.querySelectorAll('input[type=password],[data-jobo-secret]')) {
+    if (mask) {
+      if (el.__joboPrevStyle !== undefined) continue;
+      el.__joboPrevStyle = el.getAttribute('style');
+      for (const [k, v] of [['-webkit-text-fill-color', 'transparent'], ['color', 'transparent'],
+                            ['text-shadow', 'none'], ['caret-color', 'transparent']]) el.style.setProperty(k, v, 'important');
+      n++;
+    } else if (el.__joboPrevStyle !== undefined) {
+      const prev = el.__joboPrevStyle; delete el.__joboPrevStyle;
+      if (prev === null) el.removeAttribute('style'); else el.setAttribute('style', prev);
+    }
+  }
+  return n;
+})"""
 
 
 def _decode_json(text: str):
@@ -325,6 +408,7 @@ class Browser:
         self.refs: dict[int, dict] = {}
         self.last_issued = 0
         self.dialog_notes: list[str] = []
+        self.secret_backends: set[int] = set()  # elements fill_password has filled (never shown, never typed into by the model)
 
     # -- targets -----------------------------------------------------------
 
@@ -452,7 +536,7 @@ class Browser:
             # The page websocket dropped or hung: reading is safe to repeat on a new one.
             self.sync(follow_new=False)
             nodes = self._s().call("Accessibility.getFullAXTree").get("nodes") or []
-        snap = render_ax_tree(nodes, self.next_ref, full=full)
+        snap = render_ax_tree(nodes, self.next_ref, full=full, secret=self.secret_backends)
         self.refs = snap.refs
         if snap.refs:
             self.next_ref = max(snap.refs) + 1
@@ -601,14 +685,30 @@ class Browser:
         backend = self.ref_info(ref)["backend"]
         return dict(self._call_on(backend, _PASSWORD_INFO_JS) or {})
 
-    def type_secret(self, ref, text: str) -> bool:
-        """Put `text` (a password) into the input behind `ref` and say whether the field now holds
-        exactly that. Nothing here returns, logs or raises with the text: the CDP calls carry it
-        in their params, and neither Session.call nor CdpError ever prints params."""
+    def is_secret(self, ref) -> bool:
+        """Did fill_password fill the element behind this ref? (it stays secret whatever its type becomes)"""
+        try:
+            return self.ref_info(ref)["backend"] in self.secret_backends
+        except CdpError:
+            return False
+
+    def type_secret(self, ref, text: str, expected_host: str) -> str:
+        """Put `text` (a password) into the input behind `ref`, and ONLY into it: no focus, no key events,
+        no `Input.insertText` (those go to whatever has focus, which a page can move). The page-side script
+        sets the value on this element itself and proves, in the page, that it holds exactly the text and
+        that no other field changed (it clears everything again otherwise). Returns 'ok' or a short reason
+        word (gone / moved / not_password / too_long / not_kept / other_changed). Nothing here returns,
+        logs or raises with the text; CDP params are never printed by Session.call or CdpError."""
         backend = self.ref_info(ref)["backend"]
-        self._call_on(backend, _FOCUS_SELECT_JS)
-        self._s().call("Input.insertText", {"text": text})
-        return bool(self._call_on(backend, _HOLDS_JS, (text,)))
+        self.secret_backends.add(backend)  # from now on never shown, even if the call below fails half way
+        return str(self._call_on(backend, _SET_SECRET_JS, (text, expected_host)) or "gone")
+
+    def clear_secret(self, ref) -> None:
+        """Best effort: empty the element behind `ref` (after a failure that may have left a password in it)."""
+        try:
+            self._call_on(self.ref_info(ref)["backend"], _CLEAR_SECRET_JS)
+        except CdpError:
+            pass
 
     def press(self, key: str) -> None:
         spec = _KEYS.get(key.strip().lower().replace(" ", "")) if key.strip() else None
@@ -639,7 +739,26 @@ class Browser:
                                                     "deltaX": 0, "deltaY": sign * h * 0.8})
         time.sleep(0.3)
 
+    def _mask_secrets(self, mask: bool) -> None:
+        """Draw the text of every password box (and every element fill_password filled) transparent, or
+        put it back. Never raises: a page that cannot be reached just stays as it is."""
+        try:
+            self._s().evaluate(f"({_MASK_PAGE_JS})({'true' if mask else 'false'})")
+        except CdpError:
+            pass
+        for backend in list(self.secret_backends):
+            try:
+                self._call_on(backend, _MASK_ONE_JS if mask else _UNMASK_ONE_JS)
+            except CdpError:
+                pass
+
     def screenshot(self) -> bytes:
         self.sync(follow_new=True)
-        data = self._s().call("Page.captureScreenshot", {"format": "jpeg", "quality": 60}).get("data") or ""
+        # A screenshot shows the glyphs of a password box (bullets: their number is the password's length,
+        # and a "show password" toggle shows the password itself). Hide them for the capture only.
+        self._mask_secrets(True)
+        try:
+            data = self._s().call("Page.captureScreenshot", {"format": "jpeg", "quality": 60}).get("data") or ""
+        finally:
+            self._mask_secrets(False)
         return base64.b64decode(data)
