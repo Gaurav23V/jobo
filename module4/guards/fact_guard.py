@@ -1,8 +1,8 @@
 """No made-up postal codes or street numbers typed by hand (GHO-101).
 
-NEED_FIELD already refuses them (module4/agent_driver.py). This is the same
-check for browser_type, so a field the agent types into directly is held to
-the same rule: the field's accessible name comes from the latest snapshot
+set_field already refuses them (module4/agent_driver.py). This is the same
+check for a value typed straight into a field (type_text), so that route is held
+to the same rule: the field's accessible name comes from the latest page view
 (account_guard._REF_NAMES), the rule from policy/made_up_values.py.
 
 Fails open on anything unexpected; a matching rule fails closed.
@@ -10,24 +10,13 @@ Fails open on anything unexpected; a matching rule fails closed.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from pathlib import Path
 
+from policy import made_up_values as rules
+
 _REPO = Path(__file__).resolve().parents[2]
-
-
-def _load_rules():
-    spec = importlib.util.spec_from_file_location(
-        "jobo_browser_made_up_values", _REPO / "policy" / "made_up_values.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-rules = _load_rules()
 
 
 def _personal_dir() -> Path:

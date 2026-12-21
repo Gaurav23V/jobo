@@ -10,8 +10,9 @@ Covers:
   * budget_guard: `five_hour` parsing, the session threshold decision, the
     pause-or-stop arithmetic, the usage log line
   * runner: between-job gate pauses until the reset and goes on; stops when
-    the reset lands past the deadline; a 429 "session limit" mid-agent pauses
-    instead of ending the run; the run stop flag cuts a pause short
+    the reset lands past the deadline; a 429 "session limit" mid-agent stops the
+    stage at the hit (no usage re-read, no pause: OpenCode's fallback already ran); the run stop flag cuts a
+    pause short
 
 Offline: temporary SQLite DB, fake clock, no browser, no model, no network.
 """
@@ -216,15 +217,13 @@ def run(ids, *, clock, usage, outcomes=None, deadline_sec=4 * 3600):
             st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
             st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
             st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
-            st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+            st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+            st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
             st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
             st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
             st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
             st.enter_context(patch.object(runner.constants, "stage_deadline_seconds", return_value=deadline_sec))
-            # Stub the attach canary: on its own it launches a real Hermes agent.
-            result = runner.run_module4(
-                session, budget_check=lambda: usage(clock),
-                attach_check=lambda cdp, name: agent_driver.AttachCheck(True, "test"))
+            result = runner.run_module4(session, budget_check=lambda: usage(clock))
         rows = {j.id: j for j in session.query(JobModel).all()}
         return result, spawned, rows
     finally:
@@ -295,7 +294,9 @@ def test_runner_gate():
 
 def test_runner_429():
     print("\n[4] runner: 429 'session limit' mid-agent")
-    # Job 2's agent dies on the 429; the endpoint then says full, reset in 30 min.
+    # Job 2's agent dies on the 429 (OpenCode's own model fallback already ran, so both models are out).
+    # The runner does not read the usage endpoint after that hit any more: it stops the stage, no pause.
+    # (The Hermes runner used to re-read it and wait for the 5-hour reset; see runner.py, "usage limit".)
     clock = Clock()
     reset_holder = {}
 
@@ -314,15 +315,16 @@ def test_runner_429():
 
     result, spawned, rows = run([1, 2, 3, 4], clock=clock, usage=usage,
                                 outcomes=agent_429_then_ok({2: LIMIT_429}))
-    check("queue goes on after the reset", spawned == [1, 2, 3, 4], str(spawned))
+    check("stage stops at the hit: jobs 3 and 4 untouched", spawned == [1, 2], str(spawned))
     check("cut-off job not retried this run", spawned.count(2) == 1)
     check("cut-off job not charged", (rows[2].module4_attempts or 0) == 0 and not rows[2].applied)
     check("it is an infra failure", result.infra_failures == 1, str(result.infra_failures))
-    check("one pause, ~30 min", result.session_pauses == 1
-          and abs(clock.slept - (30 * 60 + budget_guard.SESSION_RESET_SLACK_SEC)) < 1, str(clock.slept))
-    check("no ABORTED line", not any(d.startswith("ABORTED") for d in result.details))
+    check("no pause, no sleep", result.session_pauses == 0 and clock.slept == 0, f"{result.session_pauses} {clock.slept}")
+    check("ABORTED line names the usage limit", any(d.startswith("ABORTED: model usage limit") for d in result.details),
+          str(result.details))
+    check("untouched jobs keep their attempts", all((rows[j].module4_attempts or 0) == 0 for j in (3, 4)))
 
-    # Same 429, but the reset is past the deadline: stop as before.
+    # Same 429, reset past the deadline: stops at the hit as well.
     clock = Clock()
     reset_holder.clear()
 
@@ -335,7 +337,6 @@ def test_runner_429():
                              outcomes=agent_429_then_ok({2: LIMIT_429}))
     check("late reset: stage stops at the hit", spawned == [1, 2], str(spawned))
     check("still reported as a usage-limit stop", any("usage limit" in d for d in result.details))
-    check("and as a session stop", bool(result.session_limit_stop))
 
     # A weekly-limit 429 (weekly stop set) never pauses for the 5h reset.
     clock = Clock()

@@ -21,8 +21,6 @@ cp "$REAL_REPO/scripts/daily_pipeline.sh" "$REAL_REPO/scripts/lib_review_webhook
 # The temp repo has no .env, so the post-run review webhook (GHO-44) can never
 # reach the real routine from here; case 11 points it at a dead local port.
 rm -f "$TMP/repo/.env"
-# The directsdk session-title preflight (GHO-10, GHO-53) is not under test here.
-printf 'print("directsdk title fix: present")\n' > "$TMP/repo/scripts/check_directsdk_title.py"
 
 cat > "$TMP/gate_stub.py" <<'EOF'
 import os, sys
@@ -213,7 +211,7 @@ echo "11. jobfound stage fails -> the run goes on, its verdict says FAILED (GHO-
 run_pipeline "0.10" FAKE_FAIL_STAGES=collect-jobfound
 check "$([ "$(stages)" = "collector collect-jobfound replies needs enrich prefilter triage apply" ] && echo yes || echo no)" "every stage still ran (ran: '$(stages)')"
 check "$([ "$RC" -eq 1 ] && [ "$(verdict 'v["overall"]')" = FAILED ] && echo yes || echo no)" "exit 1, overall FAILED (rc=$RC)"
-check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:FAILED,replies:OK,needs_check:OK,enrich:OK,prefilter:OK,triage:OK,directsdk_patch:OK,apply:OK" ] && echo yes || echo no)" "stage verdicts: jobfound:FAILED, the rest OK"
+check "$([ "$(verdict '",".join(s["stage"]+":"+s["verdict"] for s in v["stages"])')" = "collector:OK,jobfound:FAILED,replies:OK,needs_check:OK,enrich:OK,prefilter:OK,triage:OK,apply:OK" ] && echo yes || echo no)" "stage verdicts: jobfound:FAILED, the rest OK"
 
 echo
 echo "12. JOBO_JOBFOUND_ENABLED=0 -> jobfound stage off, verdict DISABLED"

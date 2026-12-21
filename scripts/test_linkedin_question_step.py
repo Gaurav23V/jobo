@@ -16,6 +16,9 @@ as probed on 2026-10-31, served under a linkedin.com URL.
 
 Self-isolated: own headless Chromium on a random port, never 9333.
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
@@ -61,7 +64,7 @@ def amounts() -> None:
 def browser_part() -> None:
     with tempfile.TemporaryDirectory(prefix="jobo-gho112-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile,
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

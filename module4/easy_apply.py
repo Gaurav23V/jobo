@@ -2,9 +2,9 @@
 
 TODO item 18 (2026-10-11 run): 13 of 27 applications went out through Easy
 Apply with LinkedIn's saved, pre-selected resume (the user's old one). See
-hermes_plugin/jobo-browser/resume_guard.py for the real modal's structure and
-the decision rule; this module loads that file by path so the driver and the
-Hermes plugin share one probe and one rule.
+module4/guards/resume_guard.py for the real modal's structure and the decision
+rule; this module imports it so the driver and the tool server's veto share one
+probe and one rule.
 
 Driver-side pieces:
   * upload_and_select(): the NEED_UPLOAD path while an Easy Apply modal is
@@ -22,7 +22,6 @@ Driver-side pieces:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import time
@@ -30,13 +29,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from module4 import uploader
+from module4.guards import resume_guard as guard
 
 logger = logging.getLogger(__name__)
 
-_GUARD_PATH = Path(__file__).resolve().parents[1] / "hermes_plugin" / "jobo-browser" / "resume_guard.py"
-_spec = importlib.util.spec_from_file_location("jobo_resume_guard_shared", _GUARD_PATH)
-guard = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
-_spec.loader.exec_module(guard)  # type: ignore[union-attr]
 
 CHOOSER_WAIT_SEC = 4.0
 CARD_WAIT_SEC = 25.0
@@ -297,7 +293,7 @@ def external_dismiss_gate(cdp_url: str, expected: str, state: dict) -> tuple[boo
     """(allowed, reason) before a Cancel/Close/Skip click on a non-LinkedIn
     page: refused while an open dialog holds a resume field and this job's
     resume upload failed (GHO-100, see resume_guard.judge_dismiss).
-    An unreadable page passes; the plugin's veto reads it again."""
+    An unreadable page passes; the tool server's veto reads it again."""
     if not str(state.get("resume_upload_failed") or "").strip():
         return True, "no upload of this job's resume has failed"
     try:
@@ -313,7 +309,7 @@ def external_submit_gate(cdp_url: str, expected: str, state: dict) -> tuple[bool
 
     Fails CLOSED only when an upload of this job's resume already failed (the
     page is the one thing that could still prove the file landed); otherwise
-    an unreadable page passes, as the plugin's veto does.
+    an unreadable page passes, as the tool server's veto does.
     """
     if int(state.get("resume_uploads_ok") or 0) > 0 or state.get("verified"):
         return True, "this job's resume upload was verified", False

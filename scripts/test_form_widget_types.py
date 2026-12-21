@@ -3,6 +3,9 @@
 uv run python scripts/test_form_widget_types.py [--vendor /tmp/renderer.js] [--legacy]
 The optional vendor bundle is mounted locally; no network or real application.
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import argparse
 import importlib.util
 import json
@@ -28,7 +31,7 @@ def main():
         results.append(bool(ok))
         print(f"{'PASS' if ok else 'FAIL'} {name}" + (f' {detail}' if detail else ''), flush=True)
     with tempfile.TemporaryDirectory(prefix='jobo-widget-', ignore_cleanup_errors=True) as profile:
-        proc = subprocess.Popen(['/usr/bin/chromium', '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--remote-debugging-port=0', '--user-data-dir='+profile, 'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen([_tb.chromium_bin(), '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--remote-debugging-port=0', '--user-data-dir='+profile, 'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             portfile = Path(profile)/'DevToolsActivePort'
             for _ in range(100):

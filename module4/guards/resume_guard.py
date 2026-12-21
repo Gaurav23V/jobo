@@ -33,13 +33,13 @@ may happen:
     job's upload name (<First>_<Last>_Resume_<job>_<hash>.pdf, module4/
     upload_names.py), or, on a step that shows no resume at all, when the
     driver verified that card earlier in this job (state file).
-  * check_tool_call() is the Hermes pre_tool_call veto: a browser_click on a
+  * check_tool_call() is the pre-call veto (the tool server's gate): a browser_click on a
     "Submit ..." ref, Enter/Space on a focused Submit, a console/CDP script
     that clicks or submits, or a CDP mouse press that lands on Submit, while
     the modal shows the wrong resume, is BLOCKED before it reaches the page.
-module4/easy_apply.py loads this file by path for the driver-side checks
-(NEED_UPLOAD routing and the NEED_CLICK gate), so plugin and driver can never
-disagree about what the modal shows.
+module4/easy_apply.py imports this module for the driver-side checks
+(upload routing and the click_button gate), so the veto and the driver can
+never disagree about what the modal shows.
 
 Every other site (GHO-70, run_20261021_2350): Trey 272 (Oracle) and Margie
 1635 (TurboHire) were submitted after UPLOAD_FAILED with no verified upload of
@@ -245,7 +245,7 @@ _SCRIPT_SUBMIT = re.compile(r"submit", re.I)
 _EXTERNAL_SCRIPT_SUBMIT = re.compile(r"submit|apply", re.I)
 _SCRIPT_ACTS = re.compile(r"\.click\s*\(|dispatchEvent|requestSubmit|\.submit\s*\(|MouseEvent|PointerEvent", re.I)
 # Controls that close a dialog without using it (see judge_dismiss). The
-# plugin's ref names carry the role first ("button Cancel").
+# ref names carry the role first ("button Cancel").
 _ROLE = r"^\s*(?:(?:button|link|menuitem|img|image|generic)\s+)?"
 DISMISS_NAME = re.compile(_ROLE + r"(?:cancel|close|skip|dismiss|not now|(?:maybe )?later|no,? thanks)\b"
                           r"|" + _ROLE + r"[×✕✖xX]\s*$", re.I)
@@ -441,7 +441,7 @@ def _ws_eval(ws_url: str, expression: str, timeout: float = 4.0):
     msg = json.dumps({"id": 1, "method": "Runtime.evaluate",
                       "params": {"expression": expression, "returnByValue": True}})
     try:
-        from websockets.sync.client import connect  # Hermes venv has websockets
+        from websockets.sync.client import connect
     except ImportError:  # pragma: no cover - repo venv path
         connect = None
     if connect is not None:

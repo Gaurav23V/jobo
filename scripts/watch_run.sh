@@ -14,7 +14,7 @@ grep -E '=== .* (starting|OK|FAILED)|run complete' "$LOG"
 echo "--- health ---"
 echo "verify_retries : $(grep -cE 'failed verification' "$LOG")"
 echo "fallbacks      : $(grep -ciE 'falling back to default' "$LOG")"
-echo "hermes_fails   : $(grep -ciE 'hermes structured call failed|JSON validation failed|free period has ended' "$LOG")"
+echo "llm_fails      : $(grep -ciE 'structured call failed|JSON validation failed|free period has ended' "$LOG")"
 echo "error_lines    : $(grep -cE ' - ERROR' "$LOG")"
 
 echo "--- db ---"

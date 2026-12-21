@@ -7,7 +7,7 @@ shapes copy what applicant-tracking systems send. The point is the precedence
 conditional-language rule ("if shortlisted we will contact you for an
 interview" is only a confirmation).
 
-Run: JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \
+Run: JOBO_PERSONAL_DIR=personal.example \
      uv run python scripts/test_reply_classify.py
 """
 

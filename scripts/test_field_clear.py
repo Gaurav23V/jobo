@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""NEED_FIELD line boundaries and real, disposable-browser plaintext clearing.
+"""Field-request line boundaries (the NEED_FIELD line the tool server hands form_filler.parse_request) and real, disposable-browser plaintext clearing.
 
 Run: .venv/bin/python -B scripts/test_field_clear.py
 No application, credentials, production CDP, or browser recovery is used.
 """
-import subprocess
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 from pathlib import Path
 import sys
 import tempfile
@@ -12,22 +14,19 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from module4 import agent_driver, form_filler as f
+from module4 import form_filler as f
 from playwright.sync_api import sync_playwright
 
 
 class Protocol(unittest.TestCase):
     def test_empty_line_never_consumes_diagnostics(self):
         for ending in ('\n', '\r\n'):
-            for suffix in ('⚠ A previous `hermes update` pulled new code but did not restart running gateways.',
+            for suffix in ('WARNING: a runtime notice printed after the request',
                            'STATUS: stuck', 'session_id: original-id'):
                 text = 'NEED_FIELD: #6 = ' + ending * 2 + suffix + ending + 'session_id: original-id'
                 with self.subTest(ending=repr(ending), suffix=suffix):
                     self.assertEqual(f.parse_request(text), ('#6', '', 6))
-                    match = agent_driver.FIELD_REQUEST_RE.search(text)
-                    assert match is not None
-                    self.assertEqual(f.parse_request(match.group()), ('#6', '', 6))
-                    self.assertNotIn(suffix, match.group())
+                    self.assertEqual(f.parse_request('NEED_FIELD: #6 = ' + ending), ('#6', '', 6))
 
     def test_ordinary_literals_and_quoted_empty(self):
         cases = [
@@ -45,24 +44,6 @@ class Protocol(unittest.TestCase):
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(f.parse_request(text), expected)
-                match = agent_driver.FIELD_REQUEST_RE.search(text)
-                assert match is not None
-                self.assertEqual(f.parse_request(match.group()), expected)
-
-    def test_stderr_diagnostics_and_two_tuple_are_preserved(self):
-        warning = '⚠ A previous `hermes update` pulled new code but did not restart running gateways.'
-        completed = subprocess.CompletedProcess([], 1, 'NEED_FIELD: #6 = \n', warning + '\nsession_id: original-id')
-        with patch.object(agent_driver, '_hermes_bin', return_value='not-executed'), \
-             patch.object(agent_driver, '_env_for_agent', return_value={}), \
-             patch.object(agent_driver.subprocess, 'run', return_value=completed):
-            output, timed_out = agent_driver._run_hermes(
-                prompt='fixture', cdp_url='http://unused', timeout_sec=1, max_turns='1')
-        self.assertFalse(timed_out)
-        self.assertIn(warning, output)
-        self.assertIn('session_id: original-id', output)
-        match = agent_driver.FIELD_REQUEST_RE.search(output)
-        assert match is not None
-        self.assertEqual(f.parse_request(match.group()), ('#6', '', 6))
 
     def test_no_multiline_or_empty_hint(self):
         for text in ('NEED_FIELD: \n#6 = India', 'NEED_FIELD: #6\n= India',
@@ -71,7 +52,6 @@ class Protocol(unittest.TestCase):
                      'NEED_FIELDS', 'NEED_FIELD: no equals'):
             with self.subTest(text=text):
                 self.assertIsNone(f.parse_request(text))
-                self.assertIsNone(agent_driver.FIELD_REQUEST_RE.search(text))
 
 
 class PlainClear(unittest.TestCase):
@@ -82,7 +62,7 @@ class PlainClear(unittest.TestCase):
         cls.pw = sync_playwright().start()
         cls.addClassCleanup(cls.pw.stop)
         cls.context = cls.pw.chromium.launch_persistent_context(
-            cls.tmp.name, executable_path='/usr/bin/chromium', headless=True,
+            cls.tmp.name, executable_path=_tb.chromium_bin(), headless=True,
             args=['--no-sandbox', '--remote-debugging-port=0',
                   '--disable-background-networking', '--disable-component-update',
                   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'])
@@ -126,9 +106,8 @@ class PlainClear(unittest.TestCase):
         f.remember_listing(self.cdp, listing)
 
     def request(self, value):
-        match = agent_driver.FIELD_REQUEST_RE.search('NEED_FIELD: #6 = ' + value + '\n\n⚠ A previous `hermes update` pulled new code but did not restart running gateways.\nsession_id: fixture')
-        assert match is not None
-        parsed = f.parse_request(match.group())
+        # The line the tool server builds, with trailing diagnostics after it.
+        parsed = f.parse_request('NEED_FIELD: #6 = ' + value + '\n\nWARNING: a runtime notice\nsession_id: fixture')
         assert parsed is not None
         hint, value, index = parsed
         return f.set_field(self.cdp, hint, value, index=index)

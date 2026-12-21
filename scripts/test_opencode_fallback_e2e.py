@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 WORK = Path(tempfile.mkdtemp(prefix="jobo-oc-fallback-"))
 os.environ.update({
-    "JOBO_APPLY_RUNNER": "opencode", "JOBO_APPLY_MODEL": "fake/primary", "JOBO_APPLY_FALLBACK_MODEL": "fake/fallback",
+    "JOBO_APPLY_MODEL": "fake/primary", "JOBO_APPLY_FALLBACK_MODEL": "fake/fallback",
     "JOBO_OPENCODE_EVENT_DIR": str(WORK / "events"), "JOBO_OPENCODE_STATE_DIR": str(WORK / "state"),
     "JOBO_UPLOAD_COPY_DIR": str(WORK / "copies"),
 })

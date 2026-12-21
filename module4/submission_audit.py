@@ -9,7 +9,7 @@ that's cheap to query later:
   data/logs/apply_audit/job<id>_<timestamp>.json
 
 Each record captures the agent's self-reported FIELDS_FILLED_JSON (see
-module4/prompts.py's mandatory final-answer contract), plus which resume/
+module4/prompts_tools.py's mandatory final-answer contract), plus which resume/
 cover PDF paths were used and their content hashes (so a later resume-
 template fix can be cross-referenced against "which submitted applications
 used the OLD resume" the same way module3/manifest.py's hash lets you do it

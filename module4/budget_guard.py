@@ -1,7 +1,7 @@
 """Weekly Claude budget guard (GHO-2).
 
 The owner's Claude account is a weekly subscription shared across every
-jobo stage (module3's `claude -p` calls and module4's `hermes chat` agent).
+jobo stage (module3's `claude -p` calls and module4's OpenCode agent).
 Anthropic's own authenticated `GET /api/oauth/usage` response carries the
 same number the `anthropic-ratelimit-unified-7d-utilization` header family
 exposes on live Messages API responses - this endpoint is the free,
@@ -23,11 +23,9 @@ its own threshold and pauses claims until the window resets
 (`session_pause_seconds`) instead of letting agents start into it.
 
 Credentials are read directly from the standard Claude Code credential
-file (~/.claude/.credentials.json), not through hermes's internal Python
-package - hermes's own dependency environment was found broken on this box
-during development (`hermes --help` -> "no dependency environment is
-committed for this install"), so a guard that stops real applications must
-not depend on hermes's internal modules being importable.
+file (~/.claude/.credentials.json), with no dependency on any agent runtime's
+internals, so a guard that stops real applications keeps working when that
+runtime is broken.
 """
 
 from __future__ import annotations
@@ -124,8 +122,8 @@ def fetch_usage(token: str, *, timeout: float = 15.0) -> tuple[dict | None, str 
     Unreadable (network error, bad token, unexpected payload shape) is
     deliberately no payload with a short error, never a guessed 0.0 or 1.0 -
     the caller must treat "I don't know" as "don't guess", the same way the
-    existing Hermes usage guard logs-and-retries rather than ever treating an
-    unreadable read as a breach (or as all-clear).
+    usage guard logs-and-retries rather than ever treating an unreadable read
+    as a breach (or as all-clear).
     """
     payload, error, _ = fetch_usage_detail(token, timeout=timeout)
     return payload, error

@@ -4,8 +4,8 @@ Each check returns OK, MISSING, WARN or SKIP plus a fix hint. Exit 0 means
 nothing is MISSING: WARN items are optional (cron, data backup), SKIP items
 were not checked. With ``offline=True`` (``jobo doctor --offline``, used by
 tests and fresh-clone checks) the items that need a real login - the Gmail
-OAuth client and token, the LinkedIn session and the Hermes profile (cloned
-from a signed-in Hermes) - report ``SKIP (needs login)`` instead of failing.
+OAuth client and token, the LinkedIn session and OpenCode's sign-in (made with
+`opencode auth login`) - report ``SKIP (needs login)`` instead of failing.
 
 Never prints the account password, only whether one is set.
 
@@ -70,8 +70,13 @@ class Probe:
     crontab: Callable[[], str | None] = None  # type: ignore[assignment]
     ollama_tags: Callable[[str], list[str] | None] = None  # type: ignore[assignment]
     home: Callable[[], Path] = Path.home
+    # opencode binary -> why it cannot run the apply model (not signed in, model not
+    # offered), or None when it can.
+    opencode_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
 
     def __post_init__(self):
+        if self.opencode_problem is None:
+            self.opencode_problem = read_opencode_problem
         if self.crontab is None:
             self.crontab = read_crontab
         if self.ollama_tags is None:
@@ -87,6 +92,12 @@ def read_crontab(timeout: float | None = None) -> str | None:
         return None
     proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=timeout)
     return proc.stdout if proc.returncode == 0 else ""
+
+
+def read_opencode_problem(binary: str) -> str | None:
+    from module4 import opencode_driver
+
+    return opencode_driver.auth_problem(binary) or opencode_driver.model_problem(binary)
 
 
 def fetch_ollama_tags(host: str) -> list[str] | None:
@@ -237,53 +248,44 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add("ollama", OK, f"{host}, model {model} pulled")
 
-    backend = (cfg.get("JOBO_LLM_BACKEND") or "claude").strip()
-    claude, hermes = probe.which("claude"), cfg.get("JOBO_HERMES_BIN") or probe.which("hermes")
-    if hermes and not Path(hermes).exists():
-        hermes = None
-    if backend == "hermes" and not hermes:
-        add("triage LLM", MISSING, "JOBO_LLM_BACKEND=hermes but hermes not found", "install Hermes")
-    elif backend != "hermes" and not claude:
+    backend = (cfg.get("JOBO_LLM_BACKEND") or "claude").strip().lower()
+    claude = probe.which("claude")
+    if backend != "claude":
+        add("triage LLM", MISSING, f"JOBO_LLM_BACKEND={backend} is not supported: triage runs on the claude CLI",
+            "unset JOBO_LLM_BACKEND")
+    elif not claude:
         add("triage LLM", MISSING, "claude CLI not on PATH", "curl -fsSL https://claude.ai/install.sh | bash ; then: claude (sign in)")
     else:
-        add("triage LLM", OK, f"backend {backend}: {hermes if backend == 'hermes' else claude}")
+        add("triage LLM", OK, f"backend claude: {claude}")
     pandoc = probe.which("pandoc")
     if pandoc:
         add("pandoc (cover letters)", OK, pandoc)
     else:
         add("pandoc (cover letters)", WARN, "not on PATH: triage cannot write cover-letter PDFs",
             "install: sudo apt install pandoc (or https://pandoc.org/installing.html)")
-    use_opencode = (cfg.get("JOBO_APPLY_RUNNER") or "").strip().lower() == "opencode"
-    if use_opencode:
-        oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
-        if not oc:
-            guess = probe.home() / ".opencode" / "bin" / "opencode"
-            oc = str(guess) if guess.exists() else None
-        if oc and Path(oc).exists():
-            add("opencode (apply agent)", OK, f"JOBO_APPLY_RUNNER=opencode: {oc}")
-        else:
-            add("opencode (apply agent)", MISSING, "JOBO_APPLY_RUNNER=opencode but opencode was not found",
-                "install OpenCode and sign in (opencode auth login), or set JOBO_OPENCODE_BIN")
-        # The apply agent does not run on Hermes now: its absence is not a problem (triage on
-        # JOBO_LLM_BACKEND=hermes is checked above on its own).
-        add("hermes (apply agent)", OK, "not used: JOBO_APPLY_RUNNER=opencode" + (f" ({hermes} is installed)" if hermes else ""))
-        add("hermes jobo profile", OK, "not used: JOBO_APPLY_RUNNER=opencode")
-    elif hermes:
-        add("hermes (apply agent)", OK, hermes)
-    else:
-        add("hermes (apply agent)", MISSING, "hermes not on PATH", "install Hermes, sign in, then re-run ./setup.sh")
+    runner = (cfg.get("JOBO_APPLY_RUNNER") or "").strip()
+    oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
+    if not oc:
+        guess = probe.home() / ".opencode" / "bin" / "opencode"
+        oc = str(guess) if guess.exists() else None
+    if runner and runner.lower() != "opencode":
+        from module4 import opencode_driver
 
-    prof = probe.home() / ".hermes" / "profiles" / (cfg.get("JOBO_HERMES_PROFILE") or "jobo")
-    if use_opencode:
-        pass
-    elif prof.is_dir():
-        add("hermes jobo profile", OK, str(prof))
-    elif offline:
-        add("hermes jobo profile", NEEDS_LOGIN, f"{prof} not found (cloned from a signed-in Hermes)",
-            "after signing in to Hermes: bash scripts/setup_hermes_profile.sh && bash scripts/pin_hermes.sh")
+        add("opencode (apply agent)", MISSING, f"JOBO_APPLY_RUNNER={runner!r} is not supported",
+            f"{opencode_driver.RUNNER_REMOVED_NOTE}")
+    elif oc and Path(oc).exists():
+        add("opencode (apply agent)", OK, oc)
+        if offline:
+            add("opencode sign-in", NEEDS_LOGIN, "not checked offline", "opencode auth login")
+        else:
+            problem = probe.opencode_problem(oc)
+            if problem:
+                add("opencode sign-in", MISSING, problem, "opencode auth login (Claude Agent; OpenCode for the fallback model)")
+            else:
+                add("opencode sign-in", OK, "signed in, apply model offered")
     else:
-        add("hermes jobo profile", MISSING, f"{prof} not found",
-            "bash scripts/setup_hermes_profile.sh && bash scripts/pin_hermes.sh")
+        add("opencode (apply agent)", MISSING, "opencode not found",
+            "install OpenCode (https://opencode.ai), run `opencode auth login`, or set JOBO_OPENCODE_BIN")
 
     chrome = cfg.get("JOBO_CHROME_BIN") or ""
     chrome = chrome if chrome and Path(chrome).exists() else next(

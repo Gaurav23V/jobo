@@ -1,11 +1,10 @@
 """Lifecycle management for the persistent, CDP-attached Chromium instance
-that Module 4 drives via Hermes's native browser_* tools.
+that Module 4's tool server (module4/tool_server.py) drives over CDP.
 
-Replaces the old agent-browser-CLI-managed daemon. We launch (or reuse) one
+We launch (or reuse) one
 headed Chromium process bound to the LinkedIn-signed-in profile directory,
-exposing a CDP endpoint that every per-job `hermes chat` subprocess attaches
-to via the BROWSER_CDP_URL env var (the same mechanism `/browser connect`
-uses interactively). One browser process serves the whole apply run; tabs
+exposing a CDP endpoint that every per-job tool server attaches to (the
+runner hands it the URL as JOBO_TOOL_CDP_URL). One browser process serves the whole apply run; tabs
 are swept after each job so a long run doesn't accumulate dozens of them.
 """
 

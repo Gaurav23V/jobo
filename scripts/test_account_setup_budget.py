@@ -6,29 +6,35 @@ email" clicks and a password reset, then ran out at 80/80 on My Information,
 step 1 of 5. 1622 Kestrel (Avature) asked for two resets that never mailed:
 there was no account, and the form itself creates one.
 
-Covers:
-  * the first sign-in / create-account / reset handoff adds ACCOUNT_SETUP_STEPS
-    and ACCOUNT_SETUP_SEC once, and the agent is told its new total
+Covers (the tool server, module4/tool_server.py, called directly; the state
+fields extra_steps / extra_sec are what the OpenCode driver adds to its budget):
+  * the first sign-in / create-account click adds ACCOUNT_SETUP_STEPS and
+    ACCOUNT_SETUP_SEC once, and the agent is told in the same reply
   * ordinary clicks (Submit, Next) add nothing
   * the out-of-budget detail keeps the BASE budget number, so blockers.py
     still recognises an escalated attempt that ran out
   * a reset with no mail steers the agent to creating an account
+    (agent_driver._resolve_password_reset)
 
 Offline: no browser, no Gmail, no model calls, no subprocesses.
 """
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sys
-from contextlib import ExitStack
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+os.environ.setdefault("JOBO_PERSONAL_DIR", str(REPO / "personal.example"))
 
-from module4 import agent_driver, blockers, password_reset, runner  # noqa: E402
+from module4 import agent_driver, blockers, opencode_driver, password_reset, runner, tool_server  # noqa: E402
 
+TMP = Path(tempfile.mkdtemp(prefix="jobo_acct_budget_"))
 PASS = 0
 FAIL = 0
 
@@ -43,75 +49,58 @@ def check(label: str, cond: bool, extra: str = "") -> None:
         print(f"  FAIL {label} {extra}")
 
 
-def drive(outputs: list[str], counts: list[int], *, budget_boost: bool = False):
-    """Run the driver against scripted agent rounds; return (outcome, calls)."""
-    calls = []
-    outs = iter(outputs)
-    steps = iter(counts)
-
-    def fake_run(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append({"max_turns": int(max_turns), "timeout": timeout_sec, "prompt": prompt})
-        return next(outs) + "\n\nsession_id: s1\n", False
-
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", side_effect=lambda sid, p: next(steps)))
-        st.enter_context(patch.object(agent_driver, "_resolve_click", return_value="CLICK_DONE: page changed"))
-        st.enter_context(patch.object(agent_driver, "_resolve_password_reset", return_value="PASSWORD_RESET_LINK: x"))
-        st.enter_context(patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: #1"))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}))
-        out = agent_driver.run_apply_agent(
-            system_prompt="S", user_prompt="U", cdp_url="http://x", job_id=1464,
-            resume_path="/r.pdf", is_retry=budget_boost, budget_boost=budget_boost,
-        )
-    return out, calls
+def new_server(job_id: int = 1464) -> tool_server.ToolServer:
+    return tool_server.ToolServer({
+        "JOBO_TOOL_JOB_ID": str(job_id), "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
+        "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
 
 
-def test_reset_and_signin_grant_once():
-    print("\n[1] sign-in click + reset: one allowance, agent told the new total")
+def click(server: tool_server.ToolServer, label: str) -> str:
+    """click_button with the click itself stubbed; returns the reply text."""
+    with patch.object(agent_driver, "_resolve_click", return_value="CLICK_DONE: page changed"):
+        res = server.call_tool("click_button", {"label": label})
+    return "\n".join(c.get("text", "") for c in res["content"])
+
+
+def test_signin_grants_once():
+    print("\n[1] sign-in clicks: one allowance, agent told the new total")
     base = agent_driver.AGENT_STEPS_FIRST
     extra = agent_driver.ACCOUNT_SETUP_STEPS
-    # 1464's shape: two sign-in clicks, a reset, then form filling until the cap.
-    out, calls = drive(
-        [
-            "NEED_CLICK: Sign in with email",
-            "NEED_CLICK: Sign in with email",
-            "NEED_PASSWORD_RESET: willowby.wd1.myworkdayjobs.com",
-            "NEED_FIELD: #2 = LinkedIn",
-            "NEED_FIELD: #15 = Illinois",
-        ],
-        [10, 18, 25, 70, base + extra],
-    )
-    check("round 2 gets the base budget plus the allowance",
-          calls[1]["max_turns"] == base + extra - 10, str(calls[1]["max_turns"]))
-    check("the second sign-in click adds nothing",
-          calls[2]["max_turns"] == base + extra - 18, str(calls[2]["max_turns"]))
-    check("the reset adds nothing more",
-          calls[3]["max_turns"] == base + extra - 25, str(calls[3]["max_turns"]))
-    check("time is extended too",
-          calls[1]["timeout"] > agent_driver.AGENT_TIMEOUT_FIRST_SEC, str(calls[1]["timeout"]))
-    check("the agent is told its new step budget", f"now {base + extra}" in calls[1]["prompt"],
-          calls[1]["prompt"])
-    check("only the first grant is announced", "now " not in calls[2]["prompt"])
-    check("form rounds continue past the old 80-step cap", len(calls) == 5, f"{len(calls)} rounds")
-    check("detail keeps the base budget number", f"({base} model steps)" in out.detail, out.detail)
-    check("detail names the account allowance", f"plus {extra} for account setup" in out.detail, out.detail)
-    check("runner still reads it as budget exhaustion", runner._is_budget_exhaustion(f"stuck:{out.detail}"))
+    s = new_server()
+    check("nothing is granted before any account step", s.snapshot_state()["extra_steps"] == 0)
+    first = click(s, "Sign in with email")
+    st = s.snapshot_state()
+    check("the first sign-in click adds the step allowance", st["extra_steps"] == extra, str(st))
+    check("total budget is the base budget plus the allowance",
+          agent_driver.step_budget(is_retry=False, budget_boost=False) + st["extra_steps"] == base + extra)
+    check("time is extended too", st["extra_sec"] == agent_driver.ACCOUNT_SETUP_SEC, str(st))
+    check("the agent is told, in the same reply as the click", f"{extra} model steps were added" in first, first)
+    check("the click result itself is kept", first.startswith("CLICK_DONE"), first)
+    second = click(s, "Sign in with email")
+    check("the second sign-in click adds nothing", s.snapshot_state()["extra_steps"] == extra)
+    check("only the first grant is announced", "Account setup" not in second, second)
+    third = click(s, "Create Account")
+    st = s.snapshot_state()
+    check("a create-account click after it adds nothing more",
+          st["extra_steps"] == extra and st["extra_sec"] == agent_driver.ACCOUNT_SETUP_SEC, str(st))
+    check("...and is not announced", "Account setup" not in third, third)
+    detail = opencode_driver._budget_detail(base, st)
+    check("detail keeps the base budget number", f"({base} model steps)" in detail, detail)
+    check("detail names the account allowance", f"plus {extra} granted for account setup" in detail, detail)
+    check("runner still reads it as budget exhaustion", runner._is_budget_exhaustion(f"stuck:{detail}"))
+    check("the state file the driver reads carries the grant",
+          json.loads((TMP / "state.json").read_text())["extra_steps"] == extra)
 
 
 def test_ordinary_clicks_grant_nothing():
     print("\n[2] Submit / Next clicks add nothing")
-    base = agent_driver.AGENT_STEPS_FIRST
-    out, calls = drive(
-        ["NEED_CLICK: Next", "NEED_CLICK: Submit Application", "NEED_FIELD: #1 = x"],
-        [30, 60, base],
-    )
-    check("budget unchanged after Next", calls[1]["max_turns"] == base - 30, str(calls[1]["max_turns"]))
-    check("budget unchanged after Submit", calls[2]["max_turns"] == base - 60, str(calls[2]["max_turns"]))
-    check("no allowance note", not any("Account setup" in c["prompt"] for c in calls))
-    check("detail has no allowance suffix", "account setup" not in out.detail, out.detail)
+    s = new_server()
+    replies = [click(s, label) for label in ("Next", "Submit Application", "Save and Continue")]
+    st = s.snapshot_state()
+    check("no steps after Next / Submit / Save", st["extra_steps"] == 0 and st["extra_sec"] == 0, str(st))
+    check("no allowance note", not any("Account setup" in r for r in replies), str(replies))
+    detail = opencode_driver._budget_detail(agent_driver.AGENT_STEPS_FIRST, st)
+    check("detail has no allowance suffix", "account setup" not in detail and "plus" not in detail, detail)
     for label in ("Create Account", "Forgot your password?", "Sign In", "Log in", "Register",
                   "Verify your email", "Sign up"):
         check(f"{label!r} counts as account setup",
@@ -123,15 +112,12 @@ def test_ordinary_clicks_grant_nothing():
 def test_escalated_still_permanent():
     print("\n[3] escalated attempt that runs out (with allowance) is still recognised")
     esc = agent_driver.AGENT_STEPS_ESCALATED
-    extra = agent_driver.ACCOUNT_SETUP_STEPS
-    out, _ = drive(
-        ["NEED_CLICK: Create Account", "NEED_FIELD: #1 = x"],
-        [20, esc + extra],
-        budget_boost=True,
-    )
-    check("detail carries the escalated base number", f"({esc} model steps)" in out.detail, out.detail)
+    s = new_server()
+    click(s, "Create Account")
+    detail = opencode_driver._budget_detail(esc, s.snapshot_state())
+    check("detail carries the escalated base number", f"({esc} model steps)" in detail, detail)
     check("blockers' escalated-exhausted pattern still matches",
-          bool(blockers._ESCALATED_BUDGET_STILL_EXHAUSTED.search(out.detail)), out.detail)
+          bool(blockers._ESCALATED_BUDGET_STILL_EXHAUSTED.search(detail)), detail)
 
 
 def test_reset_without_mail_steers_to_new_account():
@@ -152,10 +138,14 @@ def test_reset_without_mail_steers_to_new_account():
 
 
 def main() -> int:
-    test_reset_and_signin_grant_once()
-    test_ordinary_clicks_grant_nothing()
-    test_escalated_still_permanent()
-    test_reset_without_mail_steers_to_new_account()
+    try:
+        test_signin_grants_once()
+        test_ordinary_clicks_grant_nothing()
+        test_escalated_still_permanent()
+        test_reset_without_mail_steers_to_new_account()
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(TMP, ignore_errors=True)
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

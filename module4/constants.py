@@ -1,4 +1,4 @@
-"""Module 4 - autonomous application submission via a Hermes-driven browser.
+"""Module 4 - autonomous application submission via an OpenCode-driven browser.
 
 Design: thin orchestration around an agent. The LLM handles arbitrary page
 flows (Easy Apply modals, external ATS portals, novel screener questions);
@@ -19,6 +19,16 @@ def browser_profile_dir() -> Path:
     """
     raw = os.environ.get("JOBO_BROWSER_PROFILE", "").strip()
     return Path(raw) if raw else Path.home() / "jobo-linkedin-profile"
+
+
+def mail_tools_enabled(value: str | None = None) -> bool:
+    """Whether the apply agent may call get_email_code (JOBO_MAIL_TOOLS; on unless 0/false/no/off).
+
+    jobo's own code reads the mailbox for the code (module4/otp_lookup.py, a
+    fresh time window and a sender filter); the model only receives the code.
+    """
+    raw = os.environ.get("JOBO_MAIL_TOOLS", "") if value is None else value
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def apply_delay_seconds() -> int:

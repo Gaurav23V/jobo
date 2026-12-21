@@ -433,22 +433,18 @@ class Wizard:
         claude = which("claude")
         self.note("claude CLI", "OK" if claude else "TODO",
                   claude or "install: curl -fsSL https://claude.ai/install.sh | bash ; then run `claude` once to sign in")
-        hermes = which("hermes")
-        if not hermes:
-            self.note("hermes", "TODO", "install Hermes Agent and sign it in, then re-run ./setup.sh")
+        oc = env_value(self.env_path, "JOBO_OPENCODE_BIN") or which("opencode")
+        if not oc:
+            guess = self.probe.home() / ".opencode" / "bin" / "opencode"
+            oc = str(guess) if guess.exists() else None
+        if not oc:
+            self.note("opencode", "TODO", "install OpenCode (https://opencode.ai), run `opencode auth login` "
+                      "(Claude Agent for the apply model, OpenCode for the fallback), then re-run ./setup.sh")
         else:
-            self.note("hermes", "OK", hermes)
-            scripts = self.root / "scripts"
-            if self.yes("setup_hermes_profile", "Create/refresh the Hermes 'jobo' profile (scripts/setup_hermes_profile.sh)?"):
-                ok = self.sh(["bash", str(scripts / "setup_hermes_profile.sh")])
-                self.note("hermes jobo profile", "DONE" if ok else "FAIL", "setup_hermes_profile.sh")
-            else:
-                self.note("hermes jobo profile", "SKIPPED", "run: bash scripts/setup_hermes_profile.sh")
-            if self.yes("pin_hermes", "Pin the Hermes version the apply agent uses (scripts/pin_hermes.sh)?"):
-                ok = self.sh(["bash", str(scripts / "pin_hermes.sh")])
-                self.note("hermes pin", "DONE" if ok else "FAIL", "pin_hermes.sh")
-            else:
-                self.note("hermes pin", "SKIPPED", "run: bash scripts/pin_hermes.sh")
+            self.note("opencode", "OK", oc)
+            problem = self.probe.opencode_problem(oc)
+            self.note("opencode sign-in", "TODO" if problem else "OK",
+                      f"{problem}; run: opencode auth login" if problem else "signed in, apply model offered")
         tex = [t for t in ("latexmk", "pdflatex") if which(t)]
         self.note("latex", "OK" if tex else "TODO", ", ".join(tex) or
                   "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended")

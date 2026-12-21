@@ -35,6 +35,7 @@ os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
 from module4 import (  # noqa: E402
     agent_driver, browser_session, form_filler, otp_lookup, submission_audit, tool_server, uploader, upload_names)
+from module4.guards import account_guard, captcha_guard  # noqa: E402
 from policy import personal  # noqa: E402
 
 def _never_launch_a_browser(*args, **kwargs):
@@ -46,7 +47,7 @@ def _never_launch_a_browser(*args, **kwargs):
 browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 PASS = FAIL = SKIP = 0
-PASSWORDS = [pw for pw in (personal.account_password(), tool_server.account_guard.STANDARD_PASSWORD) if pw]
+PASSWORDS = [pw for pw in (personal.account_password(), account_guard.STANDARD_PASSWORD) if pw]
 
 
 def check(label: str, cond: bool, extra: str = "") -> None:
@@ -84,7 +85,7 @@ def new_server(**env):
     base.update({k: str(v) for k, v in env.items()})
     for key in ("JOBO_TOOL_RESULT", "JOBO_TOOL_STATE"):
         Path(base[key]).unlink(missing_ok=True)
-    for guard in (tool_server.captcha_guard, tool_server.account_guard):
+    for guard in (captcha_guard, account_guard):
         guard.reset_state()
     return tool_server.ToolServer(base)
 
@@ -125,12 +126,15 @@ def test_tool_list():
     s = new_server()
     names = [t["name"] for t in rpc(s, "tools/list")["result"]["tools"]]
     expected = {"open_url", "view_page", "click", "type_text", "press_key", "scroll", "screenshot", "list_fields",
-                "set_field", "upload_file", "click_button", "solve_slider", "finish"}
-    check("the browser, helper and finish tools are offered", set(names) == expected, str(names))
-    check("get_email_code is off by default", "get_email_code" not in names)
+                "set_field", "upload_file", "click_button", "solve_slider", "finish", "get_email_code"}
+    check("the browser, helper, email-code and finish tools are offered", set(names) == expected, str(names))
+    check("get_email_code is offered by default (JOBO_MAIL_TOOLS unset)", "get_email_code" in names)
     check("reset_password is never offered", not any("reset" in n or "password" in n for n in names))
+    for off in ("0", "false", "off"):
+        names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS=off), "tools/list")["result"]["tools"]]
+        check(f"JOBO_MAIL_TOOLS={off} turns get_email_code off", "get_email_code" not in names and len(names) == len(expected) - 1)
     names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS="1"), "tools/list")["result"]["tools"]]
-    check("get_email_code is offered with JOBO_MAIL_TOOLS=1", "get_email_code" in names)
+    check("JOBO_MAIL_TOOLS=1 still offers it", "get_email_code" in names)
     tools = rpc(s, "tools/list")["result"]["tools"]
     check("every tool has an object input schema", all(t["inputSchema"]["type"] == "object" for t in tools))
     fin = next(t for t in tools if t["name"] == "finish")
@@ -283,7 +287,7 @@ def test_password_refusal_and_listing_helpers():
 
 def test_email_code_stub():
     print("\n[8] get_email_code at the otp_lookup seam (stub, never Gmail)")
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # JOBO_MAIL_TOOLS unset: on by default
     calls: list[dict] = []
 
     def fake(**kw):
@@ -303,10 +307,10 @@ def test_email_code_stub():
               "OTP_REFUSED" in text and len(calls) == 2, text)
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
         check("after a refusal no further codes are given", err and "limit" in text.lower(), text)
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_MAIL_TOOLS="0", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
     err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
-    check("without JOBO_MAIL_TOOLS the tool does not exist", err and "Unknown tool" in text, text)
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    check("with JOBO_MAIL_TOOLS=0 the tool does not exist", err and "Unknown tool" in text, text)
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
     with patch.object(otp_lookup, "wait_for_code", return_value=otp_lookup.OtpResult(code=None, error="no mail")):
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
     check("no mail -> a plain 'could not be retrieved' reply", "No verification code could be retrieved" in text, text)
@@ -876,10 +880,61 @@ def test_live_labels_tabs_and_reconnect():
     check("a tool that talks to the page directly (scroll) recovers on the call after a drop", not second[0], f"{first} {second}")
 
 
+# --- section [8d]: emailed-code handoff rules (ported from the deleted test_otp_handoff) -------
+# Appended section. The rest of get_email_code is [8] above; these are the rules the old
+# handoff-loop suite covered that [8] does not: the lookup only accepts mail from this job's
+# own timeline (not_before), each later lookup starts after the previous code's mail, the
+# plain round cap, and nothing is looked up once the job is finished.
+
+
+def test_otp_handoff_rules():
+    print("\n[8d] get_email_code: not_before, clock advance, round cap, nothing after finish")
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+
+    def fresh(code, minutes):
+        return otp_lookup.OtpResult(code=code, sender="mail.acme-ats.com", message_id=f"id{code}",
+                                    received_at=(now + timedelta(minutes=minutes)).isoformat())
+
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    seen_kw: list[dict] = []
+    codes = [fresh("100001", 1), fresh("100002", 2), fresh("100003", 3), fresh("100004", 4)]
+
+    def fake(**kw):
+        seen_kw.append(kw)
+        return codes[len(seen_kw) - 1]
+
+    with patch.object(otp_lookup, "wait_for_code", side_effect=fake):
+        replies = [call(s, "get_email_code", sender_domain="acme-ats.com") for _ in range(agent_driver.MAX_OTP_ROUNDS + 1)]
+    first_nb = seen_kw[0]["not_before"]
+    check("the first lookup only accepts mail from this job's own timeline (not_before is set, and recent)",
+          first_nb is not None and 0 <= (datetime.now(timezone.utc) - first_nb).total_seconds() < 600, str(first_nb))
+    check("the lookup is not asked for older mail than the job's own start (clock slack only)",
+          (now - first_nb).total_seconds() <= agent_driver.OTP_CLOCK_SLACK_SEC + 5, str(first_nb))
+    nbs = [kw["not_before"] for kw in seen_kw]
+    check("each later lookup starts after the previous code's mail (a code is never handed over twice)",
+          len(nbs) >= 2 and all(b is not None and a is not None and b > a for a, b in zip(nbs, nbs[1:])), str(nbs))
+    check(f"{agent_driver.MAX_OTP_ROUNDS} lookups are made, each handing over its own code",
+          len(seen_kw) == agent_driver.MAX_OTP_ROUNDS
+          and all(f"VERIFICATION_CODE: 10000{i + 1}" in replies[i][1] for i in range(agent_driver.MAX_OTP_ROUNDS)),
+          str([r[1][:40] for r in replies]))
+    err, text = replies[-1]
+    check("the next request is refused with the limit message, without asking the mailbox",
+          err and "request limit reached" in text and len(seen_kw) == agent_driver.MAX_OTP_ROUNDS, text)
+
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(otp_lookup, "wait_for_code", return_value=fresh("200001", 1)) as stub:
+        call(s, "finish", status="stuck", detail="gave up")
+        err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
+    check("once finish was called, a code request is refused and no lookup is made (the verdict beats the request)",
+          err and "finished" in text.lower() and not stub.called, text)
+
+
 def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
-               test_action_counting, test_hardening):
+               test_action_counting, test_hardening, test_otp_handoff_rules):
         fn()
     global SKIP
     try:

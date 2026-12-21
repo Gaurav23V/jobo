@@ -10,9 +10,11 @@ charged an attempt. Wingtip job 818 typed three invented account passwords.
 Covers:
   [1] linkedin_session wording / URL / sender classifiers on the real texts
   [2] cookie decision (names + expiry only)
-  [3] plugin guard: cookie wipes, LinkedIn/Google sign-in, signed-out page,
-      invented passwords (the exact calls from the 2026-10-03 transcripts)
-  [4] driver: OTP / reset refusals for LinkedIn mail, standard password forced
+  [3] guards (module4/guards, via guards.pre_call): cookie wipes,
+      LinkedIn/Google sign-in, signed-out page, invented passwords (the exact
+      calls from the 2026-10-03 transcripts)
+  [4] tool server + handoff helpers: OTP / reset refusals for LinkedIn mail,
+      standard password forced
   [5] blockers + reset_attempts: a sign-out is never permanent, always ours
   [6] runner: stop before the next job on a signed-out session, no attempt
       charged, DEGRADED health; agent-reported sign-in confirmed or forgiven
@@ -26,9 +28,9 @@ for this suite (JOBO_BROWSER_CDP_PORT). Run via
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -51,15 +53,18 @@ from module4 import (  # noqa: E402
     browser_session,
     budget_guard,
     form_filler,
+    guards,
     linkedin_session as ls,
     needs_you,
     password_reset,
     preflight,
     runner,
+    tool_server,
 )
+from module4.guards import account_guard  # noqa: E402
+from policy import personal  # noqa: E402
 from scripts.reset_attempts import classify  # noqa: E402
 
-PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
 FAKE_PDF = Path(tempfile.gettempdir()) / "jobo_test_resume_li.pdf"
 
 # The isolated runner overwrites this with its own port's URL.
@@ -77,13 +82,6 @@ def check(label: str, cond: bool, extra: str = "") -> None:
     else:
         FAIL += 1
         print(f"  FAIL {label} {extra}")
-
-
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # Verbatim agent verdicts from the 2026-10-03 run (data/jobs.db, run logs).
@@ -174,108 +172,106 @@ def test_cookie_decision():
         check("cookie + normal tab -> signed in", ls.check_session("http://x").signed_in)
 
 
-def test_plugin_guard():
-    print("\n[3] plugin guard (pre_tool_call)")
-    g = _load("jobo_account_guard_test", PLUGIN_DIR / "account_guard.py")
-    g.reset_state()
+def test_guards():
+    print("\n[3] guards (guards.pre_call, account_guard)")
+    g = account_guard
+    guards.reset_job_state()
     check("guard password equals the pipeline's", g.STANDARD_PASSWORD == password_reset.STANDARD_PASSWORD)
+    check("guard secrets lookup equals policy/personal.py",
+          g.STANDARD_PASSWORD == personal.account_password() and g.SITE_PASSWORDS == personal.site_passwords())
+
+    def pre(tool, args):
+        """The block message the pre-call chain gives a call, or None."""
+        return guards.pre_call(tool, args)
 
     # Exact call job 1005 made at 06:44:07.
     wipe = {"method": "Storage.clearCookies", "params": {"browserContextId": "214ADA4D1055E9D76B9C871F67AC2C93"}}
-    check("job 1005's Storage.clearCookies is blocked", bool(g.check_tool_call("browser_cdp", wipe)))
+    check("job 1005's Storage.clearCookies is blocked", bool(pre("browser_cdp", wipe)))
     check("Network.clearBrowserCookies blocked",
-          bool(g.check_tool_call("browser_cdp", {"method": "Network.clearBrowserCookies"})))
-    check("clearDataForOrigin on linkedin.com blocked", bool(g.check_tool_call(
+          bool(pre("browser_cdp", {"method": "Network.clearBrowserCookies"})))
+    check("clearDataForOrigin on linkedin.com blocked", bool(pre(
         "browser_cdp", {"method": "Storage.clearDataForOrigin",
                         "params": {"origin": "https://www.linkedin.com", "storageTypes": "all"}})))
-    check("clearDataForOrigin with no origin blocked", bool(g.check_tool_call(
+    check("clearDataForOrigin with no origin blocked", bool(pre(
         "browser_cdp", {"method": "Storage.clearDataForOrigin", "params": {}})))
-    check("clearDataForOrigin on the ATS itself allowed", g.check_tool_call(
+    check("clearDataForOrigin on the ATS itself allowed", pre(
         "browser_cdp", {"method": "Storage.clearDataForOrigin",
                         "params": {"origin": "https://humongo.paradox.ai", "storageTypes": "all"}}) is None)
-    check("deleteCookies for .linkedin.com blocked", bool(g.check_tool_call(
+    check("deleteCookies for .linkedin.com blocked", bool(pre(
         "browser_cdp", {"method": "Network.deleteCookies", "params": {"name": "li_at", "domain": ".linkedin.com"}})))
-    check("Browser.close blocked", bool(g.check_tool_call("browser_cdp", {"method": "Browser.close"})))
-    check("ordinary CDP allowed", g.check_tool_call("browser_cdp", {"method": "Target.getTargets", "params": {}}) is None)
-    check("console cookie wipe blocked", bool(g.check_tool_call(
+    check("Browser.close blocked", bool(pre("browser_cdp", {"method": "Browser.close"})))
+    check("ordinary CDP allowed", pre("browser_cdp", {"method": "Target.getTargets", "params": {}}) is None)
+    check("console cookie wipe blocked", bool(pre(
         "browser_console", {"expression": "document.cookie='li_at=; expires=Thu, 01 Jan 1970'"})))
-    check("console localStorage.clear blocked", bool(g.check_tool_call(
+    check("console localStorage.clear blocked", bool(pre(
         "browser_console", {"expression": "localStorage.clear(); location.reload()"})))
-    check("ordinary console allowed", g.check_tool_call(
+    check("ordinary console allowed", pre(
         "browser_console", {"expression": "document.body.innerText.slice(0,500)"}) is None)
 
-    check("navigate to LinkedIn login blocked", bool(g.check_tool_call(
+    check("navigate to LinkedIn login blocked", bool(pre(
         "browser_navigate", {"url": "https://www.linkedin.com/login"})))
-    check("navigate to LinkedIn password reset blocked", bool(g.check_tool_call(
+    check("navigate to LinkedIn password reset blocked", bool(pre(
         "browser_navigate", {"url": "https://www.linkedin.com/uas/request-password-reset"})))
-    check("navigate to Google sign-in blocked", bool(g.check_tool_call(
+    check("navigate to Google sign-in blocked", bool(pre(
         "browser_navigate", {"url": "https://accounts.google.com/signin/v2"})))
-    check("navigate to a job listing allowed", g.check_tool_call(
+    check("navigate to a job listing allowed", pre(
         "browser_navigate", {"url": "https://www.linkedin.com/jobs/view/4000000104/"}) is None)
 
     # 1007's first navigate result: LinkedIn guest view.
     guest = json.dumps({"success": True, "url": "https://www.linkedin.com/jobs/view/4000000104/",
                         "snapshot": '- generic\n  - dialog "Sign in to see who you already know at Vanarsdel"\n'
                                     '    - button "Dismiss" [ref=e1]\n'})
-    out = g.annotate("browser_navigate", guest)
+    out = g.observe_result("browser_navigate", guest)
     check("guest page gets a signed-out notice", bool(out) and "linkedin_signed_out" in out)
-    msg = g.check_tool_call("browser_click", {"ref": "@e1"})
+    msg = pre("browser_click", {"ref": "@e1"})
     check("dismissing the sign-in modal is refused", bool(msg) and "STATUS: linkedin_signed_out" in msg)
     check("typing on the signed-out page is refused",
-          bool(g.check_tool_call("browser_type", {"ref": "@e12", "text": "alex.example@example.com"})))
+          bool(pre("browser_type", {"ref": "@e12", "text": "alex.example@example.com"})))
     later = json.dumps({"success": True, "url": "https://www.linkedin.com/jobs/view/4000000104/",
                         "snapshot": '- heading "Full Stack Developer I" [level=1, ref=e13]'})
-    g.annotate("browser_snapshot", later)
-    check("flag sticks while still on LinkedIn", bool(g.check_tool_call("browser_click", {"ref": "@e13"})))
+    g.observe_result("browser_snapshot", later)
+    check("flag sticks while still on LinkedIn", bool(pre("browser_click", {"ref": "@e13"})))
     ats = json.dumps({"success": True, "url": "https://humongo.paradox.ai/co/x", "snapshot": "- textbox [ref=e2]"})
-    g.annotate("browser_navigate", ats)
-    check("flag lifts on the employer's site", g.check_tool_call("browser_click", {"ref": "@e2"}) is None)
+    g.observe_result("browser_navigate", ats)
+    check("flag lifts on the employer's site", pre("browser_click", {"ref": "@e2"}) is None)
 
     signed_in = json.dumps({"success": True, "url": "https://www.linkedin.com/jobs/view/1/",
                             "snapshot": '- button "Easy Apply to Acme" [ref=e5]\n- link "Messaging" [ref=e6]'})
-    g.reset_state()
-    check("signed-in LinkedIn page is not flagged", g.annotate("browser_navigate", signed_in) is None)
-    check("signed-in page clicks allowed", g.check_tool_call("browser_click", {"ref": "@e5"}) is None)
+    guards.reset_job_state()
+    check("signed-in LinkedIn page is not flagged", g.observe_result("browser_navigate", signed_in) is None)
+    check("signed-in page clicks allowed", pre("browser_click", {"ref": "@e5"}) is None)
 
-    # Wingtip 818: invented passwords.
-    g.reset_state()
+    # Wingtip 818: invented passwords. The label-based detection tells the
+    # password inputs apart; the value swap itself happens in the field
+    # handoff (_enforce_account_password, [4]).
+    guards.reset_job_state()
     form = json.dumps({"success": True, "url": "https://wingtip.avature.net/register",
                        "snapshot": '- textbox "Email *" [ref=e3]\n- textbox "Password *" [ref=e59]\n'
                                    '- textbox "Confirm Password *" [ref=e60]\n- textbox "Skills" [ref=e61]'})
-    g.annotate("browser_snapshot", form)
+    g.observe_result("browser_snapshot", form)
+    check("password and confirm-password boxes recognised, others not",
+          g.is_password_ref("@e59") and g.is_password_ref("@e60")
+          and not g.is_password_ref("@e61") and not g.is_password_ref("@e3"))
     for bad in ("Alex@Zeno2026!", "Alex#Zeno2026Secure!", "AlexV2026!Secure"):
-        check(f"password field: {bad} rewritten to the standard one",
-              g.password_rewrite("browser_type", {"ref": "@e59", "text": bad}) == {"text": g.STANDARD_PASSWORD}
-              and g.check_tool_call("browser_type", {"ref": "@e59", "text": bad}) is None)
-        check(f"unknown field: {bad} refused",
-              bool(g.check_tool_call("browser_type", {"ref": "@e99", "text": bad})))
-    check("standard password untouched",
-          g.password_rewrite("browser_type", {"ref": "@e60", "text": g.STANDARD_PASSWORD}) is None)
+        check(f"password field: {bad} passes the guard (the handoff swaps in the standard one)",
+              pre("browser_type", {"ref": "@e59", "text": bad}) is None)
+        check(f"unknown field: {bad} refused", bool(pre("browser_type", {"ref": "@e99", "text": bad})))
+    check("standard password allowed in the confirm box",
+          pre("browser_type", {"ref": "@e60", "text": g.STANDARD_PASSWORD}) is None)
     for ok in ("alex.example@example.com", "+1 555 0100", "https://github.com/example", "Python3.11",
                "24 LPA base", "Springfield City", "Node.js-18"):
-        check(f"ordinary value allowed: {ok}", g.check_tool_call("browser_type", {"ref": "@e61", "text": ok}) is None
-              and g.password_rewrite("browser_type", {"ref": "@e61", "text": ok}) is None)
+        check(f"ordinary value allowed: {ok}", pre("browser_type", {"ref": "@e61", "text": ok}) is None)
 
-    plugin = _load("jobo_browser_plugin_li_test", PLUGIN_DIR / "__init__.py")
-    hooks = {}
-    plugin.register(SimpleNamespace(register_hook=lambda name, cb: hooks.setdefault(name, cb)))
-    check("plugin registers pre_tool_call", "pre_tool_call" in hooks)
-    blocked = hooks["pre_tool_call"](tool_name="browser_cdp", args=wipe, task_id="t", session_id="s")
-    check("hook returns a block directive", isinstance(blocked, dict) and blocked.get("action") == "block"
-          and blocked.get("message"))
-    check("hook lets ordinary calls through",
-          hooks["pre_tool_call"](tool_name="browser_snapshot", args={}, task_id="t") is None)
-    check("hook fails open on garbage", hooks["pre_tool_call"](tool_name=None, args=object()) is None)
-    plugin.account_guard.annotate("browser_snapshot", form)
-    mod = hooks["pre_tool_call"](tool_name="browser_type", args={"ref": "@e59", "text": "Alex@Zeno2026!"})
-    check("hook rewrites a password field", isinstance(mod, dict) and mod.get("action") == "modify"
-          and mod["args"] == {"text": password_reset.STANDARD_PASSWORD})
-    noted = hooks["transform_tool_result"](tool_name="browser_navigate", args={"url": "x"}, result=guest)
-    check("transform hook carries the notice", isinstance(noted, str) and "SIGNED OUT" in noted)
+    # The chain itself.
+    blocked = guards.pre_call("browser_cdp", wipe)
+    check("pre_call returns the block message as a string", isinstance(blocked, str) and blocked)
+    check("pre_call lets ordinary calls through", guards.pre_call("browser_snapshot", {}) is None)
+    check("pre_call fails open on garbage", guards.pre_call(None, object()) is None)
+    guards.reset_job_state()
 
 
 def test_driver():
-    print("\n[4] driver: no LinkedIn/Google sign-in help, one password")
+    print("\n[4] tool server + handoff helpers: no LinkedIn/Google sign-in help, one password")
     from module4 import otp_lookup
 
     looked_up = []
@@ -288,8 +284,8 @@ def test_driver():
 
     with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait):
         code, note = agent_driver._resolve_otp("linkedin.com", "Enter the 6-digit code", 1007)
-    check("NEED_OTP linkedin.com refused before any mailbox read", code is None and note.startswith("REFUSED")
-          and not looked_up, note[:80])
+    check("an OTP request for linkedin.com refused before any mailbox read",
+          code is None and note.startswith("REFUSED") and not looked_up, note[:80])
     with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait):
         code, note = agent_driver._resolve_otp("myworkday.com", "", 9)
     check("a LinkedIn PIN found by the unfiltered fallback is not passed on",
@@ -298,29 +294,33 @@ def test_driver():
     msg = agent_driver._resolve_password_reset("NEED_PASSWORD_RESET: linkedin.com", job_id=1007)
     check("password reset for linkedin.com refused", msg.startswith("PASSWORD_RESET_REFUSED"))
 
-    # Full loop: the refusal makes the agent stop rather than continue.
-    rounds = iter([
-        "Requesting via NEED_OTP.\n\nNEED_OTP: linkedin.com | Enter the 6-digit code\n\nsession_id: s1\n",
-        "STATUS: linkedin_signed_out\nDETAIL: LinkedIn shows the apply browser as signed out\n"
-        "FIELDS_FILLED_JSON: {}\nsession_id: s1\n",
-    ])
-    prompts = []
+    # Through the tool server: the refusal makes the agent stop rather than continue.
+    looked_up.clear()
+    tmp = Path(tempfile.mkdtemp(prefix="jobo_li_tools_"))
+    result_file = tmp / "result.json"
+    server = tool_server.ToolServer({"JOBO_TOOL_JOB_ID": "1007", "JOBO_TOOL_RESULT": str(result_file),
+                                     "JOBO_TOOL_STATE": str(tmp / "state.json"),
+                                     "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1"})
+    try:
+        with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait):
+            reply = server.call_tool("get_email_code", {"sender_domain": "linkedin.com",
+                                                        "subject_hint": "Enter the 6-digit code"})
+            text = reply["content"][0]["text"]
+            check("get_email_code for linkedin.com answers OTP_REFUSED, mailbox untouched",
+                  text.startswith("OTP_REFUSED") and not looked_up, text[:80])
+            again = server.call_tool("get_email_code", {"sender_domain": "myworkday.com"})
+            check("after the refusal no further code is handed out",
+                  again["isError"] and not looked_up, again["content"][0]["text"][:80])
+        server.call_tool("finish", {"status": "linkedin_signed_out",
+                                    "detail": "LinkedIn shows the apply browser as signed out"})
+        stored = json.loads(result_file.read_text())
+        check("the verdict is recorded as linkedin_signed_out", stored["status"] == "linkedin_signed_out",
+              str(stored.get("status")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        guards.reset_job_state()
 
-    def fake_run(*, prompt, **kw):
-        prompts.append(prompt)
-        return next(rounds), False
-
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", return_value=5))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait))
-        out = agent_driver.run_apply_agent(system_prompt="S", user_prompt="U", cdp_url="http://x", job_id=1007)
-    check("agent told OTP_REFUSED", len(prompts) == 2 and prompts[1].startswith("OTP_REFUSED"))
-    check("verdict parses as linkedin_signed_out", out.status == "linkedin_signed_out", out.status)
-
-    # NEED_FIELD into a password control gets the standard password.
+    # A field handoff into a password control gets the standard password.
     seen = []
 
     def fake_set(cdp_url, hint, value, index=None):
@@ -392,6 +392,7 @@ def run_with(session, outcomes, *, pre_states, confirm=None):
 
     open_pf = preflight.PreflightResult(closed=False, reason="open", checked=True)
     with ExitStack() as st:
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://cdp"))
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://cdp"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
@@ -409,7 +410,7 @@ def run_with(session, outcomes, *, pre_states, confirm=None):
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
@@ -571,7 +572,7 @@ def main() -> int:
     print("LinkedIn session safety (TODO item 10)")
     test_classifiers()
     test_cookie_decision()
-    test_plugin_guard()
+    test_guards()
     test_driver()
     test_blockers_and_reset()
     test_runner()

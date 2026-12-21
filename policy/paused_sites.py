@@ -12,7 +12,7 @@ roughly 30% of all apply tokens in that window) and none was submitted. Its
 custom "Select" comboboxes discard both clicked and programmatic selections.
 
 The destination is only known once the agent follows "Apply on company
-website", so the agent reports STATUS: paused_site (see module4/prompts.py);
+website", so the agent reports STATUS: paused_site (see module4/prompts_tools.py);
 a job_url that is already on a paused site is skipped before any agent runs.
 
 `JOBO_PAUSED_SITES` (comma separated domains) adds entries; like the employer

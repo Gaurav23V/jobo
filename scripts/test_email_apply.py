@@ -30,7 +30,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
 from module3 import claude_client  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, email_apply, prompts, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, budget_guard, email_apply, prompts_tools, query, runner  # noqa: E402
 from policy import personal  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -145,9 +145,9 @@ def test_verdict():
     check("email_apply with no address -> stuck", o.status == "stuck" and "without a mailto" in o.detail, o.detail)
     o = agent_driver.parse_verdict("STATUS: stuck\nDETAIL: verification email never arrived from x@y.com\n")
     check("unrelated stuck naming an address stays stuck", o.status == "stuck", o.status)
-    text = prompts.SYSTEM_PROMPT if hasattr(prompts, "SYSTEM_PROMPT") else Path(prompts.__file__).read_text()
-    check("prompt teaches STATUS: email_apply + EMAIL_APPLY line",
-          "STATUS: email_apply" in text and "EMAIL_APPLY:" in text)
+    text = prompts_tools.system_prompt()
+    check("prompt teaches finish(status='email_apply', mailto=...)",
+          "finish(status='email_apply'" in text and "mailto='<the full mailto: href" in text)
 
 
 def test_compose_and_send():
@@ -253,15 +253,15 @@ def _run(s, outcome, svc, how):
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=SimpleNamespace(should_skip=False)))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0),
-                                 attach_check=lambda *a: agent_driver.AttachCheck(True, "test"))
+        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
     return res, spawned
 
 

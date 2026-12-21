@@ -7,7 +7,7 @@ py-modules = ["main"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["db", "jobo_setup", "module1", "module2", "module3", "module4", "module5", "policy", "sources"]
+include = ["db", "jobo_setup", "module1", "module2", "module3", "module4", "module4.guards", "module5", "policy", "sources"]
 
 [project]
 name = "jobo"

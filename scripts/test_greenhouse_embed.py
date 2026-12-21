@@ -23,6 +23,9 @@ Run: uv run python scripts/test_greenhouse_embed.py
 """
 from __future__ import annotations
 
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import functools
 import http.server
 import json
@@ -65,6 +68,7 @@ def unit_checks() -> None:
                                            ["https://www.google.com/recaptcha/api2/anchor?k=1",
                                             "https://www.youtube.com/embed/xyz"]) is None)
 
+    # Stored module4_last_status rows, verbatim (written by the retired Hermes runner): historical data.
     reasons = {
         "2268": ("Stripe", "stuck:Stripe's Greenhouse application form is a cross-origin iframe that Hermes's "
                  "field-lister/snapshot cannot see into (NEED_FIELDS only returns the outer page's locale "
@@ -124,7 +128,7 @@ def browser_checks() -> None:
     srv, port = _serve()
     with tempfile.TemporaryDirectory(prefix="jobo-gho71-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--site-per-process", "--window-size=1280,900",
              "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

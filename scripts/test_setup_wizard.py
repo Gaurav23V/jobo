@@ -46,17 +46,19 @@ class Fakes:
         bins = base / "bin"
         bins.mkdir()
         self.bins = {}
-        for name in ("uv", "claude", "hermes", "ollama", "crontab", "chromium", "latexmk"):
+        for name in ("uv", "claude", "opencode", "ollama", "crontab", "chromium", "latexmk"):
             p = bins / name
             p.write_text("#!/bin/sh\nexit 0\n")
             self.bins[name] = str(p)
         self.crontab_text: str | None = ""
+        self.opencode_problem: str | None = None  # what the sign-in probe answers (None = signed in)
         self.calls: list[tuple[list[str], dict]] = []
         self.probe = doctor.Probe(
             which=lambda n: self.bins.get(n),
             crontab=lambda: self.crontab_text,
             ollama_tags=lambda host: ["qwen2.5:3b", "gemma3:4b"],
             home=lambda: self.home,
+            opencode_problem=lambda b: self.opencode_problem,
         )
 
     def run(self, argv, **kw):
@@ -99,7 +101,6 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         fakes = Fakes(base)
-        os.environ["JOBO_HERMES_BIN"] = fakes.bins["hermes"]
         os.environ["JOBO_BROWSER_PROFILE"] = str(base / "browser-profile")
         os.environ.pop(personal.PASSWORD_ENV, None)
         root = make_root(base)
@@ -146,13 +147,19 @@ def main() -> int:
             check("browser profile dir created", (base / "browser-profile").is_dir())
             saved = json.loads((pdir / wizard.SAVED_ANSWERS).read_text())
             check("saved answers omit the password", "account_password" not in saved)
+            gone = ("setup_hermes_profile", "pin_hermes")
+            check("no Hermes keys in the answers file or the saved answers",
+                  not any(k in ANSWERS or k in saved for k in gone), str([k for k in gone if k in ANSWERS or k in saved]))
+            check("opencode found and signed in: both notes OK, no Hermes note, nothing run for it",
+                  st.get("opencode") == "OK" and st.get("opencode sign-in") == "OK"
+                  and not any("hermes" in name.lower() for name in st))
 
             print("2. doctor verdicts")
             os.environ["JOBO_PERSONAL_DIR"] = str(pdir)
             checks = {c.name: c for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}
             check("offline: login items SKIP (needs login)",
                   all(checks[n].status == doctor.NEEDS_LOGIN
-                      for n in ("gmail client", "gmail token", "linkedin session", "hermes jobo profile")))
+                      for n in ("gmail client", "gmail token", "linkedin session", "opencode sign-in")))
             check("fictional person flagged as WARN", checks["candidate.json"].status == doctor.WARN)
             check("cron + data repo are optional WARNs",
                   checks["cron"].status == doctor.WARN and checks["data backup repo"].status == doctor.WARN)
@@ -178,6 +185,37 @@ def main() -> int:
             check("second run wrote nothing", "WROTE" not in st and "SET" not in st, ",".join(sorted(set(st))))
             check("files byte-identical", before == {p.name: p.read_bytes() for p in pdir.iterdir()}
                   and env_before == (root / ".env").read_bytes())
+
+            print("3b. opencode: a missing install or sign-in is a TODO note, never a failure of the run")
+            gone_bin = fakes.bins.pop("opencode")
+            fakes.calls.clear()
+            code, wiz, out = run_wizard(root, fakes, ANSWERS)
+            st = statuses(wiz)
+            notes = {name: detail for name, _, detail in wiz.report}
+            check("no opencode: the note is TODO and says how to install and sign in",
+                  st.get("opencode") == "TODO" and "opencode auth login" in notes["opencode"] and "opencode.ai" in notes["opencode"],
+                  str(notes.get("opencode")))
+            check("no opencode: no sign-in row, no subprocess, the wizard itself did not fail",
+                  "opencode sign-in" not in st and fakes.calls == [] and "FAIL" not in st.values(), str(st))
+            fakes.bins["opencode"] = gone_bin
+            fakes.opencode_problem = "opencode is not signed in for provider 'claude-agent'"
+            code, wiz, out = run_wizard(root, fakes, ANSWERS)
+            st = statuses(wiz)
+            notes = {name: detail for name, _, detail in wiz.report}
+            check("opencode present, not signed in: 'opencode' OK, 'opencode sign-in' TODO with the reason and the fix",
+                  st.get("opencode") == "OK" and st.get("opencode sign-in") == "TODO"
+                  and "claude-agent" in notes["opencode sign-in"] and "opencode auth login" in notes["opencode sign-in"],
+                  str(notes.get("opencode sign-in")))
+            fakes.opencode_problem = None
+            guess = fakes.home / ".opencode" / "bin"
+            guess.mkdir(parents=True)
+            (guess / "opencode").write_text("#!/bin/sh\n")
+            gone_bin = fakes.bins.pop("opencode")
+            code, wiz, out = run_wizard(root, fakes, ANSWERS)
+            check("opencode only in ~/.opencode/bin: found",
+                  statuses(wiz).get("opencode") == "OK" and statuses(wiz).get("opencode sign-in") == "OK")
+            fakes.bins["opencode"] = gone_bin
+            shutil.rmtree(fakes.home / ".opencode")
 
             print("4. changed answers never overwrite without a yes")
             changed = {**ANSWERS, "phone": "+1 555 0199"}

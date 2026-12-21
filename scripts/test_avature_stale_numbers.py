@@ -11,20 +11,29 @@ Covers:
   * in the page: a listed control that only MOVED is found again by its
     signature and set (moved_to reported); one that is really gone or is no
     longer unique is still refused, with nothing typed.
-  * in the driver: a stale reply holds back the rest of the batch, is not
-    charged to MAX_FIELD_ROUNDS or the field's strikes, and the form is
-    re-listed for the agent in the same resume.
+  * in the tool server (set_field): a stale reply is not charged to
+    MAX_FIELD_ROUNDS or the field's strikes, and the form is re-listed for the
+    agent in the same reply; a moved field is re-listed too; refunds and
+    re-lists are bounded for a form that never settles.
 
-Self-isolated: own headless Chromium on a random port, never 9333.
+Self-isolated: own headless Chromium on a random port, never 9333. The tool
+server part is offline (the field handler and the listing are stubbed).
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from module4 import agent_driver, form_filler as f  # noqa: E402
+os.environ.setdefault("JOBO_PERSONAL_DIR", str(Path(__file__).resolve().parents[1] / "personal.example"))
+from module4 import agent_driver, form_filler as f, tool_server  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 # Kestrel's Avature shape: picking a country inserts the State row under it,
@@ -66,7 +75,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="jobo-gho23-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile,
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -157,7 +166,11 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    driver_checks(check)
+    try:
+        driver_checks(check)
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(TMP, ignore_errors=True)
     passed = sum(results)
     print(f"\n{passed}/{len(results)} passed")
     return 0 if passed == len(results) else 1
@@ -165,71 +178,77 @@ def main() -> int:
 
 STALE = ("FIELD_SET_FAILED: the form changed since the fields were listed (#18 is now "
          "Education Level | 10959 | 10959). Re-list the fields and use the new number.")
-VERDICT = "STATUS: submitted\nDETAIL: done\nFIELDS_FILLED_JSON: {}\n"
+TMP = Path(tempfile.mkdtemp(prefix="jobo_avature_stale_"))
 
 
-def _drive(rounds, replies):
-    calls, sets, lists = [], [], []
+def _server():
+    return tool_server.ToolServer({
+        "JOBO_TOOL_JOB_ID": "1628", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
+        "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
 
-    def run_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append(prompt)
-        i = len(calls) - 1
-        return (rounds[i] if i < len(rounds) else "session_id: s1\n" + VERDICT), False
+
+def _set_fields(numbers, replies):
+    """One set_field call per (number, value) on a tool server; the field handler answers
+    from `replies` (keyed by the NEED_FIELD line it is given) and the listing is a stub.
+    Returns (replies as text, errors, handler lines, listing calls, server)."""
+    texts, errors, sets, lists = [], [], [], []
 
     def resolve_field(line, *, cdp_url, job_id, failures):
         sets.append(line.strip())
         return replies.get(line.strip(), "FIELD_SET: ok")
 
-    def listing(*, cdp_url, job_id):
+    def listing(*, cdp_url, job_id, start=1):
         lists.append(1)
         return "FIELDS_LISTED: 3 control(s) on the active page:\n  #1 Fresh"
 
-    names = ("_run_hermes", "_resolve_field", "_resolve_fields_listing", "_dump_debug_transcript",
-             "session_api_calls")
-    saved = [getattr(agent_driver, k) for k in names]
-    for k, v in zip(names, (run_hermes, resolve_field, listing, lambda *a, **k: None, lambda *a, **k: 1)):
-        setattr(agent_driver, k, v)
-    try:
-        out = agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK",
-                                           cdp_url="http://127.0.0.1:1", job_id=1628,
-                                           resume_path="/tmp/r.pdf")
-    finally:
-        for k, v in zip(names, saved):
-            setattr(agent_driver, k, v)
-    return out, calls, sets, lists
+    server = _server()
+    with patch.object(agent_driver, "_resolve_field", side_effect=resolve_field), \
+            patch.object(agent_driver, "_resolve_fields_listing", side_effect=listing):
+        for number, value in numbers:
+            res = server.call_tool("set_field", {"number": number, "value": value})
+            texts.append("\n".join(c.get("text", "") for c in res["content"]))
+            errors.append(bool(res["isError"]))
+    return texts, errors, sets, lists, server
 
 
 def driver_checks(check):
-    turn = ("session_id: s1\nNEED_FIELD: #9 = India\nNEED_FIELD: #18 = No\n"
-            "NEED_FIELD: #28 = Yes\nNEED_FIELD: #30 = No\n")
-    full = "session_id: s1\n" + "".join(f"NEED_FIELD: #{i} = v\n" for i in range(1, 40))
-    out, calls, sets, lists = _drive([turn, full], {"NEED_FIELD: #18 = No": STALE})
-    check("driver: the batch stops at the stale set; later lines are not run",
-          sets[:2] == ["NEED_FIELD: #9 = India", "NEED_FIELD: #18 = No"]
-          and "NEED_FIELD: #28 = Yes" not in sets, str(sets[:4]))
-    check("driver: the agent is told which lines were held back",
-          "NOT RUN" in calls[1] and "#28 = Yes" in calls[1] and "#30 = No" in calls[1], calls[1][:300])
-    check("driver: the form is re-listed in the same resume, no NEED_FIELDS round",
-          len(lists) == 1 and "FIELDS_LISTED" in calls[1] and "new numbers" in calls[1], calls[1][-300:])
-    check(f"driver: the stale set is not charged ({agent_driver.MAX_FIELD_ROUNDS - 1} sets left after 1 good + 1 stale)",
-          len(sets) - 2 == agent_driver.MAX_FIELD_ROUNDS - 1, str(len(sets) - 2))
+    # The Kestrel batch, one set_field call per line: Country, then the stale Education Level.
+    texts, errors, sets, lists, server = _set_fields(
+        [(9, "India"), (18, "No"), (28, "Yes")], {"NEED_FIELD: #18 = No": STALE})
+    check("tool server: the stale set is reported to the agent",
+          agent_driver.FORM_CHANGED_NOTE in texts[1] and not errors[1], texts[1][:200])
+    check("tool server: the form is re-listed in the same reply, with a warning about the old numbers",
+          len(lists) == 1 and "FIELDS_LISTED" in texts[1] and "new numbers" in texts[1], texts[1][-300:])
+    check("tool server: a good set is not re-listed", "FIELDS_LISTED" not in texts[0] and "FIELDS_LISTED" not in texts[2])
+    check("tool server: the stale set is not charged to the field-set cap",
+          server.field_rounds == 2 and server.refunds["stale"] == 1, f"{server.field_rounds} {server.refunds}")
+    ok = 0
+    with patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: ok"):
+        while not server.call_tool("set_field", {"number": 1, "value": "v"})["isError"]:
+            ok += 1
+            if ok > 100:
+                break
+    check(f"tool server: {agent_driver.MAX_FIELD_ROUNDS - 2} sets are left after 2 good + 1 stale "
+          f"(cap {agent_driver.MAX_FIELD_ROUNDS})", ok == agent_driver.MAX_FIELD_ROUNDS - 2, str(ok))
 
-    out, calls, sets, lists = _drive(
-        ["session_id: s1\nNEED_FIELD: #2 = a\nNEED_FIELD: #3 = b\n"],
-        {"NEED_FIELD: #2 = a": "FIELD_SET: x = 'a' (via native)\n\nNote: "
-                               + f.FIELD_MOVED_NOTE + "4; numbers after it may have moved too."})
-    check("driver: a moved field still runs the rest of the batch, then re-lists",
-          sets == ["NEED_FIELD: #2 = a", "NEED_FIELD: #3 = b"] and len(lists) == 1, f"{sets} {lists}")
+    moved = {"NEED_FIELD: #2 = a": "FIELD_SET: x = 'a' (via native)\n\nNote: "
+                                  + f.FIELD_MOVED_NOTE + "4; numbers after it may have moved too."}
+    texts, errors, sets, lists, server = _set_fields([(2, "a"), (3, "b")], moved)
+    check("tool server: a moved field is re-listed, the next set still runs",
+          sets == ["NEED_FIELD: #2 = a", "NEED_FIELD: #3 = b"] and len(lists) == 1
+          and "FIELDS_LISTED" in texts[0] and "FIELDS_LISTED" not in texts[1], f"{sets} {lists}")
 
-    out, calls, sets, lists = _drive(["session_id: s1\nNEED_FIELD: #2 = a\n"], {})
-    check("driver: an ordinary batch is not re-listed", not lists)
+    texts, errors, sets, lists, server = _set_fields([(2, "a")], {})
+    check("tool server: an ordinary set is not re-listed", not lists and "FIELDS_LISTED" not in texts[0])
 
-    many = "session_id: s1\n" + "NEED_FIELD: #18 = No\n"
-    out, calls, sets, lists = _drive([many] * 40, {"NEED_FIELD: #18 = No": STALE})
-    check("driver: refunds and re-lists are bounded for a form that never settles",
+    n = 40
+    texts, errors, sets, lists, server = _set_fields([(18, "No")] * n, {"NEED_FIELD: #18 = No": STALE})
+    check("tool server: refunds and re-lists are bounded for a form that never settles",
           len(lists) == agent_driver.MAX_STALE_REFUNDS
           and len(sets) == agent_driver.MAX_STALE_REFUNDS + agent_driver.MAX_FIELD_ROUNDS,
           f"lists={len(lists)} sets={len(sets)}")
+    check("tool server: past the cap the handler is no longer asked",
+          errors[len(sets):] == [True] * (n - len(sets)) and not any(errors[:len(sets)]), str(errors))
 
     # _resolve_field: a stale result is no strike against the field.
     real = f.set_field

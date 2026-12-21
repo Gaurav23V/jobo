@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for module4/opencode_driver.py (JOBO_APPLY_RUNNER=opencode).
+"""Offline tests for module4/opencode_driver.py, the only apply runner.
 
 No model, no real browser, no opencode process: the process seam
 (opencode_driver.spawn) is replaced by an object that replays recorded
@@ -11,7 +11,7 @@ recorded from the real opencode against a fake OpenAI-compatible provider.
 Covers: the per-job config (permission '*' denied, codemode false, isolation
 variables, nothing secret in it), the command line, normal / quota / rate-limit /
 no-finish / step-budget / captcha streams, the quota -> fallback decision, the
-runner switch, and (when opencode is installed) the real event shapes of a fake
+runner setting and the apply preflight (against a stub opencode CLI), and (when opencode is installed) the real event shapes of a fake
 provider's quota and rate-limit errors.
 
 Run: uv run python scripts/test_opencode_driver.py
@@ -242,7 +242,7 @@ def test_real_prompts_have_no_password():
         job_id=5, company="Acme", title="Engineer", url="https://x.example/job", resume_path="/tmp/Alex_Example_Resume_5_abc123.pdf",
         cover_path=None, step_budget=80)
     check("no password in the system prompt or the task", not any(pw in sys_prompt + user for pw in PASSWORDS))
-    check("no NEED_* markers or Hermes tool names in the tool prompt",
+    check("no NEED_* markers or browser_* tool names in the tool prompt",
           not any(m in sys_prompt + user for m in ("NEED_", "browser_snapshot", "STATUS:")))
 
 
@@ -263,7 +263,7 @@ def test_normal_stream():
     check("the upload name is the job's own copy", out.resume_upload_name.startswith("Alex_Example_Resume_88001_"), out.resume_upload_name)
     check("the event stream was kept", any((TMP / "events").glob("job88001_*.events.jsonl")))
 
-    # a submitted job with NO verified upload breaks the user's resume rule, same check as Hermes
+    # a submitted job with NO verified upload breaks the user's resume rule
     state = dict(STATE_OK, resume={"upload_name": "x.pdf", "uploads_ok": 0, "seen_on_page": False})
     spawner = Spawner({"lines": lines, "result": FINISH_OK, "state": state, "result_at": finish_index(lines)})
     out = run_job(spawner, job_id=88002)
@@ -299,7 +299,7 @@ def test_no_finish_and_budget():
                   job_id=88011, JOBO_APPLY_MAX_TURNS="3")
     check("step_finish events past the budget stop the run", "ran out of step budget (3 model steps)" in out.detail
           and out.status == "stuck", out.detail)
-    check("... charged like the Hermes budget failure (not infra)", not runner._is_infra_failure(out.detail), out.detail)
+    check("... charged like any budget failure (not infra)", not runner._is_infra_failure(out.detail), out.detail)
 
     proc_holder = Spawner({"lines": lines[:6] * 3, "state": dict(STATE_OK, extra_steps=50), "hang": True})
     with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
@@ -311,7 +311,7 @@ def test_no_finish_and_budget():
     long_run = Spawner({"lines": [lines[0]], "hang": True})
     with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
         out = run_job(long_run, job_id=88013)
-    check("a hung run times out as stuck (charged, like Hermes)", out.detail.startswith("agent timed out after 1s"), out.detail)
+    check("a hung run times out as stuck (charged)", out.detail.startswith("agent timed out after 1s"), out.detail)
     check("the process group was killed", long_run.procs[0].killed)
 
     done = Spawner({"lines": lines[: finish_index(lines)], "result": FINISH_OK, "state": STATE_OK,
@@ -489,51 +489,82 @@ def test_captcha_verdict():
     check("a wall no longer on the page changes nothing", out.status == "stuck", str(out))
 
 
-# --- [9] the runner switch -----------------------------------------------------------------
+# --- [9] the runner setting and the apply preflight ---------------------------------------
+
+
+def stub_opencode(bin_dir: Path) -> Path:
+    """A shell script that answers `opencode auth list --format json` and `opencode models` from the
+    environment (STUB_AUTH / STUB_AUTH_RC, STUB_MODELS / STUB_MODELS_RC), like the real CLI does."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "opencode"
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  auth) printf "%s" "$STUB_AUTH"; exit "${STUB_AUTH_RC:-0}" ;;\n'
+        '  models) printf "%s" "$STUB_MODELS"; exit "${STUB_MODELS_RC:-0}" ;;\n'
+        "esac\n"
+        "exit 2\n")
+    script.chmod(0o755)
+    return script
+
+
+def auth_json(*provider_ids: str) -> str:
+    """`opencode auth list --format json` output: one entry per provider with its stored connections."""
+    return json.dumps([{"id": pid, "name": pid.title(), "connections": [{"type": "oauth", "label": "stored"}]}
+                       for pid in provider_ids])
 
 
 def test_runner_switch():
-    print("\n[9] JOBO_APPLY_RUNNER switch in module4/runner.py")
+    print("\n[9] JOBO_APPLY_RUNNER is gone: opencode is the only runner (module4/runner.py)")
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from db.models import Base, JobModel
     from module4 import budget_guard, preflight
     from module4.outcome_taxonomy import classify_outcome
 
-    check("default runner is hermes", not od.enabled())
-    with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "OpenCode"}):
-        check("JOBO_APPLY_RUNNER=opencode (any case) selects it", od.enabled())
-    with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "hermes"}):
-        check("hermes stays hermes", not od.enabled())
+    def setting(value):
+        env = {} if value is None else {"JOBO_APPLY_RUNNER": value}
+        with patch.dict(os.environ, env):
+            if value is None:
+                os.environ.pop("JOBO_APPLY_RUNNER", None)
+            return od.runner_setting_error()
+
+    check("JOBO_APPLY_RUNNER unset: no error", setting(None) is None)
+    check("blank or whitespace: no error", setting("") is None and setting("   ") is None)
+    check("opencode in any case: still accepted, so an existing .env keeps working",
+          all(setting(v) is None for v in ("opencode", "OpenCode", " OPENCODE ")))
+    for bad in ("hermes", "Hermes", "claude"):
+        msg = setting(bad)
+        check(f"JOBO_APPLY_RUNNER={bad}: an error that names the last Hermes commit and the fix",
+              bool(msg) and "df19a5c" in msg and bad in msg and "Unset JOBO_APPLY_RUNNER" in msg, str(msg))
+    check("the removed-runner note says Hermes can be recovered from git history",
+          "git history" in od.RUNNER_REMOVED_NOTE and "df19a5c" in od.RUNNER_REMOVED_NOTE)
 
     pdf = TMP / "r2.pdf"
     pdf.write_bytes(b"%PDF-fake")
     engine = create_engine(f"sqlite:///{TMP / 'jobs.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine, autoflush=False)()
-    session.add(JobModel(
-        id=501, company_name="Acme", job_title="SWE", job_url="https://www.linkedin.com/jobs/view/501/",
-        applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
-        module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=4,
-        module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
-        module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
-    session.commit()
 
-    def go(runner_name, hermes_ok=False):
-        seen = {"oc": [], "hermes": 0}
+    def add_job(jid):
+        session.query(JobModel).delete()
+        session.add(JobModel(
+            id=jid, company_name="Acme", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
+            applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
+            module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=4,
+            module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
+            module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
+        session.commit()
+
+    def go(env=None, *, stub_preflight=True):
+        seen = []
 
         def fake_oc(**kw):
-            seen["oc"].append(kw)
+            seen.append(kw)
             return agent_driver.ApplyOutcome("closed", "posting closed", model="m")
 
-        def fake_hermes(**kw):
-            seen["hermes"] += 1
-            seen["hermes_kw"] = kw
-            return agent_driver.ApplyOutcome("closed", "posting closed")
-
         with ExitStack() as st:
-            st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_RUNNER": runner_name, "JOBO_OPENCODE_BIN": sys.executable,
-                                                     "JOBO_ATTACH_CANARY": "1"}))
+            st.enter_context(patch.dict(os.environ, {"JOBO_OPENCODE_BIN": sys.executable, **(env or {})}))
             st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://cdp"))
             st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://cdp"))
             st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
@@ -549,50 +580,186 @@ def test_runner_switch():
             st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
             st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
             st.enter_context(patch.object(od, "run_apply_agent", side_effect=fake_oc))
-            st.enter_context(patch.object(agent_driver, "run_apply_agent", side_effect=fake_hermes))
-            canary = st.enter_context(patch.object(agent_driver, "attach_canary",
-                                                   return_value=agent_driver.AttachCheck(True, "ok")))
-            if hermes_ok:
-                st.enter_context(patch.object(agent_driver, "_hermes_bin", return_value="/bin/true"))
-                st.enter_context(patch.object(agent_driver, "hermes_gateway_only", return_value=False))
-            else:
-                st.enter_context(patch.object(agent_driver, "_hermes_bin", side_effect=RuntimeError("no hermes here")))
+            if stub_preflight:  # the real one runs the opencode CLI
+                st.enter_context(patch.object(od, "preflight_problem", return_value=None))
             result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
-        return seen, result, canary, audits
+        return seen, result, audits
 
-    seen, result, canary, audits = go("opencode")
-    check("opencode: the opencode driver ran the job, Hermes did not", len(seen["oc"]) == 1 and seen["hermes"] == 0, str(seen))
-    check("opencode: the Hermes gateway check did not abort the stage (no Hermes installed)",
-          not result.hermes_unusable and result.attempted == 1, str(result.details))
-    check("opencode: the Hermes attach canary was skipped", not canary.called)
-    kw = seen["oc"][0]
-    check("opencode: the tool-based prompt reaches the driver",
+    add_job(501)
+    seen, result, audits = go()
+    check("the opencode driver ran the job; the stage was not aborted",
+          len(seen) == 1 and not result.apply_unusable and result.attempted == 1, str(result.details))
+    kw = seen[0]
+    check("the tool-based prompt reaches the driver",
           "finish(" in kw["system_prompt"] and "NEED_" not in kw["system_prompt"] and "finish(" in kw["user_prompt"])
-    check("opencode: the model is recorded in the audit record", audits.call_args.kwargs.get("agent_model") == "m")
+    check("the model is recorded in the audit record", audits.call_args.kwargs.get("agent_model") == "m")
 
-    session.query(JobModel).delete()
-    session.commit()
-    session.add(JobModel(
-        id=502, company_name="Acme", job_title="SWE", job_url="https://www.linkedin.com/jobs/view/502/",
-        applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
-        module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=4,
-        module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
-        module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
-    session.commit()
-    seen, result, canary, _ = go("hermes")
-    check("hermes: the gateway preflight still runs (no Hermes -> stage aborted, nothing charged)",
-          bool(result.hermes_unusable) and result.attempted == 0 and not seen["oc"] and not seen["hermes"], str(result.details))
-    seen, result, canary, _ = go("hermes", hermes_ok=True)
-    check("hermes (default path): the Hermes driver ran, the opencode one did not",
-          seen["hermes"] == 1 and not seen["oc"], str(seen))
-    check("hermes: the attach canary still runs", canary.called)
-    check("hermes: the unchanged Hermes prompt is the one passed", "NEED_UPLOAD" in seen["hermes_kw"]["system_prompt"])
+    add_job(502)
+    seen, result, _ = go({"JOBO_APPLY_RUNNER": "opencode"})
+    check("JOBO_APPLY_RUNNER=opencode (any case) runs the same way", len(seen) == 1 and result.attempted == 1)
 
-    with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "opencode", "JOBO_OPENCODE_BIN": "/nonexistent/opencode"}):
+    add_job(503)
+    seen, result, _ = go({"JOBO_APPLY_RUNNER": "hermes"}, stub_preflight=False)
+    check("JOBO_APPLY_RUNNER=hermes: the stage does not start, nothing is charged, no agent runs",
+          bool(result.apply_unusable) and result.attempted == 0 and not seen, str(result.details))
+    check("... and the reason names the last Hermes commit",
+          "df19a5c" in result.apply_unusable and any(d.startswith("ABORTED:") for d in result.details), result.apply_unusable)
+    check("... the stage is reported unhealthy", not runner.health_verdict(result).healthy)
+    check("... the job keeps its attempts", session.get(JobModel, 503).module4_attempts == 0)
+
+    with patch.dict(os.environ, {"JOBO_OPENCODE_BIN": "/nonexistent/opencode"}):
         res = runner.Module4Result()
-        check("opencode without the binary: preflight refuses to start", runner.hermes_preflight(res) is False
-              and "opencode binary was not found" in res.hermes_unusable, res.hermes_unusable)
+        check("opencode without the binary: preflight refuses to start", runner.apply_preflight(res) is False
+              and "opencode binary was not found" in res.apply_unusable, res.apply_unusable)
     session.close()
+
+
+def test_model_in_audit_record():
+    print("\n[9c] the model that ran a job is written into its submission audit record (outcome.model -> agent_model)")
+    from module4 import submission_audit
+
+    audit_dir = TMP / "audit"
+    with patch.object(submission_audit, "AUDIT_DIR", audit_dir):
+        path = submission_audit.write_audit_record(
+            job_id=88123, company="Acme", title="SWE", url="https://example.com/j/1", status="submitted",
+            detail="done", fields_filled={"Name": "Alex"}, resume_path="", cover_path=None, attempt_number=1,
+            agent_model=PRIMARY)
+        blank = submission_audit.write_audit_record(
+            job_id=88124, company="Acme", title="SWE", url="https://example.com/j/2", status="closed",
+            detail="gone", fields_filled={}, resume_path="", cover_path=None, attempt_number=1)
+    record = json.loads(Path(path).read_text()) if path else {}
+    check("write_audit_record stores agent_model", record.get("agent_model") == PRIMARY, str(record)[:200])
+    check("a record without a model has no agent_model key", blank is not None and "agent_model" not in json.loads(Path(blank).read_text()))
+    # the runner hands outcome.model to it (checked through run_module4 in [9]); here: where outcome.model comes from
+    report = od.RunReport(model=FALLBACK)
+    report.result = {"status": "submitted", "detail": "sent", "fields_filled": {}}
+    out = od.outcome_from_report(report, base_budget=80, timeout_sec=60)
+    check("outcome_from_report: outcome.model is the model of the run that produced the verdict",
+          out.status == "submitted" and out.model == FALLBACK, str(out))
+
+
+def test_preflight():
+    print("\n[9b] apply preflight: runner setting, binary, sign-in, model (a stub opencode CLI, no network)")
+    import logging
+
+    stub = stub_opencode(TMP / "stub_bin")
+
+    def fake_cli(binary, *args):
+        """What the stub script would print, without starting a process: scripts/run_isolated_regressions.py
+        refuses subprocesses it does not know. One check below runs the real script when that is allowed."""
+        if args[:2] == ("auth", "list"):
+            return int(os.environ.get("STUB_AUTH_RC", "0")), os.environ.get("STUB_AUTH", "")
+        if args[:1] == ("models",):
+            return int(os.environ.get("STUB_MODELS_RC", "0")), os.environ.get("STUB_MODELS", "")
+        return 2, ""
+
+    cli_patch = patch.object(od, "_cli", side_effect=fake_cli)
+    cli_patch.start()
+    both_models = f"{PRIMARY}\n{FALLBACK}\nsomething/else\n"
+    good = {"JOBO_OPENCODE_BIN": str(stub), "STUB_AUTH": auth_json("claude-agent", "opencode"),
+            "STUB_MODELS": both_models, "STUB_AUTH_RC": "0", "STUB_MODELS_RC": "0"}
+
+    def problem(**env):
+        merged = {"JOBO_APPLY_RUNNER": "", "JOBO_APPLY_MODEL": "", "JOBO_APPLY_FALLBACK_MODEL": "", **good, **env}
+        with patch.dict(os.environ, merged):
+            return od.preflight_problem()
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+    check("signed in to both providers, both models listed: no problem", problem() is None, str(problem()))
+    got = problem(JOBO_OPENCODE_BIN="/nonexistent/opencode")
+    check("missing binary: stops, says how to install and where to point JOBO_OPENCODE_BIN",
+          bool(got) and "opencode binary was not found" in got and "JOBO_OPENCODE_BIN" in got, str(got))
+    got = problem(JOBO_APPLY_RUNNER="hermes")
+    check("a removed runner setting is reported before anything else (even with a good opencode)",
+          bool(got) and "df19a5c" in got, str(got))
+    got = problem(JOBO_APPLY_RUNNER="hermes", JOBO_OPENCODE_BIN="/nonexistent/opencode")
+    check("... and ahead of a missing binary", bool(got) and "df19a5c" in got and "not found" not in got, str(got))
+
+    # auth_problem: `opencode auth list --format json` -> [{id, name, connections}]
+    with patch.dict(os.environ, {**good, "JOBO_APPLY_MODEL": ""}):
+        check("auth_problem: primary provider present -> None", od.auth_problem(str(stub)) is None)
+    with patch.dict(os.environ, {**good, "STUB_AUTH": auth_json("opencode")}):
+        got = od.auth_problem(str(stub))
+        check("auth_problem: primary provider absent -> names the provider and the model, tells you to sign in",
+              bool(got) and "'claude-agent'" in got and PRIMARY in got and "opencode auth login" in got
+              and "signed in: opencode" in got, str(got))
+        check("... which stops the stage", problem(STUB_AUTH=auth_json("opencode")) == got)
+    got = problem(STUB_AUTH="[]")
+    check("auth_problem: nothing stored at all -> 'signed in: nothing'", bool(got) and "signed in: nothing" in got, str(got))
+    got = problem(STUB_AUTH=json.dumps([{"id": "claude-agent", "name": "Claude Agent", "connections": []}]))
+    check("auth_problem: a provider listed with no connection is not signed in", bool(got) and "'claude-agent'" in got, str(got))
+    got = problem(STUB_AUTH_RC="1", STUB_AUTH="boom")
+    check("auth_problem: `opencode auth list` failing stops the stage with its exit code",
+          bool(got) and "`opencode auth list` failed" in got and "exit 1" in got, str(got))
+    cap = Capture()
+    od.logger.addHandler(cap)
+    try:
+        got = problem(STUB_AUTH="Claude Agent  stored\n(not json)")
+    finally:
+        od.logger.removeHandler(cap)
+    check("auth_problem: output that is not the JSON shape is a warning, never a stop",
+          got is None and any("unexpected" in line for line in cap.lines), f"{got} {cap.lines}")
+    with patch.dict(os.environ, {**good, "JOBO_APPLY_MODEL": "opencode-go/deepseek-v4.1-flash"}):
+        check("auth_problem: a model of opencode-go is served by the `opencode` login",
+              od.auth_problem(str(stub)) is None)
+    with patch.dict(os.environ, {**good, "STUB_AUTH": auth_json("claude-agent")}):
+        check("... and is not signed in without it", "opencode-go" in (od.auth_problem(str(stub), FALLBACK) or ""))
+
+    # model_problem: `opencode models`
+    with patch.dict(os.environ, good):
+        check("model_problem: primary listed -> None", od.model_problem(str(stub)) is None)
+    got = problem(STUB_MODELS="opencode-go/other-model\nsomething/else\n")
+    check("model_problem: primary missing from `opencode models` -> stops, names the model and JOBO_APPLY_MODEL",
+          bool(got) and PRIMARY in got and "is not offered" in got and "JOBO_APPLY_MODEL" in got, str(got))
+    check("model_problem: a JOBO_APPLY_MODEL that is listed passes",
+          problem(JOBO_APPLY_MODEL="something/else", STUB_AUTH=auth_json("something", "opencode")) is None)
+    got = problem(JOBO_APPLY_MODEL="typo/model", STUB_AUTH=auth_json("typo", "opencode"))
+    check("model_problem: an unknown JOBO_APPLY_MODEL stops with the typo in the message", bool(got) and "typo/model" in got, str(got))
+    got = problem(STUB_MODELS_RC="3", STUB_MODELS="")
+    check("model_problem: `opencode models` failing stops with its exit code",
+          bool(got) and "`opencode models` failed" in got and "exit 3" in got, str(got))
+    check("model_problem: an empty listing is not a reason to stop", problem(STUB_MODELS="") is None)
+
+    # the fallback model is optional: a problem with it only warns
+    for label, env in (("not signed in", {"STUB_AUTH": auth_json("claude-agent")}),
+                       ("not listed", {"STUB_MODELS": f"{PRIMARY}\n"})):
+        cap = Capture()
+        od.logger.addHandler(cap)
+        try:
+            got = problem(**env)
+        finally:
+            od.logger.removeHandler(cap)
+        check(f"fallback model {label}: preflight passes and only warns, naming the fallback",
+              got is None and any("Fallback model" in line and FALLBACK in line for line in cap.lines), f"{got} {cap.lines}")
+
+    # through the runner: the stage must not start, and says why
+    for label, env, expect in (("no sign-in for the primary", {"STUB_AUTH": auth_json("opencode")}, "not signed in"),
+                               ("unknown model", {"STUB_MODELS": "x/y\n"}, "not offered")):
+        with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_APPLY_MODEL": "", **good, **env}):
+            res = runner.Module4Result()
+            ok = runner.apply_preflight(res)
+        check(f"runner.apply_preflight, {label}: False, reason recorded, ABORTED detail, nobody charged",
+              ok is False and expect in res.apply_unusable and "no job was charged" in res.apply_unusable
+              and any(d.startswith("ABORTED:") for d in res.details), res.apply_unusable)
+    with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_APPLY_MODEL": "", **good}):
+        res = runner.Module4Result()
+        check("runner.apply_preflight with a healthy stub: True, nothing recorded",
+              runner.apply_preflight(res) is True and not res.apply_unusable and not res.details)
+    cli_patch.stop()
+    if not os.environ.get("JOBO_HOST_HOME"):  # the real stub script, through the real _cli
+        with patch.dict(os.environ, good):
+            code, out = od._cli(str(stub), "auth", "list", "--format", "json")
+            check("_cli runs the opencode binary and returns (exit code, stdout)",
+                  code == 0 and json.loads(out)[0]["id"] == "claude-agent", f"{code} {out[:80]}")
+            check("_cli: a binary that cannot run is (-1, reason), never an exception",
+                  od._cli("/nonexistent/opencode", "models")[0] == -1)
 
 
 # --- [10] parking a job that may have been sent ----------------------------------------------
@@ -630,7 +797,8 @@ def test_sent_park():
             return outcomes[jid]
 
         with ExitStack() as st:
-            st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "opencode", "JOBO_OPENCODE_BIN": sys.executable}))
+            st.enter_context(patch.dict(os.environ, {"JOBO_OPENCODE_BIN": sys.executable}))
+            st.enter_context(patch.object(od, "preflight_problem", return_value=None))  # the real one runs the opencode CLI
             st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://cdp"))
             st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://cdp"))
             st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
@@ -802,39 +970,54 @@ def test_driver_hardening():
 
 
 def test_doctor():
-    print("\n[12] jobo doctor checks for opencode only when the runner is opencode")
+    print("\n[12] jobo doctor: the opencode rows (binary, sign-in, the removed runner setting); no Hermes rows")
     from jobo_setup import doctor
 
     root = TMP / "doctor_root"
     root.mkdir()
     home = TMP / "doctor_home"
     home.mkdir()
-    probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", ollama_tags=lambda host: [], home=lambda: home)
+    seen_binaries = []
 
-    def names(**env):
+    def opencode_problem(binary):
+        seen_binaries.append(binary)
+        return problem_holder["text"]
+
+    problem_holder = {"text": None}
+    probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", ollama_tags=lambda host: [], home=lambda: home,
+                         opencode_problem=opencode_problem)
+
+    def names(*, offline=True, **env):
         with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_OPENCODE_BIN": "", **env}):
-            return {c.name: c for c in doctor.run_checks(root, offline=True, probe=probe)}
+            return {c.name: c for c in doctor.run_checks(root, offline=offline, probe=probe)}
 
-    check("default runner: no opencode check", "opencode (apply agent)" not in names())
-    got = names(JOBO_APPLY_RUNNER="opencode")
-    check("runner=opencode and no binary: MISSING with a fix",
-          got["opencode (apply agent)"].status == doctor.MISSING and got["opencode (apply agent)"].hint)
-    got = names(JOBO_APPLY_RUNNER="opencode", JOBO_OPENCODE_BIN=sys.executable)
-    check("runner=opencode with JOBO_OPENCODE_BIN: OK", got["opencode (apply agent)"].status == doctor.OK)
+    got = names()
+    check("no binary: 'opencode (apply agent)' is MISSING with an install hint",
+          got["opencode (apply agent)"].status == doctor.MISSING and "opencode" in got["opencode (apply agent)"].hint)
+    check("no binary: there is no sign-in row to report on", "opencode sign-in" not in got)
+    got = names(JOBO_OPENCODE_BIN=sys.executable)
+    check("JOBO_OPENCODE_BIN: OK", got["opencode (apply agent)"].status == doctor.OK)
+    check("offline: the sign-in row is NEEDS_LOGIN (not checked) and the probe was not asked",
+          got["opencode sign-in"].status == doctor.NEEDS_LOGIN and not seen_binaries)
+    got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
+    check("online, signed in: the sign-in row is OK and the probe got this binary",
+          got["opencode sign-in"].status == doctor.OK and seen_binaries == [sys.executable])
+    problem_holder["text"] = "opencode is not signed in for provider 'claude-agent'"
+    got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
+    check("online, not signed in: the sign-in row is MISSING and carries the reason",
+          got["opencode sign-in"].status == doctor.MISSING and "claude-agent" in got["opencode sign-in"].detail)
+    problem_holder["text"] = None
     guess = home / ".opencode" / "bin"
     guess.mkdir(parents=True)
     (guess / "opencode").write_text("#!/bin/sh\n")
-    check("runner=opencode with ~/.opencode/bin/opencode: OK",
-          names(JOBO_APPLY_RUNNER="opencode")["opencode (apply agent)"].status == doctor.OK)
-    # Hermes is not the apply agent on this runner: its absence must not be reported as missing
+    check("~/.opencode/bin/opencode is found: OK", names()["opencode (apply agent)"].status == doctor.OK)
     got = names(JOBO_APPLY_RUNNER="opencode")
-    check("runner=opencode, no Hermes anywhere: 'hermes (apply agent)' and 'hermes jobo profile' are not MISSING",
-          got["hermes (apply agent)"].status == doctor.OK and got["hermes jobo profile"].status == doctor.OK,
-          f"{got['hermes (apply agent)']} {got['hermes jobo profile']}")
-    got = names()
-    check("default runner, no Hermes: both are still MISSING (unchanged)",
-          got["hermes (apply agent)"].status == doctor.MISSING and got["hermes jobo profile"].status in (doctor.MISSING, doctor.NEEDS_LOGIN),
-          f"{got['hermes (apply agent)']}")
+    check("JOBO_APPLY_RUNNER=opencode is still fine", got["opencode (apply agent)"].status == doctor.OK)
+    got = names(JOBO_APPLY_RUNNER="hermes")
+    row = got["opencode (apply agent)"]
+    check("JOBO_APPLY_RUNNER=hermes: MISSING, and the fix names the last Hermes commit",
+          row.status == doctor.MISSING and "hermes" in row.detail and "df19a5c" in row.hint, f"{row.detail} / {row.hint}")
+    check("no row is about Hermes any more", not any("hermes" in n.lower() for n in names()))
 
 
 def test_surrogates_and_reports():
@@ -1020,7 +1203,7 @@ def main() -> int:
     try:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
-                   test_runner_switch, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
+                   test_runner_switch, test_model_in_audit_record, test_preflight, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
                    test_harness_counts_these_suites, test_fake_provider_events):
             fn()
     finally:

@@ -403,72 +403,59 @@ def unit_cases(mod: ModuleType) -> list[tuple[str, object, object]]:
 
 
 def driver_cases() -> list[tuple[str, object, object]]:
-    """The job's company really reaches the lookup from the apply driver."""
+    """The job's company and URLs really reach the lookup from the tool server's
+    get_email_code (the apply runner's only emailed-code path)."""
     out = []
-    from module4 import agent_driver, otp_lookup, runner
+    import shutil
+    import tempfile
+
+    from module4 import agent_driver, opencode_driver, otp_lookup, runner, tool_server
 
     seen: list[dict] = []
+    tmp = Path(tempfile.mkdtemp(prefix="jobo_otp_brand_"))
+    job_url = "https://www.linkedin.com/jobs/view/4000000105/"
+    tab_url = "https://treyco.wd1.myworkdayjobs.com/en-US/External/job/1"
 
     def fake_wait(**kw):
         seen.append(kw)
         return otp_lookup.OtpResult(code=None, error="no verification code found in the time window")
 
-    rounds = iter(
-        [
-            "NEED_OTP: oraclecloud.com | Verify it's you\n\nsession_id: s1\n",
-            "STATUS: stuck\nDETAIL: no code\nFIELDS_FILLED_JSON: {}\nsession_id: s1\n",
-        ]
-    )
-    with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait), patch.object(
-        agent_driver, "_run_hermes", side_effect=lambda **kw: (next(rounds), False)
-    ), patch.object(agent_driver, "session_api_calls", return_value=3), patch.object(
-        agent_driver, "_dump_debug_transcript"
-    ), patch.object(agent_driver, "hermes_profile", return_value="jobo"), patch.object(
-        agent_driver,
-        "_open_page_urls",
-        create=True,
-        side_effect=lambda cdp: ("https://treyco.wd1.myworkdayjobs.com/en-US/External/job/1",),
-    ):
-        try:
-            agent_driver.run_apply_agent(
-                system_prompt="S",
-                user_prompt="U",
-                cdp_url="http://127.0.0.1:1",
-                job_id=1429,
-                source_url="https://www.linkedin.com/jobs/view/4000000105/",
-                company="Treyco",
-            )
-        except TypeError as e:
-            seen.append({"error": str(e)})
-    got = seen[0].get("company") if seen else None
-    out.append(("run_apply_agent_passes_company_to_lookup", "Treyco", got))
-    urls = tuple(seen[0].get("employer_urls") or ()) if seen else ()
-    out.append(
-        (
-            "run_apply_agent_passes_job_url_to_lookup",
-            True,
-            "https://www.linkedin.com/jobs/view/4000000105/" in urls,
-        )
-    )
-    out.append(
-        (
-            "open_tab_urls_reach_lookup",
-            True,
-            "https://treyco.wd1.myworkdayjobs.com/en-US/External/job/1" in urls,
-        )
-    )
-    # A LinkedIn/Google request is refused before the browser is touched.
-    touched: list[str] = []
-    with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait), patch.object(
-        agent_driver, "_open_page_urls", create=True, side_effect=lambda cdp: touched.append(cdp) or ()
-    ):
-        try:
-            agent_driver._resolve_otp("linkedin.com", "", 1429, company="Treyco", cdp_url="http://127.0.0.1:1")
-        except TypeError:
-            pass
-    out.append(("linkedin_refusal_reads_no_tabs", [], touched))
-    src = inspect.getsource(runner)
-    out.append(("runner_threads_company_name", True, "company=str(job.company_name" in src))
+    def server(env: dict) -> "tool_server.ToolServer":
+        return tool_server.ToolServer({**env, "JOBO_TOOL_JOB_ID": "1429", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
+                                       "JOBO_TOOL_RESULT": str(tmp / "result.json"),
+                                       "JOBO_TOOL_STATE": str(tmp / "state.json")})
+
+    try:
+        # The env the OpenCode driver hands the tool server carries the company and the job URL.
+        env = opencode_driver.tool_environment(
+            cdp_url="http://127.0.0.1:1", job_id=1429, resume_path="", cover_path=None, result_path=tmp / "r",
+            state_path=tmp / "s", log_path=tmp / "l", guard_file="", source_url=job_url, company="Treyco")
+        out.append(("driver_env_carries_company_and_job_url", ("Treyco", job_url),
+                    (env["JOBO_TOOL_COMPANY"], env["JOBO_TOOL_SOURCE_URL"])))
+        with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait), patch.object(
+            agent_driver, "_open_page_urls", side_effect=lambda cdp: (tab_url,)
+        ):
+            srv = server(env)
+            srv.call_tool("get_email_code", {"sender_domain": "oraclecloud.com", "subject_hint": "Verify it's you"})
+        got = seen[0].get("company") if seen else None
+        out.append(("tool_server_passes_company_to_lookup", "Treyco", got))
+        urls = tuple(seen[0].get("employer_urls") or ()) if seen else ()
+        out.append(("tool_server_passes_job_url_to_lookup", True, job_url in urls))
+        out.append(("open_tab_urls_reach_lookup", True, tab_url in urls))
+        # A LinkedIn/Google request is refused before the browser is touched.
+        touched: list[str] = []
+        seen.clear()
+        with patch.object(otp_lookup, "wait_for_code", side_effect=fake_wait), patch.object(
+            agent_driver, "_open_page_urls", side_effect=lambda cdp: touched.append(cdp) or ()
+        ):
+            res = server(env).call_tool("get_email_code", {"sender_domain": "linkedin.com"})
+        out.append(("linkedin_refusal_reads_no_tabs", ([], []), (touched, seen)))
+        out.append(("linkedin_refusal_is_reported", True, "OTP_REFUSED" in res["content"][0]["text"]))
+        src = inspect.getsource(runner)
+        out.append(("runner_threads_company_name", True, "company=str(job.company_name" in src))
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(tmp, ignore_errors=True)
     return out
 
 
@@ -479,7 +466,7 @@ def main() -> int:
     for title, rows in (
         ("mailbox scenarios (fake Gmail)", mailbox_cases(mod)),
         ("employer name units", unit_cases(mod)),
-        ("apply driver threading", driver_cases()),
+        ("tool server threading", driver_cases()),
     ):
         print(f"\n  -- {title} --")
         for label, expected, got in rows:

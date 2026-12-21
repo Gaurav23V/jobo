@@ -18,9 +18,11 @@ Razorpay 3468 (job-boards.greenhouse.io, 2026-10-31) stuck on its required
     self-launched headless Chromium on a random port; never the production
     browser or a real site. Checks read the page's own committed state.
 [2] _resolve_field refuses a current title with a seniority the facts lack.
-[3] the Hermes plugin refuses the same value typed with browser_type.
+[3] the fact guard (module4/guards) refuses the same value typed directly.
 """
-import importlib.util
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
@@ -49,7 +51,7 @@ def browser_checks():
 
     with tempfile.TemporaryDirectory(prefix="jobo-gh-notice-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -163,28 +165,27 @@ def resolve_checks():
                                  FACTS.replace("Backend Engineer", "Senior Backend Engineer")) == "")
 
 
-def plugin_checks():
-    print("\n[3] browser_type is held to the same rule (Hermes plugin)")
-    spec = importlib.util.spec_from_file_location(
-        "jobo_browser_fact_guard_gho117", ROOT / "hermes_plugin" / "jobo-browser" / "fact_guard.py")
-    fg = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fg)
-    fg.facts_text = lambda: FACTS
+def guard_checks():
+    print("\n[3] a direct type is held to the same rule (fact guard)")
+    from unittest.mock import patch
+
+    from module4.guards import fact_guard as fg
     names = {"e23": "combobox Current Designation*", "e24": "combobox Current Location*"}
     ref_name = lambda ref: names.get(str(ref or "").lstrip("@"), "")
-    blocked = fg.check_tool_call("browser_type", {"ref": "e23", "text": "Senior Software Engineer"}, ref_name)
-    check("typing a made-up seniority into Current Designation is blocked",
-          bool(blocked) and blocked.startswith("BLOCKED by jobo") and "Current Designation" in blocked, str(blocked))
-    check("the facts' title goes through",
-          fg.check_tool_call("browser_type", {"ref": "e23", "text": "Backend Engineer"}, ref_name) is None)
-    check("another field is untouched",
-          fg.check_tool_call("browser_type", {"ref": "e24", "text": "Senior"}, ref_name) is None)
+    with patch.object(fg, "facts_text", lambda: FACTS):
+        blocked = fg.check_tool_call("browser_type", {"ref": "e23", "text": "Senior Software Engineer"}, ref_name)
+        check("typing a made-up seniority into Current Designation is blocked",
+              bool(blocked) and blocked.startswith("BLOCKED by jobo") and "Current Designation" in blocked, str(blocked))
+        check("the facts' title goes through",
+              fg.check_tool_call("browser_type", {"ref": "e23", "text": "Backend Engineer"}, ref_name) is None)
+        check("another field is untouched",
+              fg.check_tool_call("browser_type", {"ref": "e24", "text": "Senior"}, ref_name) is None)
 
 
 def main():
     browser_checks()
     resolve_checks()
-    plugin_checks()
+    guard_checks()
     print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
     return 0 if all(RESULTS) else 1
 

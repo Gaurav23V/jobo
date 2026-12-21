@@ -9,10 +9,9 @@ because the Oracle dropdown setter was broken at the time.
 
 So this is checked in code, on both ways a value reaches a field:
   * NEED_FIELD, in module4/agent_driver.py (_resolve_field)
-  * browser_type, in hermes_plugin/jobo-browser/fact_guard.py
+  * a direct type_text, in module4/guards/fact_guard.py
 
-Stdlib only: the Hermes plugin loads this file by path (it cannot import the
-jobo package).
+Stdlib only.
 """
 
 from __future__ import annotations

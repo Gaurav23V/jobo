@@ -8,7 +8,6 @@ when already checked. Submission evidence is compared with a pre-click baseline.
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import re
@@ -17,19 +16,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Optional
 
 from module4 import browser_session
+from module4.guards import workday_guard as wd_guard
 
 logger = logging.getLogger(__name__)
 
-# Shared with the Hermes plugin's pre-click veto (GHO-72): which required
-# fields are really unanswered, and what Workday itself flags.
-_WD_PATH = Path(__file__).resolve().parents[1] / "hermes_plugin" / "jobo-browser" / "workday_guard.py"
-_wd_spec = importlib.util.spec_from_file_location("jobo_workday_guard_shared", _WD_PATH)
-wd_guard = importlib.util.module_from_spec(_wd_spec)  # type: ignore[arg-type]
-_wd_spec.loader.exec_module(wd_guard)  # type: ignore[union-attr]
+# Shared with the pre-click veto (GHO-72): which required fields are really
+# unanswered, and what Workday itself flags.
 
 try:
     import websocket  # type: ignore[import-untyped]

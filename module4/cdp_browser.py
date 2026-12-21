@@ -3,7 +3,7 @@
 What it gives the model (module4/tool_server.py wraps these as MCP tools):
 
   * snapshot(): the page's accessibility tree as `- role "name" [ref=eN]` lines,
-    the same line shape the Hermes plugin's snapshot_filter and guards read, so
+    the line shape module4/guards (snapshot_filter and the guards) read, so
     that code is reused as it is.
   * VERSIONED refs: every snapshot hands out new numbers (e12, e13, ...). A ref
     from an older snapshot is refused as stale instead of silently acting on a

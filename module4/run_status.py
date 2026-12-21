@@ -121,7 +121,7 @@ STAGE_NAMES = {
     "prefilter": "prefilter",
     "triage": "triage",
     "apply": "apply",
-    "directsdk_patch": "apply-agent patch check",
+    "directsdk_patch": "apply-agent patch check",  # stage removed; kept so older run logs still read
     "claude_auth": "Claude sign-in check",
 }
 QUIET_VERDICTS = {"OK", "DISABLED"}

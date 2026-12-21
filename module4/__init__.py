@@ -1,4 +1,4 @@
-"""Module 4 - autonomous application submission via a Hermes-driven browser."""
+"""Module 4 - autonomous application submission via an OpenCode-driven browser."""
 
 from module4.runner import Module4Result, run_module4
 

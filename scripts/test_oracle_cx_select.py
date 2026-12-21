@@ -17,21 +17,25 @@ before Submit:
     Chromium on a random port; never the production browser or a real site.
     Every check reads the page's own committed state.
 [2] _resolve_field refuses a postal code / street number the facts lack.
-[3] the Hermes plugin refuses the same value typed with browser_type.
-[4] the driver loop: new fields set first time are not charged to the cap;
-    repeats and failures still are.
+[3] the guard chain (guards.pre_call) refuses the same value typed directly.
+[4] the tool server's set_field: new fields set first time are not charged to
+    the cap; repeats and failures still are.
 """
-import json
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import agent_driver  # noqa: E402
+from module4 import agent_driver, guards, tool_server  # noqa: E402
 from module4 import form_filler as f  # noqa: E402
+from module4.guards import fact_guard  # noqa: E402
 from policy import made_up_values, personal  # noqa: E402
 
 PROBE = Path(__file__).with_name("oracle_cx_select_probe.html")
@@ -49,7 +53,7 @@ def browser_checks():
 
     with tempfile.TemporaryDirectory(prefix="jobo-oracle-cx-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -178,88 +182,94 @@ def resolve_checks():
         check(f"rule: {label!r} = {value!r} -> {kind or 'allowed'}", got == kind, repr(got))
 
 
-def plugin_checks():
-    print("\n[3] browser_type is held to the same rule (Hermes plugin)")
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "jobo_browser_fact_guard_test", ROOT / "hermes_plugin" / "jobo-browser" / "fact_guard.py")
-    fg = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fg)
-    fg.facts_text = lambda: FACTS
+def guard_checks():
+    print("\n[3] browser_type is held to the same rule (guard chain)")
+    saved_facts = fact_guard.facts_text
+    fact_guard.facts_text = lambda: FACTS
+    guards.reset_job_state()
     names = {"e50": "combobox Pin Code", "e44": "textbox Address Line 1", "e47": "textbox City or Town"}
     ref_name = lambda ref: names.get(str(ref or "").lstrip("@"), "")
-    blocked = fg.check_tool_call("browser_type", {"ref": "e50", "text": "10001"}, ref_name)
-    check("typing a made-up PIN into the Pin Code box is blocked",
-          bool(blocked) and blocked.startswith("BLOCKED by jobo") and "Pin Code" in blocked, str(blocked))
-    check("a made-up house number in Address Line 1 is blocked",
-          bool(fg.check_tool_call("browser_type", {"ref": "@e44", "text": "12 Main Street"}, ref_name)))
-    check("the facts' city in City or Town goes through",
-          fg.check_tool_call("browser_type", {"ref": "e47", "text": "Springfield"}, ref_name) is None)
-    check("an unknown ref goes through (fails open)",
-          fg.check_tool_call("browser_type", {"ref": "e99", "text": "10001"}, ref_name) is None)
-    check("other tools are not touched", fg.check_tool_call("browser_click", {"ref": "e50"}, ref_name) is None)
-    text = (ROOT / "hermes_plugin" / "jobo-browser" / "__init__.py").read_text()
-    check("the plugin runs the fact guard in pre_tool_call", "fact_guard.check_tool_call(" in text)
-
-
-VERDICT = "STATUS: submitted\nDETAIL: done\nFIELDS_FILLED_JSON: {}\n"
-
-
-def _drive(rounds, resolve):
-    calls, sets = [], []
-
-    def run_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append(prompt)
-        i = len(calls) - 1
-        return (rounds[i] if i < len(rounds) else "session_id: s1\n" + VERDICT), False
-
-    def resolve_field(line, *, cdp_url, job_id, failures):
-        sets.append(line.strip())
-        return resolve(line.strip())
-
-    names = ("_run_hermes", "_resolve_field", "_resolve_fields_listing", "_dump_debug_transcript", "session_api_calls")
-    saved = [getattr(agent_driver, k) for k in names]
-    fakes = (run_hermes, resolve_field, lambda **k: "FIELDS_LISTED: 0", lambda *a, **k: None, lambda *a, **k: 1)
-    for k, v in zip(names, fakes):
-        setattr(agent_driver, k, v)
     try:
-        agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK", cdp_url="http://127.0.0.1:1",
-                                     job_id=3015, resume_path="/tmp/r.pdf")
+        blocked = fact_guard.check_tool_call("browser_type", {"ref": "e50", "text": "10001"}, ref_name)
+        check("typing a made-up PIN into the Pin Code box is blocked",
+              bool(blocked) and blocked.startswith("BLOCKED by jobo") and "Pin Code" in blocked, str(blocked))
+        check("a made-up house number in Address Line 1 is blocked",
+              bool(fact_guard.check_tool_call("browser_type", {"ref": "@e44", "text": "12 Main Street"}, ref_name)))
+        check("the facts' city in City or Town goes through",
+              fact_guard.check_tool_call("browser_type", {"ref": "e47", "text": "Springfield"}, ref_name) is None)
+        check("an unknown ref goes through (fails open)",
+              fact_guard.check_tool_call("browser_type", {"ref": "e99", "text": "10001"}, ref_name) is None)
+        check("other tools are not touched", fact_guard.check_tool_call("browser_click", {"ref": "e50"}, ref_name) is None)
+
+        # The chain the tool server runs (account_guard skipped for a direct type, as in ToolServer._gate).
+        msg = guards.pre_call("browser_type", {"ref": "e50", "text": "10001"}, ref_name, include_account=False)
+        check("the fact guard is in the pre-call chain: a made-up PIN typed through it is blocked",
+              bool(msg) and msg.startswith("BLOCKED by jobo") and "Pin Code" in msg, str(msg))
+        check("the chain lets the facts' city through",
+              guards.pre_call("browser_type", {"ref": "e47", "text": "Springfield"}, ref_name,
+                              include_account=False) is None)
+        guards.reset_job_state()
+        srv = tool_server.ToolServer({"JOBO_TOOL_JOB_ID": "3015"})
+        tool_server.account_guard._REF_NAMES.update(names)  # the labels of the latest page view
+        check("ToolServer._gate (what type_text runs) blocks the made-up PIN too",
+              (srv._gate("browser_type", {"ref": "e50", "text": "10001"}) or "").startswith("BLOCKED by jobo"))
     finally:
-        for k, v in zip(names, saved):
-            setattr(agent_driver, k, v)
-    return calls, sets
+        fact_guard.facts_text = saved_facts
+        guards.reset_job_state()
+
+
+def _set_field_server(resolve):
+    """A tool server whose set_field runs the scripted resolver in place of form_filler."""
+    guards.reset_job_state()
+    srv = tool_server.ToolServer({"JOBO_TOOL_JOB_ID": "3015"})
+    patches = [patch.object(f, "listed_field", return_value=None),
+               patch.object(srv, "_live_control", return_value=None),
+               patch.object(agent_driver, "_resolve_field",
+                            side_effect=lambda line, *, cdp_url, job_id, failures: resolve(line.strip()))]
+    for p in patches:
+        p.start()
+    return srv, patches
+
+
+def _set(srv, number, value):
+    res = srv.call_tool("set_field", {"number": number, "value": value})
+    return res["isError"], "\n".join(c.get("text", "") for c in res["content"])
+
+
+def _run_sets(numbers_values, resolve):
+    """Call set_field once per (number, value); return (calls that reached the resolver, replies)."""
+    seen = []
+    srv, patches = _set_field_server(lambda line: seen.append(line) or resolve(line))
+    try:
+        replies = [_set(srv, n, v) for n, v in numbers_values]
+    finally:
+        for p in patches:
+            p.stop()
+    return seen, replies
 
 
 def driver_checks():
     print("\n[4] a long run of first-time sets does not burn the field-set cap")
     cap = agent_driver.MAX_FIELD_ROUNDS
     radio = lambda line: f"FIELD_SET: Q{line.split('#')[1].split(' ')[0]} | Yes = 'true' (via trusted-radio)"
+    limit = lambda replies: [t for e, t in replies if e and "request limit reached" in t]
     n = cap + 15
-    one_per_turn = [f"session_id: s1\nNEED_FIELD: #{i} = Yes\n" for i in range(1, n + 1)]
-    calls, sets = _drive(one_per_turn, radio)
-    check(f"{n} different fields, one per turn, all run", len(sets) == n, str(len(sets)))
-    check("no request-limit reply on the way", not any("request limit" in c for c in calls))
+    seen, replies = _run_sets([(i, "Yes") for i in range(1, n + 1)], radio)
+    check(f"{n} different fields, one per call, all run", len(seen) == n, str(len(seen)))
+    check("no request-limit reply on the way", not limit(replies))
 
-    batch = ["session_id: s1\n" + "".join(f"NEED_FIELD: #{i} = No\n" for i in range(1, n + 1))]
-    calls, sets = _drive(batch, radio)
-    check(f"{n} different fields in one batch all run in one resume",
-          len(sets) == n and len(calls) == 2 and "request limit" not in calls[1], f"{len(sets)} {len(calls)}")
+    seen, replies = _run_sets([(7, "Yes")] * (cap + 10), lambda line: "FIELD_SET: Q7 | Yes = 'true' (via trusted-radio)")
+    check(f"re-setting one field is still capped at {cap} charged requests", len(seen) == cap + 1, str(len(seen)))
+    check("the request-limit reply is given once the cap is reached", len(limit(replies)) == 9, str(len(limit(replies))))
 
-    same = ["session_id: s1\nNEED_FIELD: #7 = Yes\n"] * (cap + 10)
-    calls, sets = _drive(same, lambda line: "FIELD_SET: Q7 | Yes = 'true' (via trusted-radio)")
-    check(f"re-setting one field is still capped at {cap} charged requests", len(sets) == cap + 1, str(len(sets)))
-
-    fails = [f"session_id: s1\nNEED_FIELD: #{i} = x\n" for i in range(1, cap + 10)]
-    calls, sets = _drive(fails, lambda line: "FIELD_SET_FAILED: the dropdown produced no options")
-    check(f"failed sets are still capped at {cap}", len(sets) == cap, str(len(sets)))
+    seen, replies = _run_sets([(i, "x") for i in range(1, cap + 10)],
+                              lambda line: "FIELD_SET_FAILED: the dropdown produced no options")
+    check(f"failed sets are still capped at {cap}", len(seen) == cap, str(len(seen)))
 
     refunds = agent_driver.MAX_NEW_FIELD_REFUNDS
-    many = ["session_id: s1\n" + "".join(f"NEED_FIELD: #{i} = No\n" for i in range(1, refunds + cap + 20))]
-    calls, sets = _drive(many, radio)
+    seen, replies = _run_sets([(i, "No") for i in range(1, refunds + cap + 20)], radio)
     check("the refund is bounded: a runaway still stops",
-          len(sets) == refunds + cap and "request limit" in calls[1], f"{len(sets)}")
+          len(seen) == refunds + cap and len(limit(replies)) == 19, f"{len(seen)} {len(limit(replies))}")
 
     footer = f.ListFieldsResult(ok=True, fields=[f.FieldInfo(index=1, label="Yes", kind="radio")]).as_agent_message()
     check("the field listing asks for every answer in ONE reply", "ONE reply" in footer, footer[-200:])
@@ -268,7 +278,7 @@ def driver_checks():
 def main() -> int:
     browser_checks()
     resolve_checks()
-    plugin_checks()
+    guard_checks()
     driver_checks()
     passed = sum(RESULTS)
     print(f"\n{passed}/{len(RESULTS)} passed")

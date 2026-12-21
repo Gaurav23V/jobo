@@ -234,7 +234,7 @@ class Stubs:
                 self.active -= 1
             return self.agent_outcome(kw["job_id"], kw["source_url"])
 
-        self._set(agent_driver, "run_apply_agent", agent)
+        self._set(runner.opencode_driver, "run_apply_agent", agent)
         return self
 
     def __exit__(self, *exc):

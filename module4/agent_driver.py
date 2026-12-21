@@ -1,14 +1,13 @@
-"""Run one application attempt by driving a Hermes one-shot agent session.
+"""Shared apply-stage core: the per-job outcome, budgets and the handlers behind the tools.
 
-The agent gets Hermes's native browser toolset (browser_navigate,
-browser_snapshot, browser_click, ...) attached via BROWSER_CDP_URL to our
-persistent, LinkedIn-signed-in Chromium instance (module4/browser_session.py
-manages that process). This replaces the old approach of shelling out to the
-standalone agent-browser CLI through the terminal toolset - same underlying
-CDP protocol, but native tool calls instead of terminal-invocation-plus-
-output-parsing, and we get browser_cdp's DOM.setFileInputFiles for uploads,
-browser_dialog for JS confirm()/alert() popups, and frame-aware snapshots for
-free.
+The OpenCode runner (module4/opencode_driver.py) runs one standalone `opencode run`
+per job against jobo's own tool server (module4/tool_server.py). The tool server
+answers its mutating tools with the `_resolve_*` handlers here (upload, field set,
+click, slider, emailed code, password reset), which still take the same
+`NEED_UPLOAD:` / `NEED_FIELD:` / `NEED_CLICK:` lines they were first written for;
+the tool server builds those lines itself. This module also holds `ApplyOutcome`,
+`parse_verdict` (the STATUS/DETAIL text the tool server's verdict is round-tripped
+through), the per-job context `_JOB` and the step/time budget constants.
 """
 
 from __future__ import annotations
@@ -17,14 +16,11 @@ import logging
 import json
 import os
 import re
-import secrets
-import shutil
-import subprocess
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from module4 import captcha_walls, email_apply, submission_audit
 from policy import made_up_values, personal
@@ -46,13 +42,8 @@ logger = logging.getLogger(__name__)
 AGENT_TIMEOUT_FIRST_SEC = 1200  # 20 min
 AGENT_TIMEOUT_RETRY_SEC = 480  # 8 min
 AGENT_TIMEOUT_ESCALATED_SEC = 1800  # 30 min, for a budget-starved retry
-# Step budgets are TOTAL model calls for the whole job. Until 2026-09-28 they
-# were passed as `hermes --max-turns`, which Hermes applies per run, and every
-# NEED_* handoff starts a new run with a fresh allowance - so one job made 232
-# model calls against a nominal 60 (job489, 2026-09-11). The driver now reads
-# the session's call count after every round and resumes with only what is
-# left. Replaying the 100 sessions since 2026-09-11: a real cap of 80 cuts
-# ~45% of apply tokens and would have stopped 2 of 20 successful jobs early.
+# Step budgets are TOTAL model calls for the whole job (one run, counted from the
+# model's own step events by module4/opencode_driver.py), not per handoff.
 AGENT_STEPS_FIRST = 80
 AGENT_STEPS_RETRY = 50
 AGENT_STEPS_ESCALATED = 100
@@ -73,7 +64,7 @@ VALID_STATUSES = {
     "paused_site",
     # A captcha the agent never passes: hCaptcha on the email/sign-in step of
     # an Oracle Cloud or iCIMS site or anywhere on a Paycom / Lever site, or
-    # Cutshort's Cloudflare Turnstile (module4/captcha_walls.py). Only the plugin's notice asks for it; the
+    # Cutshort's Cloudflare Turnstile (module4/captcha_walls.py). Only the captcha guard's notice asks for it; the
     # job is parked, no attempt charged.
     "captcha_wall",
     # LinkedIn shows the shared apply browser as signed out. A PIPELINE
@@ -88,67 +79,10 @@ VALID_STATUSES = {
 STATUS_EMAIL_APPLY = email_apply.STATUS
 EMAIL_APPLY_RE = re.compile(r"^EMAIL_APPLY:\s*(\S.*?)\s*$", re.MULTILINE)
 
-# --- Emailed-verification-code handoff -------------------------------------
-# 7 of 19 apply failures on the 2026-09-01 run were ATS portals that gate the
-# application form behind a 6-digit code emailed to the candidate (Northwind/Azure B2C,
-# Adatum Workday, Shine, SuccessFactors, TurboHire). The agent could fill
-# every field but had no way to read the inbox.
-#
-# The agent is NOT given Gmail access to solve this. Instead it prints a
-# directive and pauses; THIS driver performs the narrow lookup
-# (module4.otp_lookup, restricted to a fresh time window and a sender filter)
-# and resumes the same agent session with just the code injected. The agent
-# therefore never holds mail credentials, never sees message bodies, and has
-# no verb for reading anything else - the approval-gate pattern, with the
-# driver as the gate. Browser state survives because resume reattaches to the
-# same persistent CDP browser.
-OTP_REQUEST_RE = re.compile(
-    r"^NEED_OTP:\s*(?P<sender>[^\s|]+)(?:\s*\|\s*(?P<hint>.+))?\s*$",
-    re.MULTILINE,
-)
-# --- Deterministic file-upload handoff -------------------------------------
-# Uploads were the largest failure bucket two runs running (9/19, then 15/28).
-# On 2026-09-02 the correct CDP technique was proven by experiment and written
-# into prompts.py; the very next run job393 failed on the same shadow-DOM input
-# anyway, with the agent reaching for the objectId route the prompt warns
-# against. Prompt guidance loses to model habit on mechanical DOM work, so the
-# upload now happens in code (module4/uploader.py) and the agent only names
-# which slot it wants. Same shape as the OTP handoff, which works in production.
-UPLOAD_REQUEST_RE = re.compile(
-    r"^NEED_UPLOAD:\s*(?:resume|cover|cover_letter|cover-letter|cv)?\s*(?:\|.*)?$",
-    re.MULTILINE | re.I,
-)
-# --- Deterministic form-field handoff --------------------------------------
-# Once uploads were fixed, select2-style autocompletes became the dominant
-# turn sink: on the 2026-09-04 run 5 of 26 stuck jobs died on them, each
-# burning the WHOLE budget on a single field. A transcript named the cause:
-# "clicked the dropdown without registering the selection - the underlying
-# hidden <select id='10955'> never updated". Same lesson as uploads: the
-# mechanical DOM work moves into code (module4/form_filler.py).
-# Horizontal whitespace only: an empty assignment must not absorb stderr or
-# a following STATUS/session_id line. Keep in sync with form_filler.parse_request.
-FIELD_REQUEST_RE = re.compile(
-    r"^[ \t]*NEED_FIELD:[ \t]*[^ \t\r\n=][^\r\n=]*?[ \t]*=[ \t]*[^\r\n]*\r?$",
-    re.MULTILINE | re.I,
-)
-# `NEED_FIELDS` (no colon needed) asks for a NUMBERED list of the page's
-# controls. Numbers remove the matching problem entirely - see the module
-# docstring in form_filler.py for the wrong-field write this prevents.
-FIELDS_LIST_RE = re.compile(r"^NEED_FIELDS\b.*$", re.MULTILINE | re.I)
 # `NEED_PASSWORD_RESET: <domain>` - the driver finds the reset link in Gmail
 # and hands back the link plus the standard password to set. 10 of 28 failures
 # on the 2026-09-03 run were "account exists, password unknown" walls.
 PASSWORD_RESET_RE = re.compile(r"^NEED_PASSWORD_RESET:\s*\S+\s*$", re.MULTILINE | re.I)
-# `NEED_CLICK: <label>` - the driver scrolls the button into view, clears any
-# overlay covering it, clicks with real pointer events and verifies the page
-# actually changed. Two jobs on the 2026-09-05 run filled every field and then
-# died on an overlay-blocked Submit button.
-CLICK_REQUEST_RE = re.compile(r"^NEED_CLICK:?\s*.*$", re.MULTILINE | re.I)
-# `NEED_SLIDER` - the driver solves an on-page jigsaw "Slide to verify"
-# captcha in code (module4/slider_captcha.py). Redpine 1485 (2026-10-11) spent
-# 8.6 min eyeballing the gap and failed; in code it is about 5 s.
-SLIDER_REQUEST_RE = re.compile(r"^NEED_SLIDER\b.*$", re.MULTILINE | re.I)
-SESSION_ID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.MULTILINE)
 # A single form rarely needs more than one code; allow a couple of rounds for
 # portals that verify email AND phone, but cap it so a confused agent asking
 # for codes in a loop cannot burn the whole job budget.
@@ -207,19 +141,6 @@ _ACCOUNT_SETUP_CLICK = re.compile(
     r"register|forgot|reset (?:your )?password|verify (?:your )?email)\b",
     re.I,
 )
-# A long wizard that is still moving gets one more allowance near the end.
-# Wingtip 1594 (Avature, 2026-10-24) set 17 fields and attached its files on two
-# pages, then ran out at 80/80 five answers into the per-country work
-# authorization page; three other Wingtip jobs did the same form in 33-48 steps.
-# Moving means the pipeline itself set PROGRESS_MIN_NEW_FIELDS fields it had
-# not set before within the last PROGRESS_WINDOW_STEPS steps, so an agent
-# re-setting one field in a loop never qualifies. Granted once per job, when
-# a handoff finds PROGRESS_LOW_WATER steps or fewer left.
-PROGRESS_EXTENSION_STEPS = 25
-PROGRESS_EXTENSION_SEC = 360
-PROGRESS_MIN_NEW_FIELDS = 3
-PROGRESS_WINDOW_STEPS = 20
-PROGRESS_LOW_WATER = 10
 # A long form gets room for its length, once, when a field listing first
 # shows LONG_FORM_CONTROLS or more. Liberty 3048 (Paylocity, 91 controls) ran out
 # at 80/80 and again at 50/50 on its retry, and Consolidated 2802 (LinkedIn, 209
@@ -233,8 +154,6 @@ LONG_FORM_SEC = 360
 # one only counts what it lists, which is all of them.
 _PAGED_TOTAL_RE = re.compile(r"\bof (\d+) controls\b")
 _LISTED_COUNT_RE = re.compile(r"^FIELDS_LISTED: (\d+)\b", re.MULTILINE)
-# `NEED_FIELDS #61` lists the page of controls from #61 on.
-_LIST_START_RE = re.compile(r"#\s*(\d+)")
 _FIELD_SET_LABEL_RE = re.compile(r"^FIELD_SET: (.+?) = ", re.MULTILINE)
 # Clicking is cheap, but a runaway loop of Submit clicks risks duplicate
 # applications, so keep this tight.
@@ -242,14 +161,6 @@ MAX_CLICK_ROUNDS = 5
 # Each round already makes up to 3 drags; a second round covers a puzzle the
 # site redraws after a failed submit.
 MAX_SLIDER_ROUNDS = 2
-
-# Native browser + vision only. The old design granted the full hermes-cli
-# toolset (terminal, file, memory, cronjob, delegation, image_gen, tts, ...)
-# because the agent-browser CLI needed `terminal` to run shell commands; none
-# of that is needed anymore, and a narrower toolset means fewer tokens spent
-# describing tools the agent will never use, and no temptation to reach for a
-# shell as an alternate (slower, error-prone) path to the same DOM actions.
-APPLY_AGENT_TOOLSETS = "browser,vision"
 
 # Sent back when the agent asks the pipeline to help it sign in to LinkedIn or
 # Google (an emailed security PIN, a password reset). Those are the user's own
@@ -278,7 +189,7 @@ class ApplyOutcome:
     resume_uploads_ok: int = 0
     easy_apply_seen: bool = False
     easy_apply_resume_verified: bool = False
-    # A submit gate (NEED_CLICK or the plugin's veto) saw this job's own file
+    # A submit gate (click_button or the guard's veto) saw this job's own file
     # on the form: e.g. a resumed Workday draft that kept an earlier upload.
     resume_seen_on_page: bool = False
     resume_rule_violation: str = ""
@@ -288,7 +199,7 @@ class ApplyOutcome:
     upload_no_file_input: int = 0
     # email_apply: the posting's mailto link as the agent read it.
     email_mailto: str = ""
-    # The model that ran this job (the OpenCode runner; blank on the Hermes path).
+    # The model that ran this job (set by the OpenCode runner).
     model: str = ""
     # The run was cut off (model quota) after the agent had acted on the page in a way that
     # could have sent the application. The runner parks the job (module4/sent_park.py).
@@ -309,9 +220,9 @@ class ApplyOutcome:
 #   2. the NEED_CLICK gate below refuses a submit-like click while an Easy
 #      Apply modal's selected resume is not this job's file (driver side, no
 #      model cooperation needed);
-#   3. the jobo-browser plugin's resume_guard vetoes a direct browser_click /
-#      key / script submit in the same state (Hermes pre_tool_call).
-# Both 2 and 3 use hermes_plugin/jobo-browser/resume_guard.py's probe + rule.
+#   3. module4/guards/resume_guard.py vetoes a direct click / key submit in the
+#      same state (the tool server's pre-call gate).
+# Both 2 and 3 use module4/guards/resume_guard.py's probe + rule.
 # GHO-70: 2 and 3 cover every other site too (judge_external): Trey 272 and
 # Margie 1635 were submitted after UPLOAD_FAILED with nothing verified.
 # Blank = "the submit button". "Apply"/"Send" too: harmless when no Easy
@@ -364,7 +275,7 @@ class _JobContext:
             Path(path).unlink(missing_ok=True)
 
     def absorb_page_evidence(self) -> None:
-        """The plugin's veto let a direct submit click through because the page
+        """The guard's veto let a direct submit click through because the page
         showed this job's own file (GHO-78: a resumed Workday draft, no new
         upload, no NEED_CLICK)."""
         from module4 import easy_apply
@@ -402,109 +313,6 @@ class _JobContext:
 _JOB = _JobContext()
 
 
-PINNED_HERMES = Path(__file__).resolve().parent.parent / "scripts" / "hermes_pinned.sh"
-
-
-def _pin_dir() -> Path:
-    raw = os.environ.get("JOBO_HERMES_PIN_DIR", "").strip()
-    return Path(raw) if raw else Path.home() / ".hermes" / "jobo-hermes-pin" / "current"
-
-
-def _hermes_bin() -> str:
-    """The `hermes` the apply agent runs: JOBO_HERMES_BIN, else the pinned tree
-    (scripts/hermes_pinned.sh, GHO-13) when it exists, else `hermes` on PATH."""
-    explicit = os.environ.get("JOBO_HERMES_BIN", "").strip()
-    if explicit:
-        return explicit
-    if (_pin_dir() / "hermes_cli" / "main.py").is_file():
-        return str(PINNED_HERMES)
-    path = shutil.which("hermes")
-    if not path:
-        raise RuntimeError("hermes CLI not found on PATH.")
-    return path
-
-
-def hermes_source_root(binary: str) -> Path | None:
-    """The Hermes source tree a launcher runs, or None if it cannot be told."""
-    if Path(binary).resolve() == PINNED_HERMES.resolve():
-        return _pin_dir().resolve()
-    try:
-        text = Path(binary).read_text(encoding="utf-8", errors="replace")[:20000]
-    except OSError:
-        return None
-    # The installer's sh shim execs the real launcher, which puts the tree on sys.path.
-    m = re.search(r"^exec\s+(/\S+/bin/hermes)\s", text, re.MULTILINE)
-    if m and Path(m.group(1)).resolve() != Path(binary).resolve():
-        return hermes_source_root(m.group(1))
-    m = re.search(r"sys\.path\.insert\(0,\s*['\"]+([^'\"]+)['\"]+\)", text)
-    return Path(m.group(1)) if m else None
-
-
-def hermes_gateway_only(binary: str) -> bool:
-    """True when this Hermes runs every chat turn in its shared gateway process.
-
-    Hermes' unified gateway runtime (auto-updated in on 15 Oct 2026) does that,
-    and the gateway never sees the env the apply agent is started with: not
-    BROWSER_CDP_URL, so every agent drove a fresh local headless browser
-    instead of the worker's CDP browser, and not the JOBO_* values the
-    jobo-browser plugin reads. Nothing could submit, while jobs were still
-    charged attempts (GHO-13). Such a tree swaps GatewayAgent in for AIAgent.
-    A layout this cannot read counts as fine, so it never blocks a working
-    install.
-    """
-    root = hermes_source_root(binary)
-    if root is None:
-        return False
-    setup = root / "hermes_cli" / "cli_agent_setup_mixin.py"
-    try:
-        return "GatewayAgent as AIAgent" in setup.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-
-
-def hermes_profile() -> str | None:
-    """The Hermes profile the apply agent runs in (see scripts/setup_hermes_profile.sh).
-
-    None means the default profile: used when JOBO_HERMES_PROFILE=default, or
-    when the profile has not been created yet (with a warning, so a missing
-    setup step degrades the run instead of stopping it).
-    """
-    name = os.environ.get("JOBO_HERMES_PROFILE", "jobo").strip()
-    if not name or name == "default":
-        return None
-    if not (Path.home() / ".hermes" / "profiles" / name).is_dir():
-        logger.warning(
-            "Hermes profile %r not found; using the default profile. "
-            "Run scripts/setup_hermes_profile.sh to create it.",
-            name,
-        )
-        return None
-    return name
-
-
-def _state_db(profile: str | None) -> Path:
-    home = Path.home() / ".hermes"
-    return (home / "profiles" / profile if profile else home) / "state.db"
-
-
-def session_api_calls(session_id: str, profile: str | None) -> int | None:
-    """Model calls Hermes has recorded for a session, or None if unreadable."""
-    try:
-        import sqlite3
-
-        con = sqlite3.connect(f"file:{_state_db(profile)}?mode=ro", uri=True, timeout=5)
-        try:
-            row = con.execute(
-                "SELECT api_call_count FROM sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-        finally:
-            con.close()
-        return int(row[0]) if row and row[0] is not None else None
-    except Exception as e:  # pragma: no cover - accounting must never break a run
-        logger.debug("Could not read api_call_count for %s: %s", session_id, e)
-        return None
-
-
 def step_budget(*, is_retry: bool, budget_boost: bool) -> int:
     """Total model calls allowed for one application attempt."""
     raw = os.environ.get("JOBO_APPLY_MAX_TURNS", "").strip()
@@ -513,22 +321,6 @@ def step_budget(*, is_retry: bool, budget_boost: bool) -> int:
     if budget_boost:
         return AGENT_STEPS_ESCALATED
     return AGENT_STEPS_RETRY if is_retry else AGENT_STEPS_FIRST
-
-
-def _env_for_agent(cdp_url: str, source_url: str = "") -> dict[str, str]:
-    env = dict(os.environ)
-    # The job's listing URL, for the jobo-browser plugin's tab keeper: once the
-    # agent is on the employer's site, the listing tab is closed so every
-    # Hermes browser view agrees on one page (hermes_plugin/jobo-browser/tab_keeper.py).
-    if source_url:
-        env["JOBO_SOURCE_URL"] = source_url
-    # Point Hermes's native browser tools at our persistent, signed-in
-    # Chromium instance - the same override mechanism `/browser connect`
-    # uses interactively (see hermes tools/browser_tool.py precedence chain).
-    env["BROWSER_CDP_URL"] = cdp_url
-    # This job's upload file name + guard state, for the plugin's resume_guard.
-    env.update(_JOB.env())
-    return env
 
 
 def parse_verdict(text: str) -> ApplyOutcome:
@@ -629,60 +421,6 @@ def _dump_debug_transcript(job_id: int, raw_output: str) -> None:
         logger.debug("Failed to dump debug transcript for job %s: %s", job_id, e)
 
 
-def _run_hermes(
-    *,
-    prompt: str,
-    cdp_url: str,
-    timeout_sec: int,
-    max_turns: str,
-    resume_session: str | None = None,
-    source_url: str = "",
-) -> tuple[str, bool]:
-    """One `hermes chat` invocation. Returns (combined_output, timed_out).
-
-    resume_session continues an existing session (used for the OTP handoff)
-    so the agent keeps its full page context and reattaches to the same
-    persistent browser instead of starting the form over.
-    """
-    binary = _hermes_bin()
-    profile = hermes_profile()
-    cmd = [binary, *(["-p", profile] if profile else []), "chat", "--query-file", "-", "-Q"]
-    if resume_session:
-        cmd += ["--resume", resume_session]
-    cmd += [
-        "--reasoning",
-        os.environ.get("JOBO_APPLY_REASONING", "").strip() or "medium",
-        "--no-restore-cwd",
-        # No SOUL.md persona, no memory, no AGENTS.md: until 2026-09-28 every
-        # apply step carried the user's personal notes (~7k chars) for no benefit.
-        "--ignore-rules",
-        "--max-turns",
-        max_turns,
-        "-t",
-        APPLY_AGENT_TOOLSETS,
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            env=_env_for_agent(cdp_url, source_url),
-        )
-        return (proc.stdout or "") + "\n" + (proc.stderr or ""), False
-    except subprocess.TimeoutExpired as e:
-
-        def _to_text(x) -> str:
-            if isinstance(x, bytes):
-                return x.decode("utf-8", errors="replace")
-            return x or ""
-
-        out = _to_text(e.stdout) + "\n" + _to_text(e.stderr)
-        out += f"\n[jobo] agent subprocess hard-killed after {timeout_sec}s timeout."
-        return out, True
-
-
 def _open_page_urls(cdp_url: str) -> tuple[str, ...]:
     """URLs of the browser's open tabs, best effort (read-only /json/list).
 
@@ -712,68 +450,6 @@ def _seen_workday(cdp_url: str) -> bool:
 
     return any(_WORKDAY_HOST.search(h) for h in browser_session.seen_hosts(cdp_url))
 
-
-
-# --- Attach canary (GHO-17) -------------------------------------------------
-# After the 15 Oct 2026 07:00 Hermes auto-update, every apply agent drove its
-# own scratch headless Chromium instead of the worker's CDP browser. The
-# worker's browser sat on chrome://newtab while agents "saw" LinkedIn signed
-# out and uploads found no file input; the run burned 19 min and 31 attempts
-# before a human stopped it. One tiny agent turn before the first claim
-# proves the agent's browser tools land on THIS worker's browser.
-# A public page: Hermes' URL policy refuses about:blank as "a private or
-# internal address". example.com is IANA's reserved example domain; the
-# fragment survives into /json/list.
-CANARY_MARKER_PREFIX = "https://example.com/#jobo-canary-"
-CANARY_TIMEOUT_SEC = 180
-CANARY_TRIES = 2
-
-
-@dataclass
-class AttachCheck:
-    ok: bool
-    detail: str
-
-
-def canary_enabled() -> bool:
-    """JOBO_ATTACH_CANARY=0 turns the check off (the offline regression
-    harness, which refuses agent subprocesses, sets it)."""
-    return os.environ.get("JOBO_ATTACH_CANARY", "1").strip().lower() not in ("0", "false", "no", "off")
-
-
-def attach_canary(cdp_url: str, worker: str = "main", *, run_hermes=None, page_urls=None,
-                  tries: int = CANARY_TRIES) -> AttachCheck:
-    """Have the agent open a jobo-owned marker URL, then look for it in this
-    browser's own /json/list. Found = attached. Anything else (another
-    browser got it, the agent never navigated, the model was unreachable)
-    is a failed check: no apply agent on this worker could work either.
-    A second try absorbs one flaky turn before a whole run is refused.
-    """
-    run_hermes = run_hermes or _run_hermes
-    page_urls = page_urls or _open_page_urls
-    tag = re.sub(r"[^A-Za-z0-9_-]", "", worker) or "main"
-    detail = ""
-    for attempt in range(1, tries + 1):
-        marker = f"{CANARY_MARKER_PREFIX}{tag}-{secrets.token_hex(4)}"
-        prompt = (
-            "This is a browser connectivity check, not a job application. Call the "
-            f"browser_navigate tool exactly once with the url {marker} and call no other "
-            "tool. Then reply with the single line:\nCANARY: done"
-        )
-        out, timed_out = run_hermes(
-            prompt=prompt, cdp_url=cdp_url, timeout_sec=CANARY_TIMEOUT_SEC, max_turns="4"
-        )
-        urls = page_urls(cdp_url)
-        if any(marker in u for u in urls):
-            return AttachCheck(True, f"agent drives {cdp_url} (marker {marker} found there)")
-        tail = " ".join((out or "").split())[-200:]
-        detail = (
-            f"the agent's browser_navigate to {marker} never reached {cdp_url} "
-            f"(its tabs: {', '.join(u[:60] for u in urls[:3]) or 'none'}); "
-            + ("the agent timed out" if timed_out else f"agent output tail: {tail}")
-        )
-        logger.warning("Attach canary try %d/%d failed: %s", attempt, tries, detail)
-    return AttachCheck(False, detail)
 
 
 def _resolve_otp(
@@ -1505,63 +1181,11 @@ def _resolve_fields_listing(*, cdp_url: str, job_id: int, start: int = 1) -> str
     return promoted + result.as_agent_message()
 
 
-def run_apply_agent(
-    *,
-    system_prompt: str,
-    user_prompt: str,
-    cdp_url: str,
-    job_id: int,
-    is_retry: bool = False,
-    resume_path: str = "",
-    cover_path: str | None = None,
-    budget_boost: bool = False,
-    source_url: str = "",
-    company: str = "",
-) -> ApplyOutcome:
-    """Launch `hermes chat` with native browser tools; return parsed verdict.
-
-    Handles two mid-run handoffs, both of which pause the agent and resume the
-    SAME session so the browser keeps its page state:
-      * `NEED_OTP: <sender>`   - driver fetches an emailed verification code
-      * `NEED_UPLOAD: <slot>`  - driver attaches a file over CDP deterministically
-
-    budget_boost: give this attempt the FIRST-attempt budget even though it is
-    a retry. Used when the previous failure was budget/time exhaustion, where
-    cutting the budget (the old behaviour) guaranteed the same failure again.
-
-    company: the job's employer name, handed to the OTP lookup so codes that a
-    white-label ATS (Oracle Fusion, Workday, iCIMS, ...) mails in the
-    employer's name are accepted (job 1429). Empty keeps the old behaviour.
-    """
-    global _JOB
-    # Upload a byte-identical copy named for this job, so its LinkedIn Easy
-    # Apply card (and any ATS file chip) is recognisably ours (TODO item 18).
-    from module4 import upload_names
-
-    resume_path = upload_names.prepare(job_id, resume_path, "resume") or resume_path
-    cover_path = upload_names.prepare(job_id, cover_path, "cover") if cover_path else cover_path
-    upload_name = Path(resume_path).name if resume_path and Path(resume_path).is_file() else ""
-    state_file = str(upload_names.copies_dir() / str(int(job_id)) / "resume_guard.json") if upload_name else ""
-    _JOB = _JobContext(job_id, upload_name, state_file)
-    _JOB._write()
-    _JOB.clear_page_evidence()
-    try:
-        outcome = _run_apply_agent(
-            system_prompt=system_prompt, user_prompt=user_prompt, cdp_url=cdp_url,
-            job_id=job_id, is_retry=is_retry, resume_path=resume_path,
-            cover_path=cover_path, budget_boost=budget_boost, source_url=source_url,
-            company=company,
-        )
-        return _check_resume_rule(outcome, job_id)
-    finally:
-        _JOB = _JobContext()
-
-
 def _check_resume_rule(outcome: ApplyOutcome, job_id: int) -> ApplyOutcome:
     """Record the resume evidence; flag a send that broke the user's resume rule.
 
-    Too late to un-send by now (prevention is the NEED_CLICK gate and the
-    plugin veto); this makes any miss loud in the log and the audit record.
+    Too late to un-send by now (prevention is the click_button gate and the
+    guard veto); this makes any miss loud in the log and the audit record.
     """
     outcome.resume_upload_name = _JOB.upload_name
     outcome.resume_uploads_ok = _JOB.resume_uploads_ok
@@ -1588,520 +1212,4 @@ def _check_resume_rule(outcome: ApplyOutcome, job_id: int) -> ApplyOutcome:
     if outcome.resume_rule_violation:
         logger.error("[%s] RESUME RULE VIOLATION: %s (upload name %s).",
                      job_id, outcome.resume_rule_violation, _JOB.upload_name)
-    return outcome
-
-
-def _run_apply_agent(
-    *,
-    system_prompt: str,
-    user_prompt: str,
-    cdp_url: str,
-    job_id: int,
-    is_retry: bool = False,
-    resume_path: str = "",
-    cover_path: str | None = None,
-    budget_boost: bool = False,
-    source_url: str = "",
-    company: str = "",
-) -> ApplyOutcome:
-    full = (
-        f"{system_prompt.strip()}\n\n# Task\n{user_prompt.strip()}\n\n"
-        "Begin now. Work autonomously until submitted or blocked."
-    )
-    if budget_boost:
-        # Previous failure was running out of room. Escalate rather than
-        # merely restoring the first-attempt budget: these jobs are typically
-        # 90%+ through a long form and just need to reach Submit.
-        timeout_sec = AGENT_TIMEOUT_ESCALATED_SEC
-        logger.info(
-            "[%s] Retry gets an ESCALATED budget (%s steps / %ds) - previous "
-            "failure was budget/time exhaustion.",
-            job_id,
-            step_budget(is_retry=is_retry, budget_boost=True),
-            timeout_sec,
-        )
-    elif is_retry:
-        timeout_sec = AGENT_TIMEOUT_RETRY_SEC
-    else:
-        timeout_sec = AGENT_TIMEOUT_FIRST_SEC
-    budget = step_budget(is_retry=is_retry, budget_boost=budget_boost)
-    base_budget = budget
-    profile = hermes_profile()
-    # Model calls per session id. Normally one id for the whole job; kept per
-    # id so a session Hermes forks (compression) still adds up correctly.
-    calls_by_session: dict[str, int] = {}
-
-    deadline = time.monotonic() + timeout_sec
-    transcript_parts: list[str] = []
-    session_id: str | None = None
-    otp_rounds = 0
-    upload_rounds = 0
-    already_refunds = 0
-    field_rounds = 0
-    field_list_rounds = 0
-    stale_refunds = 0
-    new_field_refunds = 0
-    auto_relists = 0
-    reset_rounds = 0
-    click_rounds = 0
-    resume_refusals = 0
-    slider_rounds = 0
-    field_failures: dict[str, int] = {}
-    # Oldest mail an OTP lookup may use. A code requested in this attempt
-    # cannot predate the attempt (job 1007 ran right after 1005, the same
-    # Humongo site, so a stale code was a real possibility). The slack covers
-    # clock skew between this host and Gmail's received timestamp. After a
-    # code is handed out, later rounds only accept mail newer than that one,
-    # so a rejected code is never handed back again.
-    otp_not_before = datetime.now(timezone.utc) - timedelta(seconds=OTP_CLOCK_SLACK_SEC)
-    # Newer mail is not enough on its own: job 2069 got "micro1" out of three
-    # separate resent mails. A value already handed out is never sent twice.
-    otp_codes_given: set[str] = set()
-    prompt = full
-    from module4 import browser_session
-
-    browser_session.forget_tabs(cdp_url)
-
-    account_extra = 0
-    progress_extra = 0
-    long_form_extra = 0
-    started = time.monotonic()
-    # Step count at which each field was first set by the pipeline.
-    fields_set_at: dict[str, int] = {}
-
-    def account_setup_note() -> str:
-        # The first account handoff grows the budget once and tells the agent.
-        nonlocal budget, deadline, account_extra
-        if account_extra:
-            return ""
-        account_extra = ACCOUNT_SETUP_STEPS
-        budget += ACCOUNT_SETUP_STEPS
-        deadline += ACCOUNT_SETUP_SEC
-        logger.info(
-            "[%s] Account setup: +%d steps, +%ds (budget now %d).",
-            job_id, ACCOUNT_SETUP_STEPS, ACCOUNT_SETUP_SEC, budget,
-        )
-        return (
-            f"\n\n[jobo] Account setup does not count against the form: {ACCOUNT_SETUP_STEPS} "
-            f"model steps were added, so this job's step budget is now {budget}."
-        )
-
-    def long_form_note(listing: str) -> str:
-        # The first listing of a long form grows the budget once and tells the
-        # agent to fill it by number. A retry is first lifted to the first-try
-        # budget (no lift when JOBO_APPLY_MAX_TURNS pins it).
-        nonlocal budget, deadline, long_form_extra
-        total = _listed_total(listing)
-        if long_form_extra or total < LONG_FORM_CONTROLS:
-            return ""
-        lift = max(0, step_budget(is_retry=False, budget_boost=False) - base_budget)
-        long_form_extra = LONG_FORM_STEPS + lift
-        budget += long_form_extra
-        deadline = max(deadline, started + AGENT_TIMEOUT_FIRST_SEC) + LONG_FORM_SEC
-        logger.info(
-            "[%s] Long form (%d controls): +%d steps (budget now %d).",
-            job_id, total, long_form_extra, budget,
-        )
-        return (
-            f"\n\n[jobo] This form has {total} controls, so {long_form_extra} model steps "
-            f"were added once: this job's step budget is now {budget}. Every control you "
-            "type into or click yourself costs a step. Set them by number instead, text "
-            "boxes too: one `NEED_FIELD:` line each, every one you can answer in ONE turn."
-        )
-
-    def progress_note(steps_used: int) -> str:
-        # Near the end of the budget, a form still being filled gets one more
-        # allowance (see PROGRESS_EXTENSION_STEPS).
-        nonlocal budget, deadline, progress_extra
-        if progress_extra or budget - steps_used > PROGRESS_LOW_WATER:
-            return ""
-        recent = sum(1 for at in fields_set_at.values() if at > steps_used - PROGRESS_WINDOW_STEPS)
-        if recent < PROGRESS_MIN_NEW_FIELDS:
-            return ""
-        progress_extra = PROGRESS_EXTENSION_STEPS
-        budget += PROGRESS_EXTENSION_STEPS
-        deadline += PROGRESS_EXTENSION_SEC
-        logger.info(
-            "[%s] Still progressing (%d new fields in the last %d steps): +%d steps, +%ds (budget now %d).",
-            job_id, recent, PROGRESS_WINDOW_STEPS, PROGRESS_EXTENSION_STEPS,
-            PROGRESS_EXTENSION_SEC, budget,
-        )
-        return (
-            f"\n\n[jobo] The form is still moving, so {PROGRESS_EXTENSION_STEPS} model steps "
-            f"were added once: this job's step budget is now {budget}, with "
-            f"{budget - steps_used} left and no more to come. Put every field you can set "
-            "from one listing in the SAME turn and head for Submit."
-        )
-
-    while True:
-        # A Workday apply always signs in or creates an account first, and
-        # the agent usually does it by typing, with no handoff to trigger the
-        # allowance: J&J 1885 (2026-10-18) spent ~12 steps creating one and
-        # ran out on Voluntary Disclosures, step 4 of 5.
-        if session_id and not account_extra and _seen_workday(cdp_url):
-            prompt += account_setup_note()
-        steps_used = sum(calls_by_session.values())
-        if session_id:
-            prompt += progress_note(steps_used)
-        steps_left = budget - steps_used
-        if session_id and steps_left <= 0:
-            out = "\n".join(transcript_parts)
-            out += f"\n[jobo] out of step budget ({budget} model steps) during a handoff."
-            _dump_debug_transcript(job_id, out)
-            logger.warning("[%s] Step budget used up (%d/%d) mid-handoff.", job_id, steps_used, budget)
-            # The number in brackets stays the BASE budget: blockers.py keys
-            # "escalated attempt still exhausted" on it.
-            return ApplyOutcome(
-                status="stuck",
-                detail=(
-                    f"ran out of step budget ({base_budget} model steps) mid-form, before submitting"
-                    + (f" (plus {account_extra} for account setup)" if account_extra else "")
-                    + (f" (plus {progress_extra} while still progressing)" if progress_extra else "")
-                    + (f" (plus {long_form_extra} for a long form)" if long_form_extra else "")
-                ),
-            )
-        remaining = int(deadline - time.monotonic())
-        if remaining <= 5:
-            out = "\n".join(transcript_parts)
-            out += f"\n[jobo] out of time budget ({timeout_sec}s) during a handoff."
-            _dump_debug_transcript(job_id, out)
-            return ApplyOutcome(
-                status="stuck", detail=f"agent ran out of time ({timeout_sec}s) mid-handoff"
-            )
-
-        out, timed_out = _run_hermes(
-            prompt=prompt,
-            cdp_url=cdp_url,
-            timeout_sec=remaining,
-            max_turns=str(max(1, steps_left)),
-            resume_session=session_id,
-            source_url=source_url,
-        )
-        transcript_parts.append(out)
-
-        if timed_out:
-            full_out = "\n".join(transcript_parts)
-            _dump_debug_transcript(job_id, full_out)
-            logger.warning("[%s] Agent hard-timeout at %ss.", job_id, timeout_sec)
-            return ApplyOutcome(
-                status="stuck", detail=f"agent timed out after {timeout_sec}s (no verdict printed)"
-            )
-
-        m = SESSION_ID_RE.search(out)
-        if m:
-            session_id = m.group(1)
-        if session_id:
-            calls = session_api_calls(session_id, profile)
-            if calls is not None:
-                calls_by_session[session_id] = calls
-
-        # A verdict always wins over a handoff request: if the agent printed
-        # STATUS it is done, whatever else is in the output.
-        has_verdict = re.search(r"^STATUS:\s*\S+", out, re.MULTILINE)
-        otp_req = OTP_REQUEST_RE.search(out)
-        upload_req = UPLOAD_REQUEST_RE.search(out)
-        field_req = FIELD_REQUEST_RE.search(out)
-        # NEED_FIELDS is a bare listing request. Match it only when it is NOT
-        # part of a NEED_FIELD directive line (which also starts NEED_FIELD...).
-        list_req = FIELDS_LIST_RE.search(out)
-        reset_req = PASSWORD_RESET_RE.search(out)
-        click_req = CLICK_REQUEST_RE.search(out)
-        slider_req = SLIDER_REQUEST_RE.search(out)
-
-        if (
-            (otp_req or upload_req or field_req or list_req or reset_req or click_req or slider_req)
-            and not has_verdict
-            and not session_id
-        ):
-            logger.warning(
-                "[%s] Agent asked for a handoff but no session_id was captured; "
-                "cannot resume.",
-                job_id,
-            )
-            break
-
-        # Uploads first: an agent that needs both usually needs the file
-        # attached before the verification step.
-        if upload_req and not has_verdict:
-            if upload_rounds >= MAX_UPLOAD_ROUNDS:
-                logger.warning(
-                    "[%s] Agent exceeded %d upload requests; refusing further ones.",
-                    job_id,
-                    MAX_UPLOAD_ROUNDS,
-                )
-                prompt = (
-                    "No further file uploads can be performed for this job "
-                    "(request limit reached). Do not ask for another upload. "
-                    "Continue with the remaining fields, or print your "
-                    "STATUS/DETAIL/FIELDS_FILLED_JSON verdict now."
-                )
-                upload_rounds += 1
-                continue
-            upload_rounds += 1
-            prompt = _resolve_upload(
-                upload_req.group(0),
-                cdp_url=cdp_url,
-                resume_path=resume_path,
-                cover_path=cover_path,
-                job_id=job_id,
-            )
-            # A repeat request for a file the site already shows uploads
-            # nothing, so it must not use up the cap (job 1266 burned its last
-            # rounds re-asking for a resume Greenhouse was already showing).
-            # Refunds are capped so a looping agent still gets cut off.
-            if prompt.startswith(UPLOAD_ALREADY_PREFIX) and already_refunds < MAX_ALREADY_REFUNDS:
-                upload_rounds -= 1
-                already_refunds += 1
-            continue
-
-        if field_req and not has_verdict:
-            # Every NEED_FIELD line in the turn is run, in order, and answered
-            # in one resume (GHO-15: 134 of 195 field rounds on 2026-10-11/14
-            # came straight after another, each a hermes restart plus a model
-            # call). Each set is checked against the listing on its own, so a
-            # number made stale by an earlier set fails safely.
-            replies = []
-            form_changed = False
-            lines = list(dict.fromkeys(m.group(0) for m in FIELD_REQUEST_RE.finditer(out)))
-            for i, line in enumerate(lines):
-                if field_rounds >= MAX_FIELD_ROUNDS:
-                    logger.warning(
-                        "[%s] Agent exceeded %d field-set requests; refusing further ones.",
-                        job_id,
-                        MAX_FIELD_ROUNDS,
-                    )
-                    replies.append(
-                        "No further field-set requests can be performed for this job "
-                        "(request limit reached). Fill any remaining fields yourself, "
-                        "or print your STATUS/DETAIL/FIELDS_FILLED_JSON verdict now."
-                    )
-                    field_rounds += 1
-                    break
-                field_rounds += 1
-                reply = _resolve_field(line, cdp_url=cdp_url, job_id=job_id, failures=field_failures)
-                replies.append(reply)
-                new_labels = [x for x in _FIELD_SET_LABEL_RE.findall(reply) if x not in fields_set_at]
-                for label in new_labels:
-                    fields_set_at.setdefault(label, sum(calls_by_session.values()))
-                if new_labels and new_field_refunds < MAX_NEW_FIELD_REFUNDS:
-                    field_rounds -= 1
-                    new_field_refunds += 1
-                if FIELD_MOVED_NOTE in reply:
-                    form_changed = True
-                elif FORM_CHANGED_NOTE in reply:
-                    form_changed = True
-                    if stale_refunds < MAX_STALE_REFUNDS:
-                        field_rounds -= 1
-                        stale_refunds += 1
-                    held = lines[i + 1:]
-                    if held:
-                        logger.info(
-                            "[%s] Form changed mid-batch; holding back %d stale field set(s).",
-                            job_id,
-                            len(held),
-                        )
-                        replies.append(
-                            "NOT RUN, because their numbers are stale now:\n"
-                            + "\n".join(f"  {h.strip()}" for h in held)
-                        )
-                    break
-            if form_changed and auto_relists < MAX_STALE_REFUNDS:
-                # Fresh numbers in the same resume, instead of the agent
-                # spending a turn (and a list round) asking for them.
-                auto_relists += 1
-                listing = _resolve_fields_listing(cdp_url=cdp_url, job_id=job_id)
-                listing += long_form_note(listing)
-                replies.append(
-                    "The form changed while these fields were being set, so it was "
-                    "re-listed for you below. Use ONLY these new numbers from now on "
-                    "(the old ones are stale); do not print NEED_FIELDS for this.\n\n"
-                    + listing
-                )
-            prompt = "\n\n".join(replies)
-            continue
-
-        # Listing is checked AFTER NEED_FIELD so a directive line always wins
-        # (both start with the same prefix).
-        if list_req and not has_verdict:
-            if field_list_rounds >= MAX_FIELD_LIST_ROUNDS:
-                logger.warning(
-                    "[%s] Agent exceeded %d field-list requests.",
-                    job_id,
-                    MAX_FIELD_LIST_ROUNDS,
-                )
-                prompt = (
-                    "No further field listings can be provided for this job "
-                    "(request limit reached). Fill the remaining fields with the "
-                    "numbers you already have, or print your "
-                    "STATUS/DETAIL/FIELDS_FILLED_JSON verdict now."
-                )
-                field_list_rounds += 1
-                continue
-            field_list_rounds += 1
-            start = _LIST_START_RE.search(list_req.group(0))
-            prompt = _resolve_fields_listing(
-                cdp_url=cdp_url, job_id=job_id, start=int(start.group(1)) if start else 1)
-            prompt += long_form_note(prompt)
-            continue
-
-        # Before NEED_CLICK: an agent that asks for both wants the captcha
-        # verified before it clicks Submit.
-        if slider_req and not has_verdict:
-            if slider_rounds >= MAX_SLIDER_ROUNDS:
-                logger.warning("[%s] Agent exceeded %d slider requests.", job_id, MAX_SLIDER_ROUNDS)
-                prompt = (
-                    "No further slider solves can be performed for this job (request "
-                    "limit reached). Do not drag the slider yourself. Print your "
-                    "STATUS/DETAIL/FIELDS_FILLED_JSON verdict now (captcha_failed if the "
-                    "captcha is still not verified)."
-                )
-                slider_rounds += 1
-                continue
-            slider_rounds += 1
-            prompt = _resolve_slider(cdp_url=cdp_url, job_id=job_id)
-            continue
-
-        if click_req and not has_verdict:
-            if click_rounds >= MAX_CLICK_ROUNDS:
-                logger.warning(
-                    "[%s] Agent exceeded %d click requests.", job_id, MAX_CLICK_ROUNDS
-                )
-                prompt = (
-                    "No further clicks can be performed for this job (request "
-                    "limit reached). Print your STATUS/DETAIL/FIELDS_FILLED_JSON "
-                    "verdict now."
-                )
-                click_rounds += 1
-                continue
-            click_rounds += 1
-            prompt = _resolve_click(click_req.group(0), cdp_url=cdp_url, job_id=job_id)
-            # A refused submit (Easy Apply or any form) sent no click; don't
-            # let the agent's fix-and-retry cycle eat the small click cap (bounded).
-            if "Submit refused" in prompt and resume_refusals < MAX_RESUME_REFUSALS:
-                click_rounds -= 1
-                resume_refusals += 1
-            if _ACCOUNT_SETUP_CLICK.search(click_req.group(0)):
-                prompt += account_setup_note()
-            continue
-
-        if reset_req and not has_verdict:
-            if reset_rounds >= MAX_PASSWORD_RESET_ROUNDS:
-                logger.warning(
-                    "[%s] Agent exceeded %d password-reset requests.",
-                    job_id,
-                    MAX_PASSWORD_RESET_ROUNDS,
-                )
-                prompt = (
-                    "No further password resets can be performed for this job "
-                    "(request limit reached). If you still cannot sign in, print "
-                    "your STATUS/DETAIL/FIELDS_FILLED_JSON verdict now."
-                )
-                reset_rounds += 1
-                continue
-            reset_rounds += 1
-            prompt = _resolve_password_reset(reset_req.group(0), job_id=job_id)
-            prompt += account_setup_note()
-            continue
-
-        if otp_req and not has_verdict:
-            if otp_rounds >= MAX_OTP_ROUNDS:
-                logger.warning(
-                    "[%s] Agent exceeded %d OTP requests; giving up on the handoff.",
-                    job_id,
-                    MAX_OTP_ROUNDS,
-                )
-                prompt = (
-                    "No further verification codes can be retrieved for this job "
-                    "(request limit reached). Do not ask for another code. If you "
-                    "cannot proceed, print your STATUS/DETAIL/FIELDS_FILLED_JSON "
-                    "verdict now."
-                )
-                otp_rounds += 1
-                continue
-            otp_rounds += 1
-            otp_seen: dict = {}
-            code, note = _resolve_otp(
-                otp_req.group("sender") or "",
-                (otp_req.group("hint") or "").strip(),
-                job_id,
-                not_before=otp_not_before,
-                seen=otp_seen,
-                company=company,
-                employer_urls=tuple(u for u in (source_url,) if u),
-                cdp_url=cdp_url,
-            )
-            if code and isinstance(otp_seen.get("received_at"), datetime):
-                otp_not_before = max(
-                    otp_not_before, otp_seen["received_at"] + timedelta(seconds=1)
-                )
-            if code and code in otp_codes_given:
-                logger.warning(
-                    "[%s] Lookup returned a code this job was already given; not handing it over again.",
-                    job_id,
-                )
-                prompt = (
-                    "No new verification code could be retrieved: the newest mail "
-                    "carries the same code you were already given, which the page did "
-                    "not accept. Do not enter it again. If the page offers to resend "
-                    "the code, do that once and print NEED_OTP again. Otherwise print "
-                    "your STATUS/DETAIL/FIELDS_FILLED_JSON verdict now with the reason."
-                )
-            elif code:
-                otp_codes_given.add(code)
-                prompt = (
-                    f"VERIFICATION_CODE: {code}\n\n"
-                    "That is the code that was just emailed. Enter it in the "
-                    "verification field on the page and continue the application "
-                    "through to submission. Do not restart the form - your browser "
-                    "session is still on the same page."
-                )
-                # An emailed code or link is account setup too, and it often
-                # comes late: FedEx 2244 (Paradox chat, 2026-10-25) got its code
-                # after a long chat intake and ran out at 80/80 two digits in,
-                # before the form behind it.
-                prompt += account_setup_note()
-            elif note.startswith("REFUSED: "):
-                otp_rounds = MAX_OTP_ROUNDS
-                prompt = (
-                    f"OTP_REFUSED: {note[len('REFUSED: '):]}\n\n"
-                    "Do not request another code and do not continue any LinkedIn "
-                    "or Google sign-in. Print your verdict now."
-                )
-            elif note.startswith("BLOCKER: "):
-                # The portal told us no code is coming. Burn no more rounds on
-                # it: force the agent onto a different tactic immediately.
-                otp_rounds = MAX_OTP_ROUNDS
-                prompt = (
-                    f"NO_CODE_WILL_ARRIVE: {note[len('BLOCKER: '):]}\n\n"
-                    "Do not request another verification code for this job - the "
-                    "portal has already told us one will not be sent."
-                )
-            else:
-                prompt = (
-                    f"No verification code could be retrieved ({note}). "
-                    "Try resending the code from the page if that option exists, "
-                    "and if so print NEED_OTP again. Otherwise print your "
-                    "STATUS/DETAIL/FIELDS_FILLED_JSON verdict now with the reason."
-                )
-            continue
-
-        break
-
-    full_out = "\n".join(transcript_parts)
-    outcome = parse_verdict(full_out)
-    logger.info("[%s] Model steps used: %d of %d.", job_id, sum(calls_by_session.values()), budget)
-    if otp_rounds or upload_rounds or field_rounds or field_list_rounds or click_rounds or slider_rounds:
-        logger.info(
-            "[%s] Handoff rounds used: otp=%d upload=%d field=%d field_list=%d click=%d slider=%d",
-            job_id,
-            otp_rounds,
-            upload_rounds,
-            field_rounds,
-            field_list_rounds,
-            click_rounds,
-            slider_rounds,
-        )
-    if outcome.status != "submitted":
-        _dump_debug_transcript(job_id, full_out)
-    logger.info("Agent verdict: %s (%s)", outcome.status, outcome.detail[:120])
     return outcome

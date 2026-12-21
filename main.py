@@ -337,12 +337,6 @@ def run_all(ctx: click.Context):
     "(a small proof batch); queue rules still apply.",
 )
 @click.option(
-    "--canary-only",
-    is_flag=True,
-    help="Run each worker's attach canary (GHO-17) and stop: no job is claimed and "
-    "nothing is applied. --dry-run is NOT that: it still runs real apply agents.",
-)
-@click.option(
     "--plan",
     is_flag=True,
     help="Print how each queued job would be routed (ATS kind, blocklist, paused site, "
@@ -351,9 +345,9 @@ def run_all(ctx: click.Context):
 )
 def apply(
     quiet: bool, dry_run: bool, limit: int | None, force: bool, job_id: int | None,
-    form_workers: int, job_ids: str, canary_only: bool, plan: bool,
+    form_workers: int, job_ids: str, plan: bool,
 ):
-    """Module 4: submit applications for should_apply jobs (Hermes browser agent)."""
+    """Module 4: submit applications for should_apply jobs (OpenCode agent + jobo's browser tools)."""
     if plan:
         from module4 import plan as plan_mod
 
@@ -371,6 +365,11 @@ def apply(
 
     from policy import personal
     personal.require_real("apply")
+    from module4 import opencode_driver
+
+    bad_runner = opencode_driver.runner_setting_error()
+    if bad_runner:
+        raise click.UsageError(bad_runner)
     ids = [int(x) for x in job_ids.replace(" ", "").split(",") if x]
     if ids and not form_workers:
         raise click.UsageError("--job-ids needs --form-workers (single-worker runs take --job-id)")
@@ -391,11 +390,10 @@ def apply(
 
             result = run_parallel(
                 session, form_workers=form_workers, dry_run=dry_run, limit=limit, force=force,
-                job_id=job_id, job_ids=ids or None, canary_only=canary_only,
+                job_id=job_id, job_ids=ids or None,
             )
         else:
-            result = run_module4(session, dry_run=dry_run, limit=limit, force=force, job_id=job_id,
-                                 canary_only=canary_only)
+            result = run_module4(session, dry_run=dry_run, limit=limit, force=force, job_id=job_id)
 
         click.echo("\nSummary:")
         click.echo(f"  Attempted:          {result.attempted}")
@@ -495,7 +493,7 @@ def apply(
                 click.echo(f"    ! {r}")
         if not verdict.healthy:
             # Non-zero so the pipeline's own summary line stops lying. 3 is
-            # DEGRADED there; anything else reads as FAILED (attach canary).
+            # DEGRADED there; anything else reads as FAILED (the apply agent could not run).
             raise SystemExit(4 if verdict.label == "FAILED" else 3)
 
     except SystemExit:
@@ -509,8 +507,7 @@ def apply(
 @click.option("--result", "result_path", type=click.Path(path_type=Path), required=True)
 @click.option("--dry-run", is_flag=True)
 @click.option("--force", is_flag=True)
-@click.option("--canary-only", is_flag=True)
-def apply_worker(result_path: Path, dry_run: bool, force: bool, canary_only: bool):
+def apply_worker(result_path: Path, dry_run: bool, force: bool):
     """One worker of a parallel apply run; started by `jobo apply --form-workers N`."""
     from module4.parallel import Worker, result_to_json
 
@@ -521,7 +518,7 @@ def apply_worker(result_path: Path, dry_run: bool, force: bool, canary_only: boo
     )
     init_db()
     session = get_session()
-    result = run_module4(session, dry_run=dry_run, force=force, worker=worker, canary_only=canary_only)
+    result = run_module4(session, dry_run=dry_run, force=force, worker=worker)
     result_path.write_text(json.dumps(result_to_json(result), default=str))
 
 
@@ -1054,7 +1051,7 @@ def email_apply_cmd(job_id: int, mailto: str, how: str):
     "--offline",
     is_flag=True,
     help="Report items that need a real login (Gmail OAuth client/token, LinkedIn "
-    "session, Hermes profile) as SKIP instead of checking them (tests, fresh clones)",
+    "session, OpenCode sign-in) as SKIP instead of checking them (tests, fresh clones)",
 )
 def doctor(as_json: bool, offline: bool):
     """Check this machine is ready to run jobo: one line per item, with a fix.

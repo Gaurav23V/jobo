@@ -16,12 +16,12 @@ Fixed:
     refused (no click), and rendered twins still fail as before.
   * guard: after an UPLOAD_FAILED of this job's resume, Cancel/Close/Skip/
     Escape on an open dialog holding a resume field is refused, both for
-    NEED_CLICK and for the agent's own browser_click (Hermes plugin veto).
+    click_button and for the agent's own click / press_key (module4/guards).
 
-Replica of the dialog from the agent's own snapshots and console reads (Hermes
-session DB), served by a local server that records uploads and submissions,
-in a headless Chromium on a random port (never 9333). The driver loop is the
-real one with a scripted fake agent.
+Replica of the dialog from the agent's own snapshots and console reads, served
+by a local server that records uploads and submissions, in a headless Chromium
+on a random port (never 9333). The tools are the real ToolServer's
+(upload_file, click_button, click, press_key, finish).
 
 On origin/main: every upload request is "ambiguous", and Cancel goes through
 and sends the application.
@@ -30,9 +30,12 @@ Run: bash scripts/run_regression_tests.sh test_cv_dialog_upload
 """
 from __future__ import annotations
 
-import importlib.util
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,9 +47,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import agent_driver, prompts, uploader  # noqa: E402
+from module4 import agent_driver, guards, prompts_tools, tool_server, uploader  # noqa: E402
+from module4.guards import resume_guard  # noqa: E402
 
-PLUGIN_DIR = ROOT / "hermes_plugin" / "jobo-browser"
 JOB_ID = 2909
 
 results: list[bool] = []
@@ -62,13 +65,6 @@ def guarded(name, fn):
         fn()
     except Exception as e:
         check(f"{name} (raised {type(e).__name__}: {str(e)[:160]})", False)
-
-
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # --- replica -----------------------------------------------------------------------
@@ -195,37 +191,28 @@ class Page:
         return json.loads(self.eval("JSON.stringify(window.__st || {})") or "{}")
 
 
-VERDICT = "STATUS: submitted\nDETAIL: Application submitted.\nFIELDS_FILLED_JSON: {}\n"
+def tools(cdp: str, named: Path, tmp: Path):
+    """A real ToolServer for this job (module4/tool_server.py), its resume guard file fresh."""
+    guard_file = tmp / "resume_guard.json"
+    guard_file.unlink(missing_ok=True)
+    (tmp / "result.json").unlink(missing_ok=True)
+    return tool_server.ToolServer({
+        "JOBO_TOOL_CDP_URL": cdp, "JOBO_TOOL_JOB_ID": str(JOB_ID), "JOBO_TOOL_RESUME": str(named),
+        "JOBO_TOOL_RESULT": str(tmp / "result.json"), "JOBO_TOOL_STATE": str(tmp / "state.json"),
+        "JOBO_RESUME_GUARD_FILE": str(guard_file)})
 
 
-def drive(cdp: str, resume: Path, rounds: list):
-    """agent_driver.run_apply_agent with scripted agent turns (see test_external_resume_gate)."""
-    seen: list[str] = []
-
-    def run_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        seen.append(prompt)
-        i = len(seen) - 1
-        r = rounds[i] if i < len(rounds) else VERDICT
-        out = r(prompt) if callable(r) else r
-        return "session_id: s1\n" + out, False
-
-    saved = (agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls)
-    agent_driver._run_hermes = run_hermes
-    agent_driver._dump_debug_transcript = lambda *a, **k: None
-    agent_driver.session_api_calls = lambda *a, **k: 1
-    try:
-        out = agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK", cdp_url=cdp,
-                                           job_id=JOB_ID, resume_path=str(resume))
-    finally:
-        agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls = saved
-    return out, seen
+def call(server, name: str, **args) -> tuple[bool, str]:
+    """One tool call -> (is_error, text)."""
+    res = server.call_tool(name, args)
+    return bool(res.get("isError")), "\n".join(c.get("text", "[image]") for c in res["content"])
 
 
 # --- offline -----------------------------------------------------------------------
 
 
 def test_rule():
-    g = _load("rg_dismiss_offline", PLUGIN_DIR / "resume_guard.py")
+    g = resume_guard
     ours = f"Alex_Example_Resume_{JOB_ID}_abc123.pdf"
     in_dlg = {"external": True, "slots": [{"how": "upload button", "desc": "Manual CV Upload", "in_dialog": True}]}
     on_page = {"external": True, "slots": [{"how": "file input", "desc": "Resume", "in_dialog": False}]}
@@ -248,11 +235,11 @@ def test_rule():
 
 
 def test_prompt():
-    text = prompts.SYSTEM_PROMPT
+    text = " ".join(prompts_tools.system_prompt().split())
     check("prompt: never close/cancel/skip an upload dialog after UPLOAD_FAILED",
           "never close, cancel, skip or" in text and "SENDS the application without the file" in text)
     check("prompt: hidden inputs behind buttons are named by the button's text",
-          "NEED_UPLOAD: resume | Manual CV Upload" in text)
+          "upload_file('resume', 'Manual CV Upload')" in text)
 
 
 def test_messages():
@@ -297,50 +284,38 @@ def test_uploader(srv, page, base, named):
           f"{r.detail[:200]} {st}")
 
 
-def test_driver(cdp, srv, page, base, resume, named):
+def test_tools(cdp, srv, page, base, named, tmp: Path):
     # Bad path, 2909's: the upload fails, then the agent asks for Cancel.
     srv.reset()
     page.goto(base + "/job")
-    st: dict = {}
-
-    def cancel(prompt):
-        st["upload"] = prompt
-        return "NEED_CLICK: Cancel"
-
-    def note(prompt):
-        st["refusal"] = prompt
-        return "STATUS: stuck\nDETAIL: upload:failed in the Upload Your CV dialog\nFIELDS_FILLED_JSON: {}\n"
-
-    out, _ = drive(cdp, resume, ["NEED_UPLOAD: resume", cancel, note])
-    check("driver: the hintless request is UPLOAD_FAILED with the button list",
-          st.get("upload", "").startswith("UPLOAD_FAILED") and "Upload buttons" in st.get("upload", ""),
-          st.get("upload", "")[:200])
-    check("driver: NEED_CLICK Cancel on the CV dialog after UPLOAD_FAILED is REFUSED, nothing sent",
-          "not closing this upload dialog" in st.get("refusal", "") and not srv.submits,
-          f"{st.get('refusal', '')[:200]} submits={srv.submits}")
-    check("driver: the job ends stuck, not submitted", out.status == "stuck", out.status)
+    s = tools(cdp, named, tmp)
+    _, upload = call(s, "upload_file", kind="resume")
+    check("tools: the hintless upload_file is UPLOAD_FAILED with the button list",
+          upload.startswith("UPLOAD_FAILED") and "Upload buttons" in upload, upload[:200])
+    _, refusal = call(s, "click_button", label="Cancel")
+    check("tools: click_button Cancel on the CV dialog after UPLOAD_FAILED is REFUSED, nothing sent",
+          "not closing this upload dialog" in refusal and not srv.submits, f"{refusal[:200]} submits={srv.submits}")
+    call(s, "finish", status="stuck", detail="upload:failed in the Upload Your CV dialog")
+    result = json.loads((tmp / "result.json").read_text())
+    check("tools: the job ends stuck, not submitted", result["status"] == "stuck" and not srv.submits,
+          f"{result['status']} {srv.submits}")
 
     # Good path: the agent names the Manual button, then the dialog goes.
     srv.reset()
     page.goto(base + "/job")
-
-    def retry(prompt):
-        return 'NEED_UPLOAD: resume | under "Manual CV Upload"'
-
-    def done(prompt):
-        st["done"] = prompt
-        return "NEED_CLICK: Cancel"
-
-    out, _ = drive(cdp, resume, ["NEED_UPLOAD: resume", retry, done])
+    s = tools(cdp, named, tmp)
+    call(s, "upload_file", kind="resume")
+    _, done = call(s, "upload_file", kind="resume", hint='under "Manual CV Upload"')
+    _, closed = call(s, "click_button", label="Cancel")
     time.sleep(0.5)
-    check("driver good path: UPLOAD_DONE, one submission carrying this job's CV, no violation",
-          st.get("done", "").startswith("UPLOAD_DONE") and srv.submits == [{"cv": [named.name]}]
-          and not out.resume_rule_violation,
-          f"{st.get('done', '')[:160]} {srv.submits} {out.resume_rule_violation}")
+    outcome = agent_driver._check_resume_rule(agent_driver.ApplyOutcome("submitted", "Application submitted."), JOB_ID)
+    check("tools good path: UPLOAD_DONE, one submission carrying this job's CV, no violation",
+          done.startswith("UPLOAD_DONE") and srv.submits == [{"cv": [named.name]}]
+          and not outcome.resume_rule_violation,
+          f"{done[:160]} {closed[:120]} {srv.submits} {outcome.resume_rule_violation}")
 
 
-def test_plugin_veto(cdp, srv, page, base, named, tmp: Path):
-    plugin = _load("jobo_browser_plugin_cv_dialog", PLUGIN_DIR / "__init__.py")
+def test_guard_veto(cdp, srv, page, base, named, tmp: Path):
     state = tmp / "guard_state.json"
     env = {"BROWSER_CDP_URL": cdp, "JOBO_UPLOAD_RESUME_NAME": named.name, "JOBO_RESUME_GUARD_FILE": str(state)}
     old = {k: os.environ.get(k) for k in env}
@@ -348,32 +323,31 @@ def test_plugin_veto(cdp, srv, page, base, named, tmp: Path):
     try:
         srv.reset()
         page.goto(base + "/job")
-        plugin.account_guard.remember_refs('- button "Close" [ref=e2]\n- button "Cancel" [ref=e1]\n'
+        guards.reset_job_state()
+        guards.account_guard.remember_refs('- button "Close" [ref=e2]\n- button "Cancel" [ref=e1]\n'
                                            '- button "Manual CV Upload Upload your CV file directly" [ref=e4]')
         state.write_text(json.dumps({"verified": False, "resume_uploads_ok": 0,
                                      "resume_upload_failed": "2 file input(s) found; ambiguous upload slots"}))
         for ref, what in (("@e1", "Cancel"), ("e2", "Close")):
-            b = plugin._pre_tool_call("browser_click", {"ref": ref})
-            check(f"plugin veto: browser_click on {what!r} of the CV dialog after UPLOAD_FAILED is BLOCKED (2909's path)",
-                  (b or {}).get("action") == "block" and "not closing this upload dialog" in b.get("message", ""),
-                  str(b)[:200])
-        b = plugin._pre_tool_call("browser_press", {"key": "Escape"})
-        check("plugin veto: Escape is BLOCKED too", (b or {}).get("action") == "block", str(b)[:120])
-        b = plugin._pre_tool_call("browser_console", {"expression": "document.getElementById('cancel').click()"})
-        check("plugin veto: a console script clicking Cancel is BLOCKED", (b or {}).get("action") == "block")
-        check("plugin veto: the Manual CV Upload button itself is not blocked",
-              plugin._pre_tool_call("browser_click", {"ref": "e4"}) is None)
+            b = guards.pre_call("browser_click", {"ref": ref})
+            check(f"guard veto: a click on {what!r} of the CV dialog after UPLOAD_FAILED is BLOCKED (2909's path)",
+                  bool(b) and "not closing this upload dialog" in b, str(b)[:200])
+        b = guards.pre_call("browser_press", {"key": "Escape"})
+        check("guard veto: Escape is BLOCKED too", bool(b), str(b)[:120])
+        b = guards.pre_call("browser_console", {"expression": "document.getElementById('cancel').click()"})
+        check("guard veto: a console script clicking Cancel is BLOCKED", bool(b))
+        check("guard veto: the Manual CV Upload button itself is not blocked",
+              guards.pre_call("browser_click", {"ref": "e4"}) is None)
         state.write_text(json.dumps({"verified": False, "resume_uploads_ok": 1, "resume_upload_failed": ""}))
-        check("plugin veto lifts once the driver verified an upload",
-              plugin._pre_tool_call("browser_click", {"ref": "e1"}) is None)
+        check("guard veto lifts once the driver verified an upload",
+              guards.pre_call("browser_click", {"ref": "e1"}) is None)
         state.write_text(json.dumps({"verified": False, "resume_uploads_ok": 0, "resume_upload_failed": ""}))
-        check("plugin veto: no failed upload yet, Cancel passes",
-              plugin._pre_tool_call("browser_click", {"ref": "e1"}) is None)
+        check("guard veto: no failed upload yet, Cancel passes", guards.pre_call("browser_click", {"ref": "e1"}) is None)
         page.goto(base + "/job?dialog=cookie")
         state.write_text(json.dumps({"verified": False, "resume_uploads_ok": 0,
                                      "resume_upload_failed": "2 file input(s) found; ambiguous upload slots"}))
-        check("plugin veto: closing a dialog with no resume field is never blocked",
-              plugin._pre_tool_call("browser_click", {"ref": "e2"}) is None)
+        check("guard veto: closing a dialog with no resume field is never blocked",
+              guards.pre_call("browser_click", {"ref": "e2"}) is None)
         check("nothing was submitted by any guard check", not srv.submits, str(srv.submits))
     finally:
         for k, v in old.items():
@@ -381,6 +355,25 @@ def test_plugin_veto(cdp, srv, page, base, named, tmp: Path):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def test_tool_veto(cdp, srv, page, base, named, tmp: Path):
+    """The same veto through the agent's own tools: click and press_key on the live page."""
+    srv.reset()
+    page.goto(base + "/job")
+    s = tools(cdp, named, tmp)
+    call(s, "upload_file", kind="resume")  # ambiguous: UPLOAD_FAILED recorded
+    _, view = call(s, "view_page")
+    ref = lambda name: re.search(rf'- button "{name}"[^\n]*?\[ref=(e\d+)\]', view).group(1)  # noqa: E731
+    for name in ("Cancel", "Close"):
+        err, text = call(s, "click", ref=ref(name))
+        check(f"tool veto: click on {name!r} of the CV dialog after UPLOAD_FAILED is refused",
+              err and "not closing this upload dialog" in text, text[:200])
+    err, text = call(s, "press_key", key="Escape")
+    check("tool veto: press_key Escape is refused", err and "not closing this upload dialog" in text, text[:200])
+    err, text = call(s, "click", ref=ref("Manual CV Upload[^\"]*"))
+    check("tool veto: the Manual CV Upload button itself is clickable", not err, text[:200])
+    check("nothing was submitted by the tool vetoes", not srv.submits, str(srv.submits))
 
 
 def main() -> int:
@@ -400,7 +393,7 @@ def main() -> int:
         srv = Server()
         profile = tmp / "profile"
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,1000", "--user-data-dir=" + str(profile),
              f"--host-resolver-rules=MAP www.duruper.example 127.0.0.1:{srv.port}, MAP * ~NOTFOUND, "
              "EXCLUDE localhost, EXCLUDE 127.0.0.1",
@@ -416,8 +409,9 @@ def main() -> int:
             page = Page(cdp)
             base = f"http://www.duruper.example:{srv.port}"
             guarded("uploader", lambda: test_uploader(srv, page, base, named))
-            guarded("driver", lambda: test_driver(cdp, srv, page, base, resume, named))
-            guarded("plugin veto", lambda: test_plugin_veto(cdp, srv, page, base, named, tmp))
+            guarded("tools", lambda: test_tools(cdp, srv, page, base, named, tmp))
+            guarded("guard veto", lambda: test_guard_veto(cdp, srv, page, base, named, tmp))
+            guarded("tool veto", lambda: test_tool_veto(cdp, srv, page, base, named, tmp))
         finally:
             proc.terminate()
             try:

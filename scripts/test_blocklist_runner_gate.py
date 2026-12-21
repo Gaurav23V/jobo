@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from db.database import get_session  # noqa: E402
 from db.models import JobModel  # noqa: E402
-from module4 import agent_driver, browser_session, budget_guard, query, runner  # noqa: E402
+from module4 import browser_session, budget_guard, opencode_driver, query, runner  # noqa: E402
 
 
 def main() -> int:
@@ -50,7 +50,7 @@ def main() -> int:
         spawned: list[str] = []
 
         def boom_agent(*a, **k):
-            spawned.append("agent_driver.run_apply_agent")
+            spawned.append("opencode_driver.run_apply_agent")
             raise AssertionError("agent must never be spawned for a blocked employer")
 
         def boom_browser(*a, **k):
@@ -59,10 +59,9 @@ def main() -> int:
 
         query.list_jobs_to_apply = lambda *a, **k: [job]  # type: ignore[assignment]
         runner.query.list_jobs_to_apply = query.list_jobs_to_apply  # type: ignore[attr-defined]
-        orig_apply = agent_driver.run_apply_agent
+        orig_apply = opencode_driver.run_apply_agent
         orig_healthy = browser_session.ensure_healthy
-        agent_driver.run_apply_agent = boom_agent  # type: ignore[assignment]
-        runner.agent_driver.run_apply_agent = boom_agent  # type: ignore[attr-defined]
+        opencode_driver.run_apply_agent = boom_agent  # type: ignore[assignment]
         browser_session.ensure_healthy = boom_browser  # type: ignore[assignment]
         runner.browser_session.ensure_healthy = boom_browser  # type: ignore[attr-defined]
 
@@ -76,8 +75,7 @@ def main() -> int:
         finally:
             query.list_jobs_to_apply = orig_query  # type: ignore[assignment]
             runner.query.list_jobs_to_apply = orig_query  # type: ignore[attr-defined]
-            agent_driver.run_apply_agent = orig_apply  # type: ignore[assignment]
-            runner.agent_driver.run_apply_agent = orig_apply  # type: ignore[attr-defined]
+            opencode_driver.run_apply_agent = orig_apply  # type: ignore[assignment]
             browser_session.ensure_healthy = orig_healthy  # type: ignore[assignment]
             runner.browser_session.ensure_healthy = orig_healthy  # type: ignore[attr-defined]
 

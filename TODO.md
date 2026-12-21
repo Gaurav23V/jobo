@@ -45,3 +45,23 @@ the real application link; no extraction step and no LinkedIn visits for these j
 
 **Cost:** the company list must be kept up by hand; Workday and custom career pages are
 harder and left out at first.
+
+## Give a long form that is still moving more steps
+
+**Today:** the OpenCode runner gives each job a fixed step budget (80 first try, 50 retry,
+100 after a budget stop) plus two one-time allowances from the tool server: account setup
+and a long form (40+ controls). A wizard that is still making progress can still run out
+at the end: Wingtip 1594 (Avature) set 17 fields and attached its files on two pages, then
+ran out at 80/80 five answers into the last page.
+
+**Change:** port the rule the removed Hermes loop had. Once at least 3 fields not set
+before were set within the last 20 steps and 10 or fewer steps are left, add 25 steps and
+360 seconds, once per job. The tool server already knows which `set_field` calls set a new
+field, so it can publish a `progress_extra` flag in its state file, and `run_once` can add
+it through `opencode_driver.allowance` like the long-form lift. One field re-set in a loop
+must never qualify.
+
+**Gain:** long forms that are working are not cut off a few answers from the end.
+
+**Cost:** a little more usage on a job that was moving anyway; a test in the style of
+`scripts/test_long_form_listing.py`.

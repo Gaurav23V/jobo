@@ -22,10 +22,10 @@ data/jobs.db  (SQLite, one row per job link)
       │  module2  read     (page JSON-LD or Playwright text, then a local Ollama model)
       ▼
 structured job fields (title, company, location, description, ...)
-      │  module3  sort     (claude CLI, or Hermes)
+      │  module3  sort     (claude CLI)
       ▼
 should_apply + tailored resume PDF + cover letter PDF
-      │  module4  apply    (Hermes browser agent in jobo's own Chromium)
+      │  module4  apply    (OpenCode agent with jobo's browser tools, in jobo's own Chromium)
       ▼
 application submitted / skipped / failed, recorded per job
 ```
@@ -71,55 +71,13 @@ LinkedIn rows mostly still use Ollama. Each row is tried once; `--force` retries
   used). It also writes a cover letter, turned into a PDF with `pandoc`.
 
 The LLM is the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`,
-default model `sonnet`, `JOBO_CLAUDE_MODEL`), or Hermes with
-`JOBO_LLM_BACKEND=hermes`. Before the materials call, a LinkedIn listing that is
+default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the materials call, a LinkedIn listing that is
 already closed is marked closed and gets no materials.
 
-**4. Apply (`module4/`, `jobo apply`).** A
-[Hermes](https://github.com/NousResearch/hermes-agent) browser agent opens each
-`should_apply` job and fills in the real application form:
-
-- It runs in a dedicated Hermes profile named `jobo`
-  (`scripts/setup_hermes_profile.sh`): no persona or memory, no fallback models,
-  and the `hermes_plugin/jobo-browser` plugin, which trims page snapshots to
-  form controls, headings and status text, keeps the agent on the right tab and
-  stops it at bot walls. The apply model must be a Claude Sonnet model
-  (`module4/model_guard.py`).
-- The Hermes version is pinned (`scripts/pin_hermes.sh`, run through
-  `scripts/hermes_pinned.sh`) because Hermes updates itself. Before each apply
-  stage `scripts/check_directsdk_title.py` checks that Hermes' Claude provider
-  plugin still keeps Claude Code's session-title request from replacing the
-  agent's reply (GHO-10; fixed upstream in plugin 0.3.1);
-  a browser fix to Hermes itself is carried in `patches/` (see
-  [patches/README.md](patches/README.md)).
-- The browser is jobo's own Chromium profile (default `$HOME/jobo-linkedin-profile`,
-  `JOBO_BROWSER_PROFILE`), signed in to LinkedIn once during setup. The agent
-  attaches to it over the Chrome DevTools Protocol.
-- With `--form-workers N` (the pipeline uses 3), one worker keeps the
-  LinkedIn-signed-in browser, applies to LinkedIn Easy Apply jobs and routes the
-  rest; up to 5 form workers, each with its own fresh Chromium profile that never
-  signs in to LinkedIn, apply on employers' own sites (`module4/parallel.py`).
-- Code, not the model, does the fiddly parts: uploading this job's resume,
-  choosing dropdown values (`module4/answer_book.py`), reading the one-time
-  codes that application sites email you (`module4/otp_lookup.py`, which reads
-  only recent codes from your Gmail), and resetting a job-site password
-  when an account already exists. Every account jobo creates uses the one
-  password in `personal/secrets.json`.
-- Captchas and bot checks are **not** bypassed. A job behind one is skipped and
-  recorded (`module4/blockers.py`). Each job gets at most 3 attempts
-  (`JOBO_APPLY_MAX_ATTEMPTS`), each with a limited number of agent steps
-  (`JOBO_APPLY_MAX_TURNS`).
-- After each real submission jobo waits 30 s plus 0-15 s of jitter before the
-  next one to the same site (`JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC`).
-  Sites that keep failing hard are skipped for the rest of the run
-  (`module4/circuit_breaker.py`); ATS sites can be paused by hand
-  (`policy/paused_sites.py`, `JOBO_PAUSED_SITES`).
-
-### Optional: the OpenCode apply runner
-
-`JOBO_APPLY_RUNNER=opencode` runs the apply agent with [OpenCode](https://opencode.ai)
-instead of Hermes (default `hermes`; nothing changes unless you set it). It is
-opt-in and so far proven only on local test pages.
+**4. Apply (`module4/`, `jobo apply`).** An [OpenCode](https://opencode.ai) agent
+opens each `should_apply` job and fills in the real application form. OpenCode is
+the only apply runner; the earlier Hermes runner was removed after commit
+`df19a5c` and can be recovered from git history (`git show df19a5c`).
 
 - One `opencode run --standalone` process per job, in its own process group and an
   empty directory, with a per-job config: the only tools the model gets are
@@ -127,9 +85,12 @@ opt-in and so far proven only on local test pages.
   worker's browser by its CDP port). Everything else is denied and your own
   OpenCode setup is not read. Page views, real clicks, typing and screenshots
   come from `module4/cdp_browser.py`; numbered fields, uploads, label clicks and
-  the slider reuse the same helpers as the Hermes runner, and the same guards
-  run inside the server (resume before submit, no made-up postal codes or street
-  numbers, no LinkedIn/Google sign-in, bot walls refuse further input).
+  the slider use jobo's own helpers, and the guards in `module4/guards/` run
+  inside the server before each action (resume before submit, no made-up postal
+  codes or street numbers, no LinkedIn/Google sign-in, no Workday Save while a
+  required field is empty, bot walls refuse further input). The page view is
+  cut to form controls, headings and status text, and the server keeps the agent
+  on the right tab.
 - The result comes from a required `finish` tool, never from the model's prose.
   The step budget is counted from OpenCode's `step_finish` events, with a time
   limit; either one kills the process group, and the tool server is stopped by
@@ -147,22 +108,53 @@ opt-in and so far proven only on local test pages.
   `jobo run-report` list it as parked, needing you; it is on the `jobo needs` list). Both models out of usage
   stops the stage. Each outcome records which model ran it (audit record and
   detail).
+- **Install and sign in first**: the `opencode` binary on `PATH` (or
+  `JOBO_OPENCODE_BIN`), then `opencode auth login` for the Claude Agent provider
+  (the apply model) and, for the fallback model, the OpenCode login. Before the
+  apply stage starts, jobo checks (no model call) that the binary exists, that
+  `opencode auth list` shows a sign-in for the model's provider and that
+  `opencode models` offers the model. If not, the stage does not start and no job
+  is charged. `jobo doctor` runs the same checks, and `./setup.sh` reports them.
+  `JOBO_APPLY_RUNNER` is gone: unset or `opencode` is accepted, anything else
+  (including `hermes`) is an error.
 - No account password is ever given to the model: password inputs are refused
-  by their live type and there is no password-reset tool yet. Emailed codes
-  (`get_email_code`) are only offered with `JOBO_MAIL_TOOLS=1`.
-- Needs the `opencode` binary (`JOBO_OPENCODE_BIN` to point at it; `jobo doctor`
-  checks for it when the runner is `opencode`). The Hermes gateway check and
-  attach canary are skipped on this runner.
+  by their live type and there is no password-reset tool yet, so a form that
+  needs an account password ends `stuck` ("needs an account password") until
+  that is built. Emailed codes (`get_email_code`) are on: jobo's own code reads
+  recent mail from your Gmail with a sender filter and a fresh time window, and
+  the model only receives the code. `JOBO_MAIL_TOOLS=0` turns the tool off.
 - Per-job logs (the event stream and the tool server's call log, passwords
   scrubbed) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
   `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until`; `JOBO_TOOL_MAX_CALLS`
   caps the tool calls of one job.
-- Offline tests: `uv run python scripts/test_opencode_tool_server.py` and
-  `scripts/test_opencode_driver.py`. Live checks on local pages (real models, fake
+- Offline tests: `uv run python scripts/test_opencode_tool_server.py`,
+  `scripts/test_opencode_driver.py`, `scripts/test_apply_preflight.py` and
+  `scripts/test_guards_shared.py`. Live checks on local pages (real models, fake
   candidate, never a real site): `uv run python scripts/test_opencode_apply_e2e.py
   --model opencode-go/deepseek-v4.1-flash [--concurrent 6]`, and
   `scripts/test_opencode_fallback_e2e.py` (a fake provider that runs out of usage
   mid-job; checks no form is ever submitted twice).
+- The browser is jobo's own Chromium profile (default `$HOME/jobo-linkedin-profile`,
+  `JOBO_BROWSER_PROFILE`), signed in to LinkedIn once during setup. The tool
+  server attaches to it over the Chrome DevTools Protocol.
+- With `--form-workers N` (the pipeline uses 3), one worker keeps the
+  LinkedIn-signed-in browser, applies to LinkedIn Easy Apply jobs and routes the
+  rest; up to 5 form workers, each with its own fresh Chromium profile that never
+  signs in to LinkedIn, apply on employers' own sites (`module4/parallel.py`).
+- Code, not the model, does the fiddly parts: uploading this job's resume,
+  choosing dropdown values (`module4/answer_book.py`), reading the one-time
+  codes that application sites email you (`module4/otp_lookup.py`, which reads
+  only recent codes from your Gmail). Typing a job-site account password is not
+  built yet (see below).
+- Captchas and bot checks are **not** bypassed. A job behind one is skipped and
+  recorded (`module4/blockers.py`). Each job gets at most 3 attempts
+  (`JOBO_APPLY_MAX_ATTEMPTS`), each with a limited number of model steps
+  (`JOBO_APPLY_MAX_TURNS`).
+- After each real submission jobo waits 30 s plus 0-15 s of jitter before the
+  next one to the same site (`JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC`).
+  Sites that keep failing hard are skipped for the rest of the run
+  (`module4/circuit_breaker.py`); ATS sites can be paused by hand
+  (`policy/paused_sites.py`, `JOBO_PAUSED_SITES`).
 
 `jobo funnel` reports, for a time window, the share of `should_apply` jobs whose
 listing was still open that were actually submitted, and where the others ended
@@ -237,9 +229,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 | `module5/` | after-apply reply tracking (`jobo replies`): Gmail read-only source, classifier, matcher, funnel |
 | `sources/` | the source seam: `JobCandidate`, URL normalization, the shared insert path with dedup, the jobfound.org collector (`docs/sources.md`) |
 | `policy/` | your personal config loader (`personal.py`), employer blocklist, paused sites |
-| `hermes_plugin/jobo-browser/` | the Hermes plugin used by the apply agent |
 | `jobo_setup/` | `./setup.sh` wizard and `jobo doctor` |
-| `scripts/` | pipeline, backup, Hermes helpers and the regression tests |
+| `scripts/` | pipeline, backup and the regression tests |
 | `personal.example/` | a complete config for a fictional person (Alex Example) |
 | `personal/` | **your** config (gitignored, written by `./setup.sh`) |
 | `data/` | `jobs.db`, logs and per-job resumes/cover letters (gitignored) |
@@ -257,7 +248,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - **Claude Code** (`claude` CLI), signed in, for triage. The usage limits below
   read your Claude subscription usage, so jobo expects a Claude subscription
   rather than API billing.
-- **Hermes Agent** (`hermes`) signed in to the same Claude account, for the apply
+- **OpenCode** (`opencode`, https://opencode.ai), signed in with `opencode auth login`
+  (Claude Agent for the apply model, OpenCode for the fallback model), for the apply
   agent.
 - **LaTeX** (`latexmk`, `pdflatex`) for resumes and **pandoc** for cover letters.
 - A **Google Cloud project of your own** with the Gmail API enabled and a
@@ -280,7 +272,7 @@ and it asks before replacing a file.
 1. **`.env` and usage limits**: copies `.env.example` to `.env`, asks for the
    Ollama model and the two usage limits.
 2. **Software**: checks uv, Chromium, Ollama (offers to pull the model), the
-   `claude` CLI, Hermes (offers to create the `jobo` profile and pin Hermes)
+   `claude` CLI, OpenCode (binary and sign-in; `opencode auth login`)
    and LaTeX.
 3. **About you**: name, contact details, links, school, city, education,
    current job and work history, pay, notice period, work authorization, job
@@ -403,7 +395,6 @@ use most:
 | `jobo triage [--job-id ID] [--min-score N] [--queued] [--force] [--dry-run]` | score fit and make resume/cover PDFs; `--queued` redoes only the jobs waiting to be applied to (after you change your resume or profile) |
 | `jobo apply [--limit N] [--job-id ID] [--form-workers N]` | **submit real applications** |
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
-| `jobo apply --form-workers N --canary-only` | start the apply browsers, check the agent can attach to them, and stop: no job is claimed, nothing is applied |
 | `jobo needs [--json]` | list the jobs jobo cannot finish without you: a question it has no true answer to, a captcha, a sign-in, an application that may already have gone out. Each has a plain reason and what to do. They are never retried or charged an attempt until you clear them. jobo never notifies you; look when you want |
 | `jobo needs answer JOB "TEXT" [--label L]` | answer a listed job: a question's answer is saved to your private `candidate_facts.md` (every later form reuses it) and the job is queued once more; for a possibly-sent job answer `yes` (marked applied) or `no`; for a sign-in `TEXT` is a note ("signed in to Google") |
 | `jobo needs skip JOB` / `jobo needs applied JOB [--on YYYY-MM-DD]` | drop a listed job for good / you applied yourself: marked applied, never sent twice, and replies to it are tracked |
@@ -416,7 +407,7 @@ use most:
 
 **`jobo apply --dry-run` is not a dry run.** It still runs the real apply agent
 on real forms; it only skips writing the result to the database. Use
-`--canary-only` when you want to test the apply setup without applying, and
+`jobo doctor` to test the apply setup (OpenCode binary and sign-in) without applying, and
 `--plan` to see where each job would go.
 
 ### Jobs that need you (`jobo needs`)
@@ -562,7 +553,7 @@ the wizard sets. The main keys:
 | --- | ------- | ---- |
 | `OLLAMA_HOST`, `OLLAMA_MODEL` | `http://127.0.0.1:11434`, `qwen2.5:3b` in `.env.example` | the local model used by `enrich` |
 | `JOBO_ENRICH_WORKERS` | | parallel Ollama calls in `enrich` |
-| `JOBO_LLM_BACKEND` | `claude` | `claude` or `hermes` for triage |
+| `JOBO_LLM_BACKEND` | `claude` | triage always runs on the `claude` CLI; any other value is an error |
 | `JOBO_CLAUDE_MODEL`, `JOBO_CLAUDE_FIT_MODEL` | `sonnet`, same | triage models (the fit call can use a cheaper one) |
 | `JOBO_TRIAGE_WORKERS` | | parallel fit calls |
 | `JOBO_MIN_FIT_SCORE` | `3` | fit score needed for `should_apply` |
@@ -574,13 +565,12 @@ the wizard sets. The main keys:
 | `JOBO_APPLY_MAX_JOBS` | `0` (no cap) | applications per run |
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |
-| `JOBO_HERMES_PROFILE` | `jobo` | Hermes profile for the apply agent |
-| `JOBO_APPLY_RUNNER` | `hermes` | `hermes` or `opencode` (see the OpenCode runner above) |
-| `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the OpenCode runner |
-| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped (OpenCode runner) |
+| `JOBO_APPLY_RUNNER` | unset | OpenCode is the only runner: unset or `opencode`; anything else is an error |
+| `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the apply agent |
+| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped |
 | `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
-| `JOBO_MAIL_TOOLS` | `0` | `1` offers the emailed-code tool to the OpenCode agent |
-| `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one OpenCode job may make |
+| `JOBO_MAIL_TOOLS` | on | `0` stops offering the emailed-code tool to the apply agent |
+| `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one apply job may make |
 | `JOBO_OPENCODE_STATE_DIR`, `JOBO_OPENCODE_EVENT_DIR` | `data`, `data/logs/opencode` | where its block file and per-job logs go |
 | `JOBO_PAUSED_SITES` | | comma-separated ATS domains to leave alone for now |
 | `JOBO_BLOCKED_EMPLOYERS` | | comma-separated employers never to triage or apply to |
@@ -592,7 +582,7 @@ Gmail credentials are files, not `.env` keys: `credentials/client_secret.json`
 
 ## Usage limits
 
-triage (`claude -p`) and the apply agent (Hermes) both run on your Claude
+triage (`claude -p`) and the apply agent (OpenCode, model `claude-agent/sonnet`) both run on your Claude
 subscription, and a full run can use a lot of it. `module4/budget_guard.py`
 reads the subscription's current usage (the same numbers the Claude Code UI
 shows; reading them spends no tokens) and stops jobo before it eats the rest:
@@ -682,8 +672,9 @@ counts and file names, never the matched value.
 - **Sites change.** LinkedIn, ATS systems and job-alert emails change their
   pages without notice, which can break the collector, the enrich step or the
   apply agent until the code is updated.
-- **Hermes and Claude Code change.** jobo pins Hermes and carries patches for
-  it; a new Hermes or Claude Code release can still break the apply stage.
+- **OpenCode and Claude Code change.** A new OpenCode or Claude Code release can
+  break the apply stage; the apply preflight (`jobo doctor`) catches a missing binary,
+  sign-in or model, not a changed event format.
 - **Your accounts.** jobo creates job-site accounts with one shared password and
   reads one-time codes from your Gmail. Use a password you use nowhere else.
 - **One machine, one run at a time.** It needs the machine on and the desktop

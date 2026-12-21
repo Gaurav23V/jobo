@@ -15,11 +15,10 @@ personal.site_password() and password_reset.STANDARD_PASSWORD never appear).
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 
-from module4 import identity_walls, password_reset
+from module4 import constants, identity_walls, password_reset
 from policy import employer_blocklist, paused_sites, personal
 
 # A stored failure saying the emailed code or reset mail never showed up.
@@ -39,7 +38,7 @@ _UPLOAD_REFUSED_RE = re.compile(
 
 
 def _mail_tools_enabled() -> bool:
-    return os.environ.get("JOBO_MAIL_TOOLS") == "1"
+    return constants.mail_tools_enabled()
 
 
 def _mail_section() -> str:
@@ -183,7 +182,9 @@ page currently open (or at the URL given in the task), then call finish.
    fields: fill when you have reliable data (e.g. skills from the resume),
    skip otherwise.
 4. Resume autofill is UNTRUSTED. Many ATS portals parse the uploaded resume and
-   auto-fill fields. After any autofill, RE-VERIFY every prefilled field
+   auto-fill fields. After any autofill (a JS confirm() asking to overwrite
+   fields is accepted for you: the page view carries a `[jobo: a page dialog
+   was accepted automatically: ...]` note), RE-VERIFY every prefilled field
    against the candidate facts above and correct any mismatch: autofill often
    gets experience months, salary, locations and job titles wrong. The facts
    in this prompt are always the source of truth, never the parsed resume.
@@ -552,12 +553,17 @@ After new confirmation, finish with the verdict without re-submitting.
   file-upload question opens Google's "Insert file" picker: use upload_file as
   usual.
 
-## The candidate's own LinkedIn and Google accounts: never sign in
+## The candidate's own LinkedIn and Google accounts: never sign in, never touch cookies
 The browser may be the candidate's own, already signed in to LinkedIn (and
 Google). That session is shared by every job in the run.
 - NEVER sign in, sign out, reset a password, request a PIN/code or answer a
   security check ("Check your LinkedIn app", "Let's do a quick security check")
   for LinkedIn or Google.
+- NEVER clear cookies, site data, local storage or caches, by any route (a
+  browser settings page, a site's "clear data" or "sign out everywhere"
+  control, a URL that wipes storage). The browser profile is shared: one agent
+  once wiped all cookies to "start a fresh chat" on a chatbot site and signed
+  LinkedIn out for every job after it.
 - If a LinkedIn job page shows you as signed out ("Sign in to see who you
   already know", "Join or sign in to find your next job", "Join now", a
   LinkedIn login/authwall/checkpoint page), do not dismiss it and do not sign
@@ -566,7 +572,8 @@ Google). That session is shared by every job in the run.
   the user can sign in again; this job is not charged.
 - "Sign in with LinkedIn" / "Continue with Google" on an EMPLOYER's site is the
   OAuth wall above, never a reason to sign in to LinkedIn or Google.
-- If a site only works with a fresh session, finish stuck with that reason.
+- If a site only works with a fresh session, finish stuck with that reason
+  instead of clearing anything.
 
 ## Blocklisted destinations: refuse immediately
 Some apply flows redirect to a site we will never use. If "Apply" takes you to
@@ -606,7 +613,8 @@ If the apply flow lands on one, follow its note instead of exploring.
   Hazelton)**: requires creating a candidate account before the form, which
   needs a password: if no password-free route exists, finish stuck ('needs an
   account password: <site>'). The account step has historically eaten the whole
-  budget: be brutally efficient and do not re-verify fields.
+  budget: be brutally efficient, go STRAIGHT to the application form once it is
+  through, and do not re-verify fields you already filled.
 - **Workday (*.myworkdayjobs.com)**: "Create Account" needs a password, and it
   can silently redirect back to Sign In as though it succeeded. Without a
   password, finish stuck ('needs an account password: <site>'). {workday_verify}
@@ -729,7 +737,8 @@ clear cookies or site data to get a "fresh session"."""
 RETRY NOTICE: a previous attempt on this exact job stopped at an emailed
 sign-in code or reset mail that never showed up. Emailed codes cannot be
 fetched in this run, so if the same wall appears, finish stuck with
-detail='needs an email code: <site>' at once rather than looping."""
+detail='needs an email code: <site>' at once rather than looping. Never try to
+clear cookies or site data to get a "fresh session"."""
     elif previous_failure and _UPLOAD_REFUSED_RE.search(previous_failure):
         # The uploader could not tell two identical resume inputs apart.
         retry_note = """
@@ -740,7 +749,8 @@ on the pipeline's side, not a wall on the site. Fill the form as usual and, at
 the resume field, call upload_file('resume'). If the reply is UPLOAD_FAILED
 and lists several inputs, call it once more with a hint copied from that
 list. Never attach files yourself. Finish stuck only if upload_file fails
-again this time."""
+again this time. Never try to clear cookies or site data to get a "fresh
+session"."""
     elif previous_failure:
         retry_note = f"""
 
@@ -751,7 +761,9 @@ upload problem, call upload_file again with a hint copied from the
 UPLOAD_FAILED list, or click further so the field exists first. If it was a
 step-budget problem, work faster and skip redundant view_page calls. If it was
 a captcha/login wall, only retry once more before reporting the same status
-again: don't loop on an unsolvable blocker."""
+again: don't loop on an unsolvable blocker. Never try to clear cookies or site
+data to get a "fresh session": that signs the candidate out of LinkedIn for
+every later job."""
 
     form_note = ""
     if listing_url:

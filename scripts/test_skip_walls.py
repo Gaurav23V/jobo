@@ -100,8 +100,8 @@ def main() -> int:
     check("myjobboard.example is NOT blocked", bl.destination_block_reason("went to myjobboard.example/careers") is None)
     check("jobboard.examplex is NOT blocked", bl.destination_block_reason("see jobboard.examplex/jobs") is None)
     check("normal LinkedIn job is NOT blocked", not bl.is_blocked_job(FakeJob(2, "Rowanby", module4_last_status="stuck: ran out of steps")))
-    from module4 import prompts as _prompts  # noqa: E402
-    check("agent prompt lists jobboard.example as blocklisted", "**jobboard.example**" in _prompts.SYSTEM_PROMPT)
+    from module4 import prompts_tools as _prompts  # noqa: E402
+    check("agent prompt lists jobboard.example as blocklisted", "**jobboard.example**" in _prompts.system_prompt())
 
     print("4. Queue layers refuse a JobBoard job (in-memory DB, no live data touched)")
     try:

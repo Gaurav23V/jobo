@@ -15,11 +15,14 @@ Blueyonder 2502 (Ashby, 2026-10-31) ended stuck with nothing sent:
 [1] form_filler against scripts/ashby_location_probe.html (the Ashby shape),
     in a self-launched headless Chromium on a random port; never the
     production browser or a real site. Checks read the page's own state.
-[2] _resolve_field leaves an essay box's answer alone and still puts the
+[2] the field handoff (_resolve_field) leaves an essay box's answer alone and still puts the
     standard password into real password fields.
-[3] the Hermes plugin's password rewrite makes the same call from a snapshot.
+[3] the label-based password detection (account_guard.is_password_ref, agent_driver._is_password_field) makes
+    the same call from a snapshot / listing: essay boxes mentioning "Password" are not password fields.
 """
-import importlib.util
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
@@ -47,7 +50,7 @@ def browser_checks():
 
     with tempfile.TemporaryDirectory(prefix="jobo-ashby-loc-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -121,7 +124,7 @@ def browser_checks():
 
 
 def driver_checks():
-    print("\n[2] NEED_FIELD: an essay box keeps its answer, password fields get the standard one")
+    print("\n[2] field handoff: an essay box keeps its answer, password fields get the standard one")
     calls = []
     labels = {
         25: ("text", "Why 9Password?"),
@@ -165,15 +168,11 @@ def driver_checks():
          agent_driver._recorded_site_password, agent_driver._made_up_value_refusal) = saved
 
 
-def plugin_checks():
-    print("\n[3] browser_type into an essay box is not rewritten to the password (Hermes plugin)")
-    spec = importlib.util.spec_from_file_location(
-        "jobo_browser_account_guard_ashby_test", ROOT / "hermes_plugin" / "jobo-browser" / "account_guard.py")
-    g = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(g)
-    g.STANDARD_PASSWORD = STANDARD
-    g.SITE_PASSWORDS = {}
-    g.reset_state()
+def guard_checks():
+    print("\n[3] label-based password detection: an essay box is not a password field (guards + field handoff)")
+    from module4 import guards
+    g = guards.account_guard
+    guards.reset_job_state()
     g.remember_refs('- textbox "Why 9Password?" [ref=e25]\n'
                     '- textbox "Close relationships at 9Password" [ref=e27]\n'
                     '- combobox "Password manager you use" [ref=e28]\n'
@@ -184,19 +183,25 @@ def plugin_checks():
     for ref in ("e25", "e27", "e28"):
         check(f"{ref}: not a password field, typed text kept",
               not g.is_password_ref("@" + ref)
-              and g.password_rewrite("browser_type", {"ref": "@" + ref, "text": essay}) is None
-              and g.check_tool_call("browser_type", {"ref": "@" + ref, "text": essay}) is None)
+              and guards.pre_call("browser_type", {"ref": "@" + ref, "text": essay}) is None)
     for ref in ("e3", "e4"):
-        check(f"{ref}: a password field still gets the standard password",
-              g.password_rewrite("browser_type", {"ref": "@" + ref, "text": "Alex@Invented2026!"})
-              == {"text": STANDARD})
+        check(f"{ref}: a password input is still recognised",
+              g.is_password_ref("@" + ref)
+              and guards.pre_call("browser_type", {"ref": "@" + ref, "text": "Alex@Invented2026!"}) is None)
     check("the show-password toggle is not a password field", not g.is_password_ref("@e5"))
+    # The same call on the tool-listing labels the field handoff and the tool server use.
+    for kind, label in (("text", "Why 9Password?"), ("textarea", "Tell us how you use a password manager"),
+                        ("text", "Close relationships at 9Password"), ("text", "Do you use a password manager?")):
+        check(f"_is_password_field({kind!r}, {label!r}) is False", not agent_driver._is_password_field(kind, label))
+    for kind, label in (("password", "Password *"), ("password", "Confirm"), ("text", "Confirm Password")):
+        check(f"_is_password_field({kind!r}, {label!r}) is True", agent_driver._is_password_field(kind, label))
+    guards.reset_job_state()
 
 
 def main() -> int:
     browser_checks()
     driver_checks()
-    plugin_checks()
+    guard_checks()
     passed = sum(RESULTS)
     print(f"\n{passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1

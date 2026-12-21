@@ -375,6 +375,7 @@ def run_module3(
     """queued: re-run fit AND materials for every job in the apply queue
     (should_apply, not applied, not closed) and nothing else. Implies force
     for those rows."""
+    llm.check_backend()
     threshold = min_score if min_score is not None else constants.min_fit_score_apply()
     profile_path = constants.profile_context_path()
     jobs = query.list_jobs_for_module3(session, force=force, job_id=job_id, queued=queued)

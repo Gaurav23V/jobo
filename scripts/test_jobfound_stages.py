@@ -378,7 +378,7 @@ class ApplyStubs(Patch):
         self.set(browser_session, "ensure_browser_running", lambda *a, **k: "http://127.0.0.1:1")
         self.set(browser_session, "ensure_healthy", lambda *a, **k: "http://127.0.0.1:1")
         self.set(browser_session, "close_extra_tabs", lambda *a, **k: None)
-        self.set(runner, "hermes_preflight", lambda result: True)
+        self.set(runner, "apply_preflight", lambda result: True)
         self.set(submission_audit, "write_audit_record", lambda **k: None)
         self.set(upload_names, "prepare", lambda jid, path, kind: path)
         self.set(budget_guard, "write_resume_marker", lambda *a, **k: None)
@@ -417,7 +417,7 @@ class ApplyStubs(Patch):
                                          kw["user_prompt"]))
             return agent_driver.ApplyOutcome(status="submitted", detail="ok")
 
-        self.set(agent_driver, "run_apply_agent", agent)
+        self.set(runner.opencode_driver, "run_apply_agent", agent)
         return self
 
 
@@ -537,7 +537,7 @@ def t6_plan() -> None:
                                   module3_fit_reasoning="prefilter: internship"))
     with Patch() as p, Session() as s:
         for mod, name in ((browser_session, "ensure_browser_running"), (browser_session, "ensure_healthy"),
-                          (agent_driver, "run_apply_agent"), (linkedin_router, "resolve"),
+                          (runner.opencode_driver, "run_apply_agent"), (linkedin_router, "resolve"),
                           (linkedin_session, "check_session"), (preflight, "check_job_open")):
             p.set(mod, name, _boom(f"{mod.__name__}.{name}"))
         try:

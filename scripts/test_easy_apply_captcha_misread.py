@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from module4 import blockers, needs_you, prompts  # noqa: E402
+from module4 import blockers, needs_you, prompts_tools  # noqa: E402
 
 PASS = FAIL = 0
 
@@ -81,12 +81,10 @@ def main() -> int:
         check(f"{label}: still not retried (listed, not dropped)", got is None and need is not None, f"{got!r} {need}")
 
     print("\n[3] the prompt says the frame is not a captcha")
-    text = prompts.SYSTEM_PROMPT if hasattr(prompts, "SYSTEM_PROMPT") else ""
-    if not text:
-        text = "\n".join(v for v in vars(prompts).values() if isinstance(v, str))
+    text = prompts_tools.system_prompt()
     check("Easy Apply note present", "invisible reCAPTCHA frame: that is NOT a captcha" in text)
-    check("tells it to read inline errors and use NEED_CLICK",
-          "inline errors" in text and "NEED_CLICK: <button label>" in text)
+    check("tells it to read inline errors and use click_button",
+          "inline errors" in text and "click_button('<button label>')" in text)
 
     print(f"\n{PASS}/{PASS + FAIL} passed")
     return 1 if FAIL else 0

@@ -1,6 +1,6 @@
 """Offline replay of the 2026-09-29 Humongo wrong-code failure (job 1007).
 
-What happened (run_20260929_1659.log, Hermes session 20260929_210951_36e7f2):
+What happened (run_20260929_1659.log, apply session 20260929_210951_36e7f2):
   21:03:53  job 993 (Cedarline) submitted via LinkedIn Easy Apply;
             LinkedIn mails "Alex, your application was sent to Brightwave
             Staffing" from jobs-noreply@linkedin.com.

@@ -18,8 +18,8 @@ button scan skips buttons behind it. With no modal open nothing changes.
 
 Replica of the page's markup and modal CSS as read from the live page in a
 scratch Chromium, served by a local server that records uploads, in a headless
-Chromium on a random port (never 9333). The driver loop is the real one with a
-scripted fake agent.
+Chromium on a random port (never 9333). The last check calls the real
+ToolServer's upload_file.
 
 On origin/main: every hint 2521's agent sent is refused.
 
@@ -27,6 +27,9 @@ Run: bash scripts/run_regression_tests.sh test_paylocity_modal_upload
 """
 from __future__ import annotations
 
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import json
 import os
 import subprocess
@@ -41,7 +44,7 @@ from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import agent_driver, uploader  # noqa: E402
+from module4 import tool_server, uploader  # noqa: E402
 
 JOB_ID = 2521
 # Every hint 2521's agent sent, in order, then the hint that worked on 3048.
@@ -246,30 +249,19 @@ def test_no_modal(srv, page, base, named):
           r.ok and srv.uploads == [{"slot": "page", "name": named.name}], f"{r.ok} {r.detail[:200]} {srv.uploads}")
 
 
-def test_driver(srv, page, base, cdp, resume, named):
-    """2521's first request through the real driver loop."""
+def test_tool(srv, page, base, cdp, named, tmp: Path):
+    """2521's first request through the real upload_file tool."""
     srv.uploads.clear()
     page.goto(base + "/Recruiting/Jobs/Apply/1")
-    seen: list[str] = []
-    rounds = ["NEED_UPLOAD: resume | Upload Resume",
-              "STATUS: stuck\nDETAIL: stopped after the upload\nFIELDS_FILLED_JSON: {}\n"]
-
-    def run_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        seen.append(prompt)
-        return "session_id: s1\n" + rounds[min(len(seen) - 1, len(rounds) - 1)], False
-
-    saved = (agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls)
-    agent_driver._run_hermes = run_hermes
-    agent_driver._dump_debug_transcript = lambda *a, **k: None
-    agent_driver.session_api_calls = lambda *a, **k: 1
-    try:
-        agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK", cdp_url=cdp,
-                                     job_id=JOB_ID, resume_path=str(resume))
-    finally:
-        agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls = saved
-    reply = seen[1] if len(seen) > 1 else ""
-    check("driver: NEED_UPLOAD 'Upload Resume' is answered UPLOAD_DONE with the modal's input",
-          reply.startswith("UPLOAD_DONE") and srv.uploads == [{"slot": "force", "name": named.name}],
+    server = tool_server.ToolServer({
+        "JOBO_TOOL_CDP_URL": cdp, "JOBO_TOOL_JOB_ID": str(JOB_ID), "JOBO_TOOL_RESUME": str(named),
+        "JOBO_TOOL_RESULT": str(tmp / "result.json"), "JOBO_TOOL_STATE": str(tmp / "state.json"),
+        "JOBO_RESUME_GUARD_FILE": str(tmp / "resume_guard.json")})
+    res = server.call_tool("upload_file", {"kind": "resume", "hint": "Upload Resume"})
+    reply = "\n".join(c.get("text", "") for c in res["content"])
+    check("tool: upload_file 'Upload Resume' is answered UPLOAD_DONE with the modal's input",
+          not res.get("isError") and reply.startswith("UPLOAD_DONE")
+          and srv.uploads == [{"slot": "force", "name": named.name}],
           f"{reply[:200]} {srv.uploads}")
 
 
@@ -286,7 +278,7 @@ def main() -> int:
         srv = Server()
         profile = tmp / "profile"
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + str(profile),
              f"--host-resolver-rules=MAP recruiting.paylocity.example 127.0.0.1:{srv.port}, MAP * ~NOTFOUND, "
              "EXCLUDE localhost, EXCLUDE 127.0.0.1",
@@ -304,7 +296,7 @@ def main() -> int:
             guarded("select", lambda: test_select(srv, page, base))
             guarded("upload", lambda: test_upload(srv, page, base, named))
             guarded("no modal", lambda: test_no_modal(srv, page, base, named))
-            guarded("driver", lambda: test_driver(srv, page, base, cdp, resume, named))
+            guarded("tool", lambda: test_tool(srv, page, base, cdp, named, tmp))
         finally:
             proc.terminate()
             try:

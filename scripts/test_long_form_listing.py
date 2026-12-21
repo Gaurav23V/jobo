@@ -19,24 +19,30 @@ Covers:
     sets the right control (page-1 numbers still checked after page 2 is read)
   * a checkbox whose option text sits in a sibling wrapper lists by that text,
     and can be ticked by number
-  * in the driver: `NEED_FIELDS #61` asks for that page; a listing of 40+
-    controls adds LONG_FORM_STEPS once, lifts a retry to the first-try budget
-    first, extends the time, and tells the agent to set fields by number
+  * in the tool server: `list_fields(start=61)` asks for that page; a listing
+    of 40+ controls adds LONG_FORM_STEPS once (state extra_steps, which the
+    OpenCode driver adds to its budget), lifts a retry to the first-try budget
+    first, extends the time (extra_sec), and tells the agent to set fields by
+    number
 
-Self-isolated: own headless Chromium on a random port, never 9333. The driver
-part is offline (no browser, no model calls).
+Self-isolated: own headless Chromium on a random port, never 9333. The tool
+server part is offline (no browser, no model calls).
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from module4 import agent_driver, form_filler as f, runner  # noqa: E402
+os.environ.setdefault("JOBO_PERSONAL_DIR", str(Path(__file__).resolve().parents[1] / "personal.example"))
+from module4 import agent_driver, form_filler as f, opencode_driver, runner, tool_server  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 
@@ -94,7 +100,7 @@ def check(name, ok, detail=""):
 def browser_part() -> None:
     with tempfile.TemporaryDirectory(prefix="jobo-gho107-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile,
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -177,36 +183,37 @@ def browser_part() -> None:
             proc.wait()
 
 
-SUBMITTED = "STATUS: submitted\nDETAIL: confirmation page shown\nFIELDS_FILLED_JSON: {}"
+TMP = Path(tempfile.mkdtemp(prefix="jobo_long_form_"))
 
 
-def drive(rounds, counts, listings, *, is_retry=False, budget_boost=False):
-    calls, list_starts = [], []
-    outs, steps, lists = iter(rounds), iter(counts), iter(listings)
-
-    def fake_run(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append({"max_turns": int(max_turns), "timeout": timeout_sec, "prompt": prompt})
-        return next(outs) + "\n\nsession_id: s1\n", False
+def long_form_run(listings, *, is_retry=False, budget_boost=False):
+    """One list_fields call per scripted listing on a tool server (the listing itself
+    stubbed). Returns (replies, list_starts, states after each call, total budget after
+    each call = what the driver allows: step_budget + extra_steps)."""
+    list_starts, replies, states = [], [], []
+    lists = iter(listings)
 
     def fake_list(*, cdp_url, job_id, start=1):
         list_starts.append(start)
         return next(lists)
 
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", side_effect=lambda sid, p: next(steps)))
-        st.enter_context(patch.object(agent_driver, "_resolve_field",
-                                      return_value="FIELD_SET: Question = 'x' (via text)"))
-        st.enter_context(patch.object(agent_driver, "_resolve_upload", return_value="UPLOAD_DONE: attached"))
-        st.enter_context(patch.object(agent_driver, "_resolve_fields_listing", side_effect=fake_list))
-        st.enter_context(patch.object(agent_driver, "_seen_workday", return_value=False))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}))
-        out = agent_driver.run_apply_agent(
-            system_prompt="S", user_prompt="U", cdp_url="http://x", job_id=3048,
-            resume_path="/r.pdf", is_retry=is_retry, budget_boost=budget_boost)
-    return out, calls, list_starts
+    server = tool_server.ToolServer({
+        "JOBO_TOOL_JOB_ID": "3048", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
+        "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
+    base = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
+    timeout = (agent_driver.AGENT_TIMEOUT_ESCALATED_SEC if budget_boost
+               else agent_driver.AGENT_TIMEOUT_RETRY_SEC if is_retry else agent_driver.AGENT_TIMEOUT_FIRST_SEC)
+    lift = opencode_driver.long_form_lift(is_retry=is_retry, budget_boost=budget_boost, timeout_sec=timeout)
+    with patch.object(agent_driver, "_resolve_fields_listing", side_effect=fake_list), \
+            patch.object(agent_driver, "_seen_workday", return_value=False):
+        for i in range(len(listings)):
+            # the second listing of a long form is the next page: `list_fields(start=61)`
+            res = server.call_tool("list_fields", {"start": 61} if i == 1 else {})
+            replies.append("\n".join(c.get("text", "") for c in res["content"]))
+            state = server.snapshot_state()
+            steps, secs = opencode_driver.allowance(state, lift)  # what the driver reads from the state
+            states.append(dict(state, total=base + steps, total_sec=timeout + secs))
+    return replies, list_starts, states, base
 
 
 PAGE1 = "FIELDS_LISTED: 60 control(s) on the active page:\n ...\nOnly the first 60 of 91 controls are listed."
@@ -220,53 +227,57 @@ def driver_part() -> None:
     extra = agent_driver.LONG_FORM_STEPS
 
     print("\n[3] Liberty 3048's retry: a 91-control listing lifts the retry budget, once")
-    rounds = ["NEED_UPLOAD: resume", "NEED_FIELDS", "NEED_FIELDS #61",
-              "NEED_FIELD: #90 = Contract ended", SUBMITTED]
-    out, calls, starts = drive(rounds, [6, 20, 22, 24, 70], [PAGE1, PAGE2], is_retry=True)
+    replies, starts, states, base = long_form_run([PAGE1, PAGE2], is_retry=True)
     budget = first + extra
-    check("the retry starts on the retry budget", calls[0]["max_turns"] == retry, str(calls[0]["max_turns"]))
-    check("`NEED_FIELDS #61` asks for the page from #61", starts == [1, 61], str(starts))
+    check("the retry starts on the retry budget", base == retry, str(base))
+    check("`list_fields(start=61)` asks for the page from #61", starts == [1, 61], str(starts))
+    check("the long listing adds LONG_FORM_STEPS", states[0]["extra_steps"] == extra, str(states[0]))
     check("after the long listing the budget is first-try + LONG_FORM_STEPS",
-          calls[2]["max_turns"] == budget - 20, str(calls[2]["max_turns"]))
-    check("the agent is told its new total and to set by number",
-          f"now {budget}" in calls[2]["prompt"] and "text boxes too" in calls[2]["prompt"]
-          and "ONE turn" in calls[2]["prompt"], calls[2]["prompt"][-300:])
+          states[0]["total"] == budget, f"{states[0]['total']} != {budget}")
+    check("the agent is told the allowance and to set by number",
+          f"{extra} model steps were added" in replies[0] and "91 controls" in replies[0]
+          and "text boxes too" in replies[0] and "ONE turn" in replies[0], replies[0][-300:])
+    check("the listing itself is kept in the reply", replies[0].startswith(PAGE1), replies[0][:100])
     check("granted once: the second page adds nothing",
-          sum("controls, so" in c["prompt"] for c in calls) == 1
-          and calls[3]["max_turns"] == budget - 22, str(calls[3]["max_turns"]))
-    check("the retry's time grows past the 8-minute retry cap",
-          calls[2]["timeout"] > agent_driver.AGENT_TIMEOUT_RETRY_SEC, str(calls[2]["timeout"]))
-    check("the job can use steps past the old 50 and submit",
-          out.status == "submitted", f"{out.status}: {out.detail}")
+          sum("controls, so" in r for r in replies) == 1 and states[1]["extra_steps"] == extra
+          and states[1]["extra_sec"] == agent_driver.LONG_FORM_SEC
+          and states[1]["total"] == states[0]["total"], str(states[1]))
+    check("the retry's time grows past the 8-minute retry cap, to first-try time + the long-form allowance",
+          states[0]["extra_sec"] == agent_driver.LONG_FORM_SEC
+          and states[0]["total_sec"] == agent_driver.AGENT_TIMEOUT_FIRST_SEC + agent_driver.LONG_FORM_SEC,
+          str(states[0]["total_sec"]))
 
     print("\n[4] Consolidated 2802's first try: +LONG_FORM_STEPS, no lift")
-    out, calls, _ = drive(["NEED_FIELDS", SUBMITTED], [30, 95],
-                          ["FIELDS_LISTED: 60 control(s)\nOnly the first 60 of 209 controls are listed."])
-    check("first try goes to first-try + LONG_FORM_STEPS",
-          calls[1]["max_turns"] == first + extra - 30, str(calls[1]["max_turns"]))
-    check("...and submits past step 80", out.status == "submitted", out.detail)
+    replies, _, states, _ = long_form_run(["FIELDS_LISTED: 60 control(s)\nOnly the first 60 of 209 controls are listed."])
+    check("first try goes to first-try + LONG_FORM_STEPS", states[0]["total"] == first + extra, str(states[0]["total"]))
+    check("...with the form's size in the note", "209 controls" in replies[0], replies[0][-200:])
 
     print("\n[5] a short form gets nothing; a long one still has a hard cap")
-    out, calls, _ = drive(["NEED_FIELDS", SUBMITTED], [10, 40], [SHORT])
-    check("12 controls: no allowance", calls[1]["max_turns"] == first - 10
-          and "controls, so" not in calls[1]["prompt"], str(calls[1]["max_turns"]))
-    out, calls, _ = drive(["NEED_FIELDS", "NEED_FIELD: #3 = x"], [10, first + extra], [PAGE1])
-    check("out of the long-form budget: stuck, base number kept, allowance named",
-          out.status == "stuck" and f"({first} model steps)" in out.detail
-          and f"plus {extra} for a long form" in out.detail, out.detail)
+    replies, _, states, _ = long_form_run([SHORT])
+    check("12 controls: no allowance", states[0]["total"] == first and states[0]["extra_sec"] == 0
+          and "controls, so" not in replies[0], str(states[0]))
+    _, _, states, _ = long_form_run([PAGE1])
+    detail = opencode_driver._budget_detail(first, states[0])
+    check("out of the long-form budget: base number kept, allowance named",
+          f"({first} model steps)" in detail and f"plus {extra} granted for" in detail
+          and "long form" in detail, detail)
     check("runner reads it as budget exhaustion (the next retry escalates)",
-          runner._is_budget_exhaustion(f"stuck:{out.detail}"))
+          runner._is_budget_exhaustion(f"stuck:{detail}"))
     esc = agent_driver.AGENT_STEPS_ESCALATED
-    out, calls, _ = drive(["NEED_FIELDS", SUBMITTED], [10, 60], [PAGE1], is_retry=True, budget_boost=True)
+    _, _, states, _ = long_form_run([PAGE1], is_retry=True, budget_boost=True)
     check("an escalated retry is not lowered: escalated + LONG_FORM_STEPS",
-          calls[1]["max_turns"] == esc + extra - 10, str(calls[1]["max_turns"]))
+          states[0]["total"] == esc + extra, str(states[0]["total"]))
     check("listing totals parse", agent_driver._listed_total(PAGE1) == 91
           and agent_driver._listed_total(SHORT) == 12 and agent_driver._listed_total("UPLOAD_DONE") == 0)
 
 
 def main() -> int:
-    browser_part()
-    driver_part()
+    try:
+        browser_part()
+        driver_part()
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(TMP, ignore_errors=True)
     print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
     return 0 if all(RESULTS) else 1
 

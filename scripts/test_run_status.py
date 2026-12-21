@@ -14,7 +14,7 @@ Times: jobs.first_seen_at and job_replies are stored in naive UTC (like producti
 are naive local time, so the whole suite runs with TZ=Asia/Kolkata (and one section with a negative
 offset): a window compared without conversion fails here.
 
-Run: PYTHON_DOTENV_DISABLED=1 JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \\
+Run: PYTHON_DOTENV_DISABLED=1 JOBO_PERSONAL_DIR=personal.example \\
      uv run python scripts/test_run_status.py
      (add --sample to print the synthetic report instead of running the checks)
 """
@@ -176,6 +176,7 @@ def verdicts(log_dir: Path) -> str:
     ok = [(s, "OK") for s in ("collector", "jobfound", "replies", "enrich", "prefilter", "triage")]
     return "\n".join([
         rec(RUN_A, "OK", ok + [("apply", "OK")]),
+        # directsdk_patch is a retired stage: old run records still carry it and must keep reading
         rec(RUN_B, "FAILED", ok + [("directsdk_patch", "OK"), ("apply", "DEGRADED")]),
     ]) + "\n"
 

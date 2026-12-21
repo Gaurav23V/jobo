@@ -198,14 +198,14 @@ def main() -> int:
                       m3q.list_jobs_for_module3(session, job_id=one, force=True) == [])
             if mc:
                 from unittest.mock import patch
-                from module4 import runner, browser_session, agent_driver, budget_guard
+                from module4 import runner, browser_session, budget_guard
                 from scripts.reset_attempts import classify
                 job = next((j for j in mc if cast(int, j.id) == 595), mc[0])
                 before = (job.module4_attempts, job.applied, job.should_apply)
                 with patch.object(m4q, "list_jobs_to_apply", return_value=[job]), \
                      patch.object(browser_session, "ensure_browser_running", return_value="http://test.invalid"), \
                      patch.object(browser_session, "ensure_healthy", side_effect=AssertionError("live browser touched")) as healthy, \
-                     patch.object(agent_driver, "run_apply_agent", side_effect=AssertionError("agent spawned")) as agent:
+                     patch.object(runner.opencode_driver, "run_apply_agent", side_effect=AssertionError("agent spawned")) as agent:
                     result = runner.run_module4(
                         session, dry_run=True, budget_check=lambda: budget_guard.decide(None, 1.0)
                     )

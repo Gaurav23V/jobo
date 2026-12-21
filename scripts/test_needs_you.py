@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -50,7 +49,6 @@ os.environ["JOBO_DB_PATH"] = str(TMP / "needs.db")  # read at import of db.datab
 PERSONAL = TMP / "personal"
 shutil.copytree(REPO / "personal.example", PERSONAL)
 os.environ["JOBO_PERSONAL_DIR"] = str(PERSONAL)
-os.environ["JOBO_ATTACH_CANARY"] = "0"
 os.environ.pop("JOBO_EMAIL_APPLY", None)
 
 from click.testing import CliRunner  # noqa: E402
@@ -60,9 +58,10 @@ from db import database  # noqa: E402
 from db.models import JobModel  # noqa: E402
 from module4 import (  # noqa: E402
     address_wall, agent_driver, apply_queue, blockers, budget_guard, captcha_walls, circuit_breaker, google_forms,
-    identity_walls, needs_you, parallel, plan, preflight, prompts, prompts_tools, query, runner, sent_park,
+    identity_walls, needs_you, parallel, plan, preflight, prompts_tools, query, runner, sent_park,
 )
 from module3 import persist as m3persist, query as m3query  # noqa: E402
+from module4.guards import fact_guard  # noqa: E402
 from module4.run_report import _RULE_BUCKET, signature_for  # noqa: E402
 from module5 import match as module5_match  # noqa: E402
 from module5.query import applied_rows  # noqa: E402
@@ -182,7 +181,8 @@ def run_with(session, outcomes: dict, **kw):
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.google_forms, "page_urls", return_value=[]))
         st.enter_context(patch.object(runner.google_forms, "browser_signed_in", return_value=False))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
@@ -498,13 +498,11 @@ def test_answers():
             raise RuntimeError("no browser")
 
     refuse = lambda: agent_driver._made_up_value_refusal("http://cdp", "Pin Code", pin, None, form_filler=NoForm)  # noqa: E731
-    guard_spec = importlib.util.spec_from_file_location("jobo_needs_fact_guard", REPO / "hermes_plugin" / "jobo-browser" / "fact_guard.py")
-    guard = importlib.util.module_from_spec(guard_spec)
-    guard_spec.loader.exec_module(guard)
+    guard = fact_guard
     block = lambda: guard.check_tool_call("browser_type", {"ref": "e1", "text": pin}, lambda r: "textbox Pin Code")  # noqa: E731
     check("BEFORE: made_up_values refuses the postal code", made_up_values.refusal("Pin Code", pin, personal.candidate_facts()) == "postal")
     check("BEFORE: the agent driver's NEED_FIELD guard refuses it", bool(refuse()))
-    check("BEFORE: the plugin's browser_type guard refuses it", bool(block()))
+    check("BEFORE: the type_text guard refuses it", bool(block()))
     check("BEFORE: the agent prompt does not have it", pin not in prompts_tools.system_prompt())
 
     path = personal.save_answer("PIN code", pin)
@@ -516,7 +514,7 @@ def test_answers():
     check("AFTER: made_up_values allows the saved postal code", made_up_values.refusal("Pin Code", pin, personal.candidate_facts()) == "")
     check("AFTER: ... and a different code is still refused", made_up_values.refusal("Pin Code", "999999", personal.candidate_facts()) == "postal")
     check("AFTER: the agent driver's guard allows it", refuse() == "")
-    check("AFTER: the plugin's guard allows it", block() is None)
+    check("AFTER: the type_text guard allows it", block() is None)
     check("AFTER: the apply agent's system prompt carries the answer", "PIN code: 560001" in prompts_tools.system_prompt())
 
     personal.save_answer("Preferred pronouns", "she/her")
@@ -565,7 +563,7 @@ def test_answers():
 def cli(*args):
     with patch("urllib.request.urlopen", side_effect=AssertionError("network used")), \
          patch.object(runner.browser_session, "ensure_browser_running", side_effect=AssertionError("browser used")), \
-         patch.object(runner.agent_driver, "run_apply_agent", side_effect=AssertionError("model used")):
+         patch.object(runner.opencode_driver, "run_apply_agent", side_effect=AssertionError("model used")):
         return CliRunner().invoke(jobo_main.cli, list(args))
 
 
@@ -1024,12 +1022,10 @@ def test_answer_values():
         r = cli("needs", "answer", "901", "12 Rose Street, Springfield 560001", "--label", "Address")
         check("answer saved under --label Address", r.exit_code == 0 and "- Address: 12 Rose Street, Springfield 560001" in FACTS.read_text(), r.output)
         facts = personal.candidate_facts() + "\n" + json.dumps(personal.candidate())
-        guard_spec = importlib.util.spec_from_file_location("jobo_needs_fact_guard2", REPO / "hermes_plugin" / "jobo-browser" / "fact_guard.py")
-        guard = importlib.util.module_from_spec(guard_spec)
-        guard_spec.loader.exec_module(guard)
+        guard = fact_guard
 
         def both(label, value):
-            """(made_up_values verdict, plugin guard blocked?) for one value."""
+            """(made_up_values verdict, type_text guard blocked?) for one value."""
             return (mv.refusal(label, value, facts),
                     guard.check_tool_call("browser_type", {"ref": "e1", "text": value}, lambda r: f"textbox {label}") is not None)
 
@@ -1159,7 +1155,7 @@ def test_named_and_requeue():
             raise _Stop
 
         with patch.object(parallel.query, "list_jobs_to_apply", side_effect=spy_list), \
-             patch.object(runner, "hermes_preflight", return_value=True):
+             patch.object(runner, "apply_preflight", return_value=True):
             try:
                 parallel.run_parallel(s, form_workers=2, job_ids=[601, 602], budget_check=lambda: budget_guard.decide(None, 1.0))
             except _Stop:
@@ -1186,13 +1182,13 @@ def test_named_and_requeue():
 
 
 def test_prompts_wording():
-    print("\n[15] both agent prompts say how to report a question the facts cannot answer")
+    print("\n[15] the agent prompt says how to report a question the facts cannot answer")
     import re as _re
 
     def flat(t):
         return _re.sub(r"\s+", " ", t)
 
-    for name, text in (("prompts.py (Hermes)", prompts.SYSTEM_PROMPT), ("prompts_tools.py (OpenCode)", prompts_tools.system_prompt())):
+    for name, text in (("prompts_tools.py", prompts_tools.system_prompt()),):
         f = flat(text)
         check(f"{name}: a required question the facts cannot answer is left empty and reported with its exact text",
               'requires "<the exact question text>", which is not in the candidate facts' in f, "")
