@@ -10,7 +10,11 @@ the command writes nothing to the database and touches no network.
 
 Also checks the old Telegram watchdog is gone and nothing in the repo sends it.
 
-Run: JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \\
+Times: jobs.first_seen_at and job_replies are stored in naive UTC (like production) while the logs
+are naive local time, so the whole suite runs with TZ=Asia/Kolkata (and one section with a negative
+offset): a window compared without conversion fails here.
+
+Run: PYTHON_DOTENV_DISABLED=1 JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \\
      uv run python scripts/test_run_status.py
      (add --sample to print the synthetic report instead of running the checks)
 """
@@ -43,6 +47,8 @@ import main as jobo_main  # noqa: E402
 from db.models import Base, JobModel, JobReplyModel  # noqa: E402
 from module4 import address_wall, application_caps, captcha_walls, google_forms, sent_park  # noqa: E402
 from module4 import run_report as rr  # noqa: E402
+import db.database as database  # noqa: E402
+import jobo_setup.doctor as doctor  # noqa: E402
 from module4 import run_status as rs  # noqa: E402
 from module4.outcome_taxonomy import classify_outcome  # noqa: E402
 
@@ -69,6 +75,20 @@ def cleanup() -> None:
 # ------------------------------------------------------------------ fixtures
 
 NOW = datetime(2026, 12, 21, 11, 30)  # naive local, like the logs
+LOCAL_OFFSET = timedelta(hours=5, minutes=30)  # the TZ the suite runs under (set_tz)
+
+
+def set_tz(name: str, hours: int, minutes: int = 0) -> None:
+    """Run the process in another time zone; fixtures convert with the explicit offset."""
+    global LOCAL_OFFSET
+    os.environ["TZ"] = name
+    time.tzset()
+    LOCAL_OFFSET = timedelta(hours=hours, minutes=minutes)
+
+
+def utc_of(local: datetime) -> datetime:
+    """Naive local time -> naive UTC, as the production writers store it (explicit, not rs._utc_naive)."""
+    return local - LOCAL_OFFSET
 RUN_A = "20261220_2200"  # the previous run
 RUN_B = "20261221_1000"  # the latest run
 
@@ -114,7 +134,7 @@ def log_b() -> str:
         "Summary:", "  Attempted: 14", "  Succeeded: 12", "  Failed: 2",
         f"{at(10)} === enrich OK ===",
         f"{at(10)} === prefilter starting ===",
-        "Prefilter:", "  Examined: 14", "  Dropped:  6", "    location_us_only: 4", "    internship: 2",
+        "Prefilter:", "  Examined: 14", "  Dropped:  6", "    qa_testing: 4", "    internship: 2",
         "  Kept:     8", "  Per source (dropped / examined):", "    jobfound: 2 / 5",
         f"{at(11)} === prefilter OK ===",
         f"{at(11)} === triage starting ===",
@@ -149,7 +169,9 @@ def verdicts(log_dir: Path) -> str:
 
 
 def job(jid: int, company: str, status: str | None, *, applied=False, should_apply=True,
-        first_seen=datetime(2026, 12, 21, 10, 5), url: str | None = None) -> JobModel:
+        first_seen: datetime | None = None, url: str | None = None) -> JobModel:
+    """first_seen is naive UTC; the default is 10:05 LOCAL (inside the latest run), stored as UTC."""
+    first_seen = first_seen or utc_of(datetime(2026, 12, 21, 10, 5))
     return JobModel(
         id=jid, company_name=company, job_title=f"Backend Engineer {jid}",
         job_url=url or f"https://jobs.example.com/{jid}", applied=applied, referred_json="[]",
@@ -184,9 +206,12 @@ def seed_db(path: Path) -> None:
         job(311, "Soylent", "closed", should_apply=False),
         # parked in an earlier run, still waiting for a person
         job(310, "Tyrell", sent_park.status_for("quota ran out mid-job"),
-            first_seen=datetime(2026, 12, 19, 9, 0)),
+            first_seen=utc_of(datetime(2026, 12, 19, 9, 0))),
+        # a good fit first seen at 10:05 UTC: hours after the latest run ended in any zone east of UTC-5,
+        # so compared WITHOUT conversion it would land inside the 10:00-11:41 window
+        job(313, "Pied Piper", None, first_seen=datetime(2026, 12, 21, 10, 5)),
     ]
-    prev_utc = rs._utc_naive(datetime(2026, 12, 20, 22, 0))
+    prev_utc = utc_of(datetime(2026, 12, 20, 22, 0))
     replies = [
         reply("m1", 301, "rejected", prev_utc + timedelta(hours=1)),
         reply("m2", 301, "rejected", prev_utc + timedelta(hours=2)),  # same job and kind: one event
@@ -224,7 +249,7 @@ def fixture() -> tuple[Path, Path, Path]:
 
 def run(log_dir: Path, db: Path, **kw):
     kw.setdefault("now", NOW)
-    kw.setdefault("crontab_text", None)
+    kw.setdefault("crontab_text", "")  # a readable, empty crontab: the default schedule
     kw.setdefault("env", {})
     return rs.status(log_dir=log_dir, db_path=db, **kw)
 
@@ -243,12 +268,14 @@ def section_latest() -> None:
     txt = rs.render(rep)
     st = rep.runs[0]
     check("latest run is picked", st.run_id == RUN_B and len(rep.runs) == 1)
-    check("header: id, start time, finished, verdict", f"Run {RUN_B}" in txt and "Mon 21 Dec 10:00" in txt
-          and "finished in 101 min" in txt and "Verdict: FAILED" in txt, txt.splitlines()[0])
+    check("header: id, start time, finished, result in words (no raw code)", f"Run {RUN_B}" in txt
+          and "Mon 21 Dec 10:00" in txt and "finished in 101 min" in txt
+          and "Result: finished, but a stage had a problem." in txt and "Verdict" not in txt
+          and "FAILED" not in txt, txt.splitlines()[0])
     check("collected per source", st.collected == {"gmail_alerts": 9, "jobfound": 5}
           and "Collected: 14 new jobs (gmail alerts 9, jobfound 5)" in txt)
     check("enriched counts", "Enriched: 12 of 14 read, 2 failed" in txt)
-    check("prefiltered out with top reasons", "Filtered out before scoring: 6 (location_us_only 4; internship 2)" in txt)
+    check("prefiltered out with top reasons", "Filtered out before scoring: 6 (QA/testing roles 4; internships 2)" in txt)
     check("good fits among the run's new jobs (funnel window)", "9 good fits" in txt and "scored 8" in txt, txt)
     a = st.apply or {}
     check("apply: applied / failed / may have been sent from the log counters",
@@ -256,8 +283,10 @@ def section_latest() -> None:
     check("apply: set aside counted from the rows, by reason",
           a.get("set_aside") == {"may_have_been_sent": 1, "captcha_wall": 1, "needs_address": 1,
                                  "needs_google_signin": 1, "app_cap": 1}, str(a.get("set_aside")))
-    check("apply line in plain words", "Apply: 1 applied, 4 set aside (" in txt and "1 captcha wall" in txt
-          and "2 failed" in txt and "1 may have been sent - check these" in txt and "1 dead listing" in txt, txt)
+    check("apply line in plain words, 'parked (set aside)' wording", "Apply: 1 applied, 4 parked (set aside: " in txt
+          and "1 captcha wall" in txt and "), 2 failed" in txt and "1 may have been sent - check them" in txt
+          and "1 dead listing" in txt and "set aside:" in txt and "HEALTH" not in txt, txt)
+    check("no raw snake_case codes in the text", not re.search(r"\b[a-z]+_[a-z_]+\b", txt.replace("job_id", "")), txt)
     check("per-stage verdicts kept", {"stage": "apply", "verdict": "DEGRADED"} in st.stages)
     check("text stays short", len(txt.splitlines()) <= 40, f"{len(txt.splitlines())} lines")
 
@@ -321,7 +350,7 @@ def section_problems() -> None:
     _root, log_dir, db = fixture()
     st = run(log_dir, db).runs[0]
     txt = rs.render(run(log_dir, db))
-    check("a DEGRADED stage is a problem", any("apply: finished but went badly" in p for p in st.problems), str(st.problems))
+    check("a DEGRADED stage is a problem", any("apply: finished, but with trouble" in p and "HEALTH" not in p for p in st.problems), str(st.problems))
     check("an OK stage is not", not any("collector" in p for p in st.problems))
 
     # a FAILED stage + a skipped stage, in a fresh log dir
@@ -338,7 +367,7 @@ def section_problems() -> None:
                    {"stage": "enrich", "verdict": "OK"}, {"stage": "replies", "verdict": "DISABLED"}]}) + "\n")
     p = run(ld, root / "none.db").runs[0].problems
     check("FAILED stage named in plain words", "Gmail collector: failed" in p, str(p))
-    check("a SKIPPED_* stage is reported", any(x.startswith("triage: skipped (budget)") for x in p), str(p))
+    check("a SKIPPED_* stage is reported", any(x.startswith("triage: skipped (usage limit reached)") for x in p), str(p))
     check("a DISABLED stage is not a problem", not any("reply tracking" in x for x in p))
 
     # no verdict line at all: the log's own markers
@@ -376,7 +405,7 @@ def section_problems() -> None:
     st = run(ld, root / "none.db").runs[0]
     check("stuck: log unfinished and silent > 240 min", st.state == "stuck"
           and any("looks stuck" in x and "5.0 h" in x for x in st.problems), str(st.problems))
-    check("stuck header says STUCK", "STUCK" in rs.render(run(ld, root / "none.db")).splitlines()[0])
+    check("stuck header says so in words", "looks stuck" in rs.render(run(ld, root / "none.db")).splitlines()[0])
     set_mtime(lg, NOW - timedelta(minutes=20))
     st = run(ld, root / "none.db").runs[0]
     check("a fresh unfinished log is 'still running', not a problem",
@@ -408,14 +437,54 @@ def section_missed() -> None:
     check("JOBO_RUN_HOURS accepts hours and HH:MM", len(rep.missed) == 2)
     cron = f"# 0 6 * * * {rs.REPO}/scripts/daily_pipeline.sh\n0 10 * * * {rs.REPO}/scripts/daily_pipeline.sh >> x 2>&1\n"
     rep = run(ld, root / "none.db", now=nowl, crontab_text=cron)
-    check("schedule read from crontab lines (comments ignored)", rep.missed == [], str(rep.missed))
-    cron2 = f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n30 6 * * * {rs.REPO}/scripts/daily_pipeline.sh\n"
-    slots, src = rs.schedule_slots(env={}, crontab_text=cron2, root=rs.REPO)
-    check("crontab: simple lines used, fancy lines skipped", slots == [(6, 30)] and src == "crontab", f"{slots} {src}")
+    check("schedule read from crontab lines (comments ignored)", rep.missed == [] and rep.schedule == "crontab", str(rep.missed))
     slots, src = rs.schedule_slots(env={}, crontab_text="0 10 * * * /other/scripts/daily_pipeline.sh\n", root=rs.REPO)
-    check("crontab lines of another checkout are ignored (default used)", src == "default" and slots == [(10, 0), (22, 0)])
-    slots, src = rs.schedule_slots(env={"JOBO_RUN_HOURS": "junk"}, crontab_text=None)
+    check("crontab lines of another checkout are ignored (default used)", src == "default"
+          and slots == [(10, 0, None), (22, 0, None)])
+    slots, src = rs.schedule_slots(env={"JOBO_RUN_HOURS": "junk"}, crontab_text="")
     check("an unusable JOBO_RUN_HOURS falls back to the default", src == "default")
+    # ---- weekday fields
+    def cron_for(fields: str) -> str:
+        return f"{fields} {rs.REPO}/scripts/daily_pipeline.sh >> x 2>&1\n"
+    weekdays = rs._cron_slots(cron_for("0 10 * * 1-5") + cron_for("0 22 * * 1,2,3,4,5"), rs.REPO)
+    check("cron day-of-week ranges and lists are read (Mon-Fri)", weekdays == [
+        (10, 0, frozenset({0, 1, 2, 3, 4})), (22, 0, frozenset({0, 1, 2, 3, 4}))], str(weekdays))
+    check("cron 0 and 7 are both Sunday, a single day works", rs._cron_slots(cron_for("0 9 * * 0,7"), rs.REPO) == [(9, 0, frozenset({6}))]
+          and rs._cron_slots(cron_for("30 9 * * 3"), rs.REPO) == [(9, 30, frozenset({2}))])
+    check("hour lists and ranges are read", [h for h, _m, _d in rs._cron_slots(cron_for("0 6-8,20 * * *"), rs.REPO)] == [6, 7, 8, 20])
+    wk = tmpdir() / "logs"
+    wk.mkdir()
+    for stamp in ("20261218_1000", "20261218_2200", "20261219_1000"):  # Fri, Fri, Sat; then a quiet weekend
+        (wk / f"run_{stamp}.log").write_text("[2026-12-18 10:00:00] === run complete, failed=0 ===\n")
+    mon_morning = datetime(2026, 12, 21, 7, 0)  # Monday before the 10:00 slot
+    cron_wk = cron_for("0 10 * * 1-5") + cron_for("0 22 * * 1-5")
+    rep = run(wk, root / "none.db", now=mon_morning, crontab_text=cron_wk)
+    check("weekday-only cron: the quiet weekend is not flagged", rep.missed == [], str(rep.missed))
+    rep = run(wk, root / "none.db", now=mon_morning, crontab_text=cron_for("0 10 * * *") + cron_for("0 22 * * *"))
+    check("the same quiet weekend IS flagged for a daily cron (Sat 22:00, Sun 10:00 and 22:00)", len(rep.missed) == 3, str(rep.missed))
+    rep = run(wk, root / "none.db", now=datetime(2026, 12, 21, 12, 0), crontab_text=cron_wk)
+    check("weekday-only cron: a missing Monday 10:00 run is flagged", len(rep.missed) == 1 and "10:00 slot on Mon 21 Dec" in rep.missed[0], str(rep.missed))
+    # ---- unknown schedule: skip, never assume 10:00 and 22:00
+    for label, bad in (("a step (*/5)", f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n"),
+                       ("@reboot", f"@reboot {rs.REPO}/scripts/daily_pipeline.sh\n"),
+                       ("a day-of-month field", cron_for("0 10 1 * *")),
+                       ("a weekday name", cron_for("0 10 * * mon-fri")),
+                       ("every hour", cron_for("0 * * * *")),
+                       ("a good line next to a bad one", cron_for("0 10 * * *") + cron_for("*/10 * * * *"))):
+        slots, src = rs.schedule_slots(env={}, crontab_text=bad, root=rs.REPO)
+        rep = run(ld, root / "none.db", now=nowl, crontab_text=bad)
+        check(f"unparseable crontab line ({label}): schedule unknown, missed-run check skipped",
+              slots is None and src.startswith("unknown") and rep.missed == [] and rep.schedule_known is False, f"{slots} {src} {rep.missed}")
+    rep = run(ld, root / "none.db", now=nowl, crontab_text=f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n")
+    check("unknown schedule: the text view says nothing about it, --json does",
+          "missed" not in rs.render(rep) and "schedule unknown" not in rs.render(rep)
+          and rep.to_json()["missed_run_check"] == "skipped: schedule unknown", str(rep.to_json().get("missed_run_check")))
+    check("an unparseable line of ANOTHER checkout does not matter",
+          rs.schedule_slots(env={}, crontab_text="*/5 * * * * /other/scripts/daily_pipeline.sh\n", root=rs.REPO)[1] == "default")
+    rep = run(ld, root / "none.db", now=nowl, crontab_text=f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n", env={"JOBO_RUN_HOURS": "10,22"})
+    check("JOBO_RUN_HOURS still wins over an unparseable crontab", len(rep.missed) == 2 and rep.schedule_known)
+    rep = run(ld, root / "none.db", now=nowl, crontab_text=None)
+    check("crontab unreadable (None): schedule unknown, nothing flagged", rep.missed == [] and rep.schedule_known is False)
     late = tmpdir() / "logs"
     late.mkdir()
     for stamp in ("20261220_1000", "20261220_2200", "20261221_1115"):  # last one starts 75 min late
@@ -450,15 +519,33 @@ def section_selection() -> None:
         check("--run with an unknown id is an error", False)
     except rs.UnknownRun as exc:
         check("--run with an unknown id is an error naming the latest runs", RUN_B in str(exc), str(exc))
-    check("--run 2026 (ambiguous prefix) is not guessed", rs.resolve_run("2026", rs.list_runs(log_dir)) is None)
+    try:
+        rs.resolve_run("2026", rs.list_runs(log_dir))
+        amb = None
+    except rs.AmbiguousRun as exc:
+        amb = str(exc)
+    check("--run 2026 (a prefix matching two runs) is 'ambiguous' and lists them",
+          amb is not None and "ambiguous" in amb and RUN_A in amb and RUN_B in amb, str(amb))
+    try:
+        run(log_dir, db, run="202612")
+        check("ambiguous --run through status() is an error", False)
+    except rs.UnknownRun as exc:
+        check("ambiguous --run through status() is an error (a LookupError the CLI turns into one line)", "ambiguous" in str(exc))
     a = run(log_dir, db, run=RUN_A).runs[0]
     check("an older run shows its own verdict and collected count", a.overall == "OK" and a.collected == {"gmail_alerts": 2})
     rep = run(log_dir, db, last=2)
     check("--last 2: two runs, newest first", [r.run_id for r in rep.runs] == [RUN_B, RUN_A])
     lines = rs.render(rep, compact=True).splitlines()
     check("--last 2: one compact line per run", len(lines) == 2 and lines[0].startswith(RUN_B) and lines[1].startswith(RUN_A), str(lines))
-    check("compact line carries counts", "new 14" in lines[0] and "applied 1" in lines[0] and "needs-you 5" in lines[0]
-          and "problems 1" in lines[0] and "FAILED" in lines[0], lines[0])
+    check("compact line carries counts, result as a word", "new 14" in lines[0] and "applied 1" in lines[0]
+          and "needs-you 5" in lines[0] and "problems 1" in lines[0] and "had problems" in lines[0]
+          and "FAILED" not in lines[0], lines[0])
+    detail = rs.render(run(log_dir, db))
+    m_detail = re.search(r"(\d+) parked \(set aside.*?(\d+) may have been sent", detail)
+    m_line = re.search(r"parked (\d+)\s+failed \d+\s+may-have-been-sent (\d+)", lines[0])
+    check("--last counts parked and may-have-been-sent the same way as the detail view",
+          m_detail and m_line and m_detail.groups() == m_line.groups() == ("4", "1"),
+          f"{m_detail and m_detail.groups()} vs {m_line and m_line.groups()}")
     check("--last 99 is capped by what exists", len(run(log_dir, db, last=60).runs) == 2)
     rep = run(log_dir, db, last=2, now=datetime(2026, 12, 21, 23, 0))
     check("--last adds missed-run lines after the runs", rs.render(rep, compact=True).splitlines()[-1].startswith("! missed run"))
@@ -481,7 +568,7 @@ def section_empty() -> None:
     txt = rs.render(rep)
     check("missing DB: log-based summary plus one note", "Run 20261221_1000" in txt and "jobs database not found" in txt, txt)
     check("missing DB is not created (nor its folder)", not missing_db.exists() and not missing_db.parent.exists())
-    check("no verdict file: says so", "no verdict line was recorded" in txt and "Verdict: none" in txt)
+    check("no verdict file: says so", "no verdict line was recorded" in txt and "Result: finished (no verdict line was recorded)" in txt)
     # a database with no tables / an unmigrated jobs table: degrade, no traceback
     bare = root / "bare.db"
     sqlite3.connect(bare).close()
@@ -520,8 +607,13 @@ def section_cli() -> None:
               and sum(1 for ln in out_last.output.splitlines() if ln.startswith("2026")) == 2, out_last.output)
         out_js = runner.invoke(jobo_main.cli, ["status", "--json", "--log-dir", str(log_dir)], env=env)
         data = json.loads(out_js.output)
-        check("jobo status --json parses", data["runs"][0]["run_id"] == RUN_B and len(data["runs"][0]["needs_you"]) == 6
-              and data["missed_runs"] == [] or isinstance(data["missed_runs"], list))
+        check("jobo status --json: latest run and its needs-you list", data["runs"][0]["run_id"] == RUN_B
+              and len(data["runs"][0]["needs_you"]) == 6, str(data["runs"][0]["needs_you"])[:200])
+        check("jobo status --json: crontab unreadable -> missed-run check skipped, said so",
+              data["missed_runs"] == [] and data["missed_run_check"] == "skipped: schedule unknown", str(data.get("missed_run_check")))
+        amb = runner.invoke(jobo_main.cli, ["status", "--run", "202612", "--log-dir", str(log_dir)], env=env)
+        check("ambiguous --run: exit 1, says 'ambiguous' and lists the runs", amb.exit_code == 1 and "ambiguous" in amb.output
+              and RUN_A in amb.output and RUN_B in amb.output and "Traceback" not in amb.output, amb.output)
         bad = runner.invoke(jobo_main.cli, ["status", "--run", "19990101_0000", "--log-dir", str(log_dir)], env=env)
         check("unknown --run: exit 1 with a one-line error", bad.exit_code == 1 and "no run matching" in bad.output
               and "Traceback" not in bad.output)
@@ -535,15 +627,97 @@ def section_cli() -> None:
     check("status is registered next to the other commands", "status" in cmds and {"run-report", "funnel", "doctor"} <= cmds)
 
 
+class SpyLog:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+
+def spy(owner, name: str, log: SpyLog, label: str | None = None):
+    """Replace owner.name with a function that records the call and raises (restore with the returned fn)."""
+    orig = getattr(owner, name)
+
+    def boom(*a, **k):
+        log.calls.append(label or name)
+        raise RuntimeError(f"{label or name} must not be called by jobo status")
+
+    setattr(owner, name, boom)
+    return lambda: setattr(owner, name, orig)
+
+
+def cli_all(log_dir: Path, db: Path) -> list:
+    runner = CliRunner()
+    return [runner.invoke(jobo_main.cli, [*args, "--log-dir", str(log_dir)], env={"JOBO_DB_PATH": str(db)})
+            for args in (["status"], ["status", "--last", "2"], ["status", "--run", RUN_A], ["status", "--json"])]
+
+
 def section_readonly() -> None:
-    print("\n== read-only and local ==")
-    _root, log_dir, db = fixture()
+    """One layer per check, so removing any single layer fails a test of its own."""
+    print("\n== read-only and local (each layer on its own) ==")
+    root, log_dir, db = fixture()
     before = (sha(db), db.stat().st_mtime_ns)
     before_files = sorted(p.name for p in db.parent.iterdir())
-    con = sqlite3.connect(db)
-    ledger_before = con.execute("SELECT count(*) FROM failure_ledger_runs").fetchone()[0]
-    con.close()
+    orig_tab = rs.read_crontab_safely
+    rs.read_crontab_safely = lambda: ""
 
+    # layer 1: SQLite itself refuses writes (mode=ro)
+    session = rs.open_readonly_session(db)
+    assert session is not None
+    try:
+        session.execute(text("UPDATE jobs SET company_name = 'x'"))
+        session.commit()
+        wrote = True
+    except OperationalError:
+        wrote = False
+    for stmt in ("DELETE FROM jobs", "DROP TABLE jobs", "CREATE TABLE t (a INT)"):
+        try:
+            session.execute(text(stmt))
+            session.commit()
+            wrote = True
+        except OperationalError:
+            session.rollback()
+    engine = session.get_bind()
+    session.close()
+    engine.dispose()  # type: ignore[union-attr]
+    check("layer 1 (mode=ro): UPDATE, DELETE, DROP and CREATE are all refused by SQLite", not wrote and sha(db) == before[0])
+    check("layer 1: the connection URI says mode=ro", "mode=ro" in Path(rs.__file__).read_text())
+
+    # layer 2: no ledger writer is ever called (spies raise; a swallowed error would still be recorded)
+    log = SpyLog()
+    restores = [spy(rr, n, log, f"run_report.{n}") for n in ("build_report", "upsert_run", "ledger_set", "_recount")]
+    try:
+        outs = cli_all(log_dir, db)
+    finally:
+        for r in restores:
+            r()
+    check("layer 2: run_report.build_report / upsert_run / ledger_set are never called", log.calls == [], str(log.calls))
+    check("layer 2: the four command forms still work", all(o.exit_code == 0 for o in outs), repr([o.exception for o in outs]))
+
+    # layer 3: no init_db / migration / table creation
+    log = SpyLog()
+    restores = [spy(database, "init_db", log, "init_db"), spy(Base.metadata, "create_all", log, "create_all")]
+    try:
+        outs = cli_all(log_dir, db)
+        old = tmpdir() / "old-schema.db"
+        con = sqlite3.connect(old)
+        con.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, job_url TEXT, should_apply BOOLEAN, first_seen_at DATETIME)")
+        con.commit()
+        con.close()
+        old_hash = sha(old)
+        run(log_dir, old)
+    finally:
+        for r in restores:
+            r()
+    check("layer 3: init_db and create_all are never called", log.calls == [], str(log.calls))
+    check("layer 3: an old-schema database is left exactly as it was (no migration)", sha(old) == old_hash)
+
+    # layer 4: a missing database is never created
+    ghost = root / "ghost" / "jobs.db"
+    check("layer 4: open_readonly_session on a missing file is None, nothing created", rs.open_readonly_session(ghost) is None and not ghost.parent.exists())
+    rep = run(log_dir, ghost)
+    check("layer 4: status on a missing database says so and creates nothing", not ghost.parent.exists()
+          and any("not found" in n for n in rep.runs[0].notes))
+
+    # layer 5: no network
     calls: list[str] = []
 
     def blocked(name):
@@ -558,73 +732,241 @@ def section_readonly() -> None:
     saved = [(o, n, getattr(o, n)) for o, n, _ in patches]
     for o, n, f in patches:
         setattr(o, n, f)
-    orig = rs.read_crontab_safely
-    rs.read_crontab_safely = lambda: None
     try:
-        runner = CliRunner()
-        for args in (["status"], ["status", "--last", "2"], ["status", "--run", RUN_A], ["status", "--json"]):
-            out = runner.invoke(jobo_main.cli, [*args, "--log-dir", str(log_dir)], env={"JOBO_DB_PATH": str(db)})
-            check(f"jobo {' '.join(args)}: ok with the network blocked", out.exit_code == 0, repr(out.exception))
+        outs = cli_all(log_dir, db)
     finally:
-        rs.read_crontab_safely = orig
         for o, n, f in saved:
             setattr(o, n, f)
-    check("no network call was attempted", calls == [], str(calls))
+    check("layer 5: all four command forms work with the network blocked", all(o.exit_code == 0 for o in outs), repr([o.exception for o in outs]))
+    check("layer 5: no network call was attempted", calls == [], str(calls))
+    src = Path(rs.__file__).read_text()
+    check("layer 5: the module imports nothing that can reach the network or run a program",
+          not re.search(r"^\s*(?:import|from)\s+(?:urllib\.request|requests|httpx|http\.client|smtplib|socket|subprocess|googleapiclient)\b", src, re.M))
+
+    # outcome: nothing on disk changed
     check("database file byte-identical afterwards", sha(db) == before[0])
     check("database mtime unchanged", db.stat().st_mtime_ns == before[1])
     check("no journal / new file next to the database", sorted(p.name for p in db.parent.iterdir()) == before_files)
     con = sqlite3.connect(db)
-    ledger_after = con.execute("SELECT count(*) FROM failure_ledger_runs").fetchone()[0]
-    ledger_entries = con.execute("SELECT count(*) FROM failure_ledger").fetchone()[0]
+    ledger = [con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("failure_ledger_runs", "failure_ledger")]
     con.close()
-    check("failure ledger not touched (run-report would have filled it)", ledger_before == ledger_after == 0 and ledger_entries == 0)
-    session = rs.open_readonly_session(db)
+    check("failure ledger tables still empty (run-report would have filled them)", ledger == [0, 0], str(ledger))
+    check("the log files are not modified", (log_dir / f"run_{RUN_B}.log").read_text() == log_b())
+    rs.read_crontab_safely = orig_tab
+
+
+def section_harness_compat() -> None:
+    """scripts/run_isolated_regressions.py opens disk databases through an authorizer that allows
+    reads and table_info-style PRAGMAs but denies any PRAGMA that sets a value. status must work under it."""
+    print("\n== compatible with the isolated harness's SQLite authorizer ==")
+    _root, log_dir, db = fixture()
+    violations: list[str] = []
+    real_connect = sqlite3.connect
+    allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+               sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT, sqlite3.SQLITE_RECURSIVE}
+
+    def harness_connect(database_arg, *args, **kwargs):  # same rules as run_isolated_regressions.py
+        conn = real_connect(database_arg, *args, **kwargs)
+
+        def authorize(action, first, second, dbname, trigger):
+            if action in allowed:
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_PRAGMA and (
+                second is None or first in {"table_info", "table_xinfo", "index_info", "index_list", "foreign_key_list"}
+            ):
+                return sqlite3.SQLITE_OK
+            violations.append(f"{action} {first} {second}")
+            return sqlite3.SQLITE_DENY
+
+        conn.set_authorizer(authorize)
+        return conn
+
+    sqlite3.connect = harness_connect
     try:
-        session.execute(text("UPDATE jobs SET company_name = 'x'"))
-        session.commit()
-        wrote = True
-    except OperationalError:
-        wrote = False
-    session.close()
-    session.get_bind().dispose()
-    check("the session itself refuses writes", not wrote and sha(db) == before[0])
-    check("the log files are not modified either", (log_dir / f"run_{RUN_B}.log").read_text() == log_b())
-    src = Path(rs.__file__).read_text()
-    check("module imports nothing that can reach the network or run a program",
-          not re.search(r"^\s*(?:import|from)\s+(?:urllib\.request|requests|httpx|http\.client|smtplib|socket|subprocess|googleapiclient)\b", src, re.M))
-    check("module never calls the ledger writers", not re.search(r"upsert_run|ledger_set|init_db|create_all|\.commit\(|build_report", src))
-    # the read-only helper never creates a missing database
-    ghost = _root / "ghost" / "jobs.db"
-    check("open_readonly_session on a missing file is None, nothing created", rs.open_readonly_session(ghost) is None and not ghost.parent.exists())
+        rep = run(log_dir, db)
+    finally:
+        sqlite3.connect = real_connect
+    st = rep.runs[0]
+    check("status runs under the harness authorizer with no refused operation", violations == [], str(violations))
+    check("...and still produced the database-backed sections", st.needs_you and st.replies is not None
+          and not any("could not be read" in n for n in st.notes), str(st.notes))
+    # the harness rule really bites: a PRAGMA with a value is refused (so re-adding query_only would fail)
+    sqlite3.connect = harness_connect
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            bit = False
+        except sqlite3.DatabaseError:
+            bit = True
+        conn.close()
+    finally:
+        sqlite3.connect = real_connect
+    check("(the authorizer copy refuses `PRAGMA query_only = ON`, as the real harness does)", bit)
+    check("the module sets no PRAGMA", "PRAGMA" not in "\n".join(
+        ln for ln in Path(rs.__file__).read_text().splitlines() if not ln.lstrip().startswith(("#", '"""'))
+        and "PRAGMA" in ln and "query_only" in ln))
+
+
+def section_timezone() -> None:
+    print("\n== time zones: UTC-stored columns vs local-time logs ==")
+    original = (os.environ.get("TZ"), LOCAL_OFFSET)
+    try:
+        for name, h, m in (("Asia/Kolkata", 5, 30), ("America/New_York", -5, 0), ("Pacific/Auckland", 13, 0)):
+            set_tz(name, h, m)
+            _root, log_dir, db = fixture()
+            rep = run(log_dir, db)
+            st = rep.runs[0]
+            check(f"{name}: good fits = the 9 jobs first seen in the run (stored UTC), not the one at 10:05 UTC",
+                  st.triage and st.triage["good_fits"] == 9, str(st.triage))
+            check(f"{name}: previous-run reply window converted too", (st.replies or {}).get("rejected") == 1
+                  and (st.replies or {}).get("offer") == ["Hooli"], str(st.replies))
+            check(f"{name}: older run does not count the later jobs", (run(log_dir, db, run=RUN_A).runs[0].triage or {}).get("good_fits", 0) in (0, None))
+        # explicit edge: a job first seen 1 minute before the run's first log line, in UTC terms
+        set_tz("Asia/Kolkata", 5, 30)
+        _root, log_dir, db = fixture()
+        engine = create_engine(f"sqlite:///{db}")
+        with Session(engine) as s2:
+            s2.add_all([job(320, "Edge Early", None, first_seen=utc_of(datetime(2026, 12, 21, 9, 59))),
+                        job(321, "Edge In", None, first_seen=utc_of(datetime(2026, 12, 21, 10, 0, 30)))])
+            s2.commit()
+        engine.dispose()
+        fits = run(log_dir, db).runs[0].triage["good_fits"]
+        check("window edges: 09:59 local is out, 10:00:30 local is in (9 + 1)", fits == 10, str(fits))
+        # the converter itself, against an explicit offset
+        check("_utc_naive agrees with the explicit offset", rs._utc_naive(datetime(2026, 12, 21, 10, 0)) == datetime(2026, 12, 21, 4, 30))
+    finally:
+        if original[0] is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original[0]
+        time.tzset()
+        globals()["LOCAL_OFFSET"] = original[1]
+    set_tz("Asia/Kolkata", 5, 30)
+
+
+def section_overlap() -> None:
+    print("\n== a SKIPPED_OVERLAP run names the run it gave way to ==")
+    root = tmpdir()
+    ld = root / "logs"
+    ld.mkdir()
+    holder = ld / "run_20261221_0600.log"
+    holder.write_text(f"{ts(datetime(2026, 12, 21, 6, 0, 1))} === apply starting ===\n[301] Applying (attempt 1/3)\n")
+    stub = ld / "run_20261221_1000.log"
+    stub.write_text(f"{ts(datetime(2026, 12, 21, 10, 0, 1))} Another pipeline instance is already running (pid 4242 holds /tmp/x). Skipping this slot.\n")
+    (ld / "pipeline_verdicts.jsonl").write_text(json.dumps({
+        "ts": "2026-12-21T04:30:00Z", "overall": "SKIPPED_OVERLAP", "stages": [], "log": str(stub)}) + "\n")
+    set_mtime(stub, datetime(2026, 12, 21, 10, 0, 2))
+    set_mtime(holder, NOW - timedelta(minutes=300))
+    rep = run(ld, root / "none.db")
+    st = rep.runs[0]
+    txt = rs.render(rep)
+    check("latest is the stub, with its own verdict", st.run_id == "20261221_1000" and st.overall == "SKIPPED_OVERLAP")
+    check("it names the unfinished run it skipped for", st.skipped_for and st.skipped_for["run_id"] == "20261221_0600"
+          and st.skipped_for["state"] == "stuck", str(st.skipped_for))
+    check("default view: 'skipped because run ... had not finished' and its stuck warning",
+          "skipped because run 20261221_0600" in txt and "20261221_0600: run looks stuck" in txt, txt)
+    check("JSON carries it", rep.to_json()["runs"][0]["skipped_for"]["run_id"] == "20261221_0600")
+    set_mtime(holder, NOW - timedelta(minutes=20))
+    rep = run(ld, root / "none.db")
+    txt = rs.render(rep)
+    check("a holder that is still running: named, no stuck warning", rep.runs[0].skipped_for["state"] == "running"
+          and "skipped because run 20261221_0600" in txt and "still running" in txt and "looks stuck" not in txt, txt)
+    holder.write_text(holder.read_text() + f"{ts(datetime(2026, 12, 21, 9, 0, 0))} === run complete, failed=0 ===\n")
+    rep = run(ld, root / "none.db")
+    check("a holder that has finished since: no skipped_for, a note instead", rep.runs[0].skipped_for is None
+          and any("finished since" in n for n in rep.runs[0].notes))
+    holder.write_text(f"{ts(datetime(2026, 12, 21, 6, 0, 1))} === apply starting ===\n")
+    set_mtime(holder, NOW - timedelta(minutes=300))
+    check("--run on the stub does not go looking", run(ld, root / "none.db", run="20261221_1000").runs[0].skipped_for is None)
+    check("--last does not either (one line per run)", all(r.skipped_for is None for r in run(ld, root / "none.db", last=2).runs))
+
+
+def section_robustness() -> None:
+    print("\n== junk in pipeline_verdicts.jsonl, crontab timeout ==")
+    _root, log_dir, db = fixture()
+    vf = log_dir / "pipeline_verdicts.jsonl"
+    good = vf.read_text()
+    vf.write_text("null\n[1, 2]\n5\n\"text\"\ntrue\n{not json\n\n" + good + "null\n")
+    check("find_verdict skips non-object lines and still finds the run's verdict",
+          (rr.find_verdict(log_dir / f"run_{RUN_B}.log", vf) or {}).get("overall") == "FAILED")
+    check("find_verdict: only junk -> None, no crash", (vf.write_text("null\n[]\n7\n") or True)
+          and rr.find_verdict(log_dir / f"run_{RUN_B}.log", vf) is None)
+    vf.write_text("null\n[1]\n42\n" + good)
+    rep = run(log_dir, db, now=datetime(2026, 12, 21, 23, 0))
+    check("status survives non-object verdict lines (latest run, missed-run scan)", rep.runs[0].overall == "FAILED"
+          and len(rep.missed) == 1, str(rep.missed))
+    check("_verdict_starts skips them", len(rs._verdict_starts(vf)) == 2)
+
+    # crontab -l: bounded, and a timeout means 'schedule unknown'
+    seen: dict = {}
+    real_run, real_which = doctor.subprocess.run, doctor.shutil.which
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["timeout"] = cmd, kw.get("timeout", "absent")
+        raise doctor.subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+    doctor.subprocess.run = fake_run
+    doctor.shutil.which = lambda name: "/usr/bin/crontab"
+    try:
+        got = rs.read_crontab_safely()
+        rep = rs.status(log_dir=log_dir, db_path=db, now=datetime(2026, 12, 21, 23, 0), crontab_text=rs.read_crontab_safely())
+        seen_status = dict(seen)
+        try:
+            doctor.read_crontab()
+        except doctor.subprocess.TimeoutExpired:
+            pass
+    finally:
+        doctor.subprocess.run, doctor.shutil.which = real_run, real_which
+    check("crontab -l is run read-only with a 5 second timeout", seen_status["cmd"] == ["crontab", "-l"] and seen_status["timeout"] == 5, str(seen_status))
+    check("a crontab timeout gives None, not an exception", got is None)
+    check("a crontab timeout: schedule unknown, missed-run check skipped", rep.schedule_known is False and rep.missed == [])
+    check("the doctor's own call is unchanged (no timeout)", seen["timeout"] is None, str(seen))
+
+    def fake_oserror(cmd, **kw):
+        raise PermissionError("no crontab for you")
+
+    doctor.subprocess.run, doctor.shutil.which = fake_oserror, lambda name: "/usr/bin/crontab"
+    try:
+        got = rs.read_crontab_safely()
+    finally:
+        doctor.subprocess.run, doctor.shutil.which = real_run, real_which
+    check("an OS error reading the crontab gives None too", got is None)
 
 
 def section_watchdog_gone() -> None:
     print("\n== the Telegram watchdog is gone ==")
     check("scripts/run_watchdog.py is deleted", not (REPO / "scripts" / "run_watchdog.py").exists())
-    skip_dirs = {".git", ".venv", "personal", "data", "node_modules", "__pycache__", ".privacy", ".ruff_cache", ".pytest_cache"}
+    # Skipped: only the top-level .git, .venv, personal/ (a separate private repo) and data/ (runtime
+    # output, git-ignored). Nested folders of those names, and everything else, are scanned.
+    skip_top = {".git", ".venv", "personal", "data"}
+    skip_anywhere = {"__pycache__", ".ruff_cache", ".pytest_cache"}
     me = Path(__file__).resolve()
-    pattern = re.compile(r"telegram|watchdog|api\.telegram|TELEGRAM_", re.I)
+    pattern = re.compile(rb"telegram|watchdog|api\.telegram|TELEGRAM_", re.I)
     hits: list[str] = []
+    scanned = 0
     for dirpath, dirnames, filenames in os.walk(REPO):
-        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        here = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in skip_anywhere and not (here == REPO and d in skip_top)]
         for fn in filenames:
-            if fn.startswith(".env") and fn != ".env.example":
-                continue  # a local secrets file is never read
-            p = Path(dirpath) / fn
-            if p.resolve() == me or p.stat().st_size > 2_000_000:
-                continue
+            p = here / fn
+            if p.resolve() == me or (fn.startswith(".env") and fn != ".env.example"):
+                continue  # this file talks about them; a local secrets file is never read
             try:
-                body = p.read_text(errors="ignore")
+                body = p.read_bytes()
             except OSError:
                 continue
+            scanned += 1
             if pattern.search(body):
                 hits.append(str(p.relative_to(REPO)))
-    check("no file outside personal/ mentions telegram or a watchdog", not hits, ", ".join(hits))
+    check("the scan really walked the repo (more than 200 files)", scanned > 200, str(scanned))
+    check("no file outside the top-level personal/ mentions telegram or a watchdog", not hits, ", ".join(hits))
     check("no cron line or wizard step installs anything but daily_pipeline.sh",
           all("daily_pipeline.sh" in line for line in __import__("jobo_setup.wizard", fromlist=["x"]).cron_lines(REPO)))
 
 
 def main() -> int:
+    set_tz("Asia/Kolkata", 5, 30)
     if "--sample" in sys.argv:
         _root, log_dir, db = fixture()
         print(rs.render(run(log_dir, db)))
@@ -633,16 +975,12 @@ def main() -> int:
         cleanup()
         return 0
     try:
-        section_latest()
-        section_replies()
-        section_needs_you()
-        section_problems()
-        section_missed()
-        section_selection()
-        section_empty()
-        section_cli()
-        section_readonly()
-        section_watchdog_gone()
+        for fn in (section_latest, section_replies, section_needs_you, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone):
+            try:
+                fn()
+            except Exception as exc:  # a crash is a failure, not an early exit
+                import traceback
+                check(f"{fn.__name__} ran to the end", False, "".join(traceback.format_exception_only(type(exc), exc)).strip()[:200])
     finally:
         cleanup()
     passed = sum(1 for _, ok, _ in results if ok)

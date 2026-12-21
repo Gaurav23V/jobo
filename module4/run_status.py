@@ -4,28 +4,32 @@ This replaces the old automatic run summary (that script is deleted): nothing
 is sent anywhere any more. You ask, you get the answer.
 
 Strictly read-only and local:
-  * the jobs database is opened read-only (SQLite `mode=ro` plus `query_only`), is
-    never created when missing, and no migration runs. `jobo run-report` upserts
-    failure-ledger rows; this module only uses its pure helpers (find_verdict,
-    jobs_from_log, claude_auth_cause, signature_for, suggested_bucket);
+  * the jobs database is opened read-only (SQLite `mode=ro`), is never created when
+    missing, and no migration runs. `jobo run-report` upserts failure-ledger rows; this
+    module only uses its pure helpers (find_verdict, jobs_from_log, claude_auth_cause,
+    signature_for, suggested_bucket);
   * the only other inputs are data/logs/run_<STAMP>.log, data/logs/pipeline_verdicts.jsonl
-    and, to learn the schedule, `crontab -l` (read-only, replaceable in tests);
+    and, to learn the schedule, `crontab -l` (read-only, 5 second limit, replaceable in tests);
   * no network, no Gmail, no chat message, no webhook.
 
 What it reuses instead of re-deriving: the verdict line scripts/daily_pipeline.sh writes
-per run (per-stage verdicts), the counter lines each stage prints into the log, the
-funnel's run window and prefilter counts (module4/funnel.py), run-report's
-"needs a person" bucket (needs_g) and Claude-auth detection, the park prefixes the apply
-stage writes into module4_last_status, and the reply tables of module5.
+per run (per-stage verdicts), the counter lines each stage prints into the log (collected,
+enriched, prefilter drops and reasons, triage and apply counts), the funnel's run window
+and should_apply count (module4/funnel.py compute_funnel), run-report's "needs a person"
+bucket (needs_g) and Claude-auth detection, the park prefixes the apply stage writes into
+module4_last_status, and the reply tables of module5.
 
-Times: run logs and jobs are naive local time; job_replies is naive UTC (module5), so the
-reply window is converted before it is compared. "Replies since the previous run" are the
+Times: run logs are naive LOCAL time. jobs.first_seen_at (what the funnel window filters on)
+and job_replies.recorded_at are naive UTC, so the log's window is converted to UTC before
+it is compared with them. Nothing here filters on the columns stored in local time
+(module4_submitted_at, module4_closed_at). "Replies since the previous run" are the
 replies recorded after the previous run ended (its own reply stage has run by then) and,
 for an older run, up to the moment that run ended.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -51,9 +55,14 @@ STUCK_MINUTES = 240
 STUCK_ENV = "JOBO_STATUS_STUCK_MINUTES"
 
 # Scheduled run times (local). JOBO_RUN_HOURS="10,22" or "10:00,22:30" wins, then the
-# daily_pipeline.sh lines of `crontab -l` (the setup wizard installs 0 10 and 0 22),
-# then this default.
-DEFAULT_SLOTS: tuple[tuple[int, int], ...] = ((10, 0), (22, 0))
+# daily_pipeline.sh lines of `crontab -l` for this checkout (the setup wizard installs
+# 0 10 and 0 22), then, when the crontab has no such line, this default. If the crontab
+# cannot be read, or a daily_pipeline.sh line is not a simple one, the schedule is
+# unknown and the missed-run check is skipped rather than guessed.
+# A slot is (hour, minute, weekdays) with Python weekdays (Mon=0), None = every day.
+Slot = tuple[int, int, "frozenset[int] | None"]
+DEFAULT_SLOTS: tuple[Slot, ...] = ((10, 0, None), (22, 0, None))
+CRONTAB_TIMEOUT_SEC = 5
 SCHEDULE_ENV = "JOBO_RUN_HOURS"
 # A slot counts as missed when no run STARTED in [slot - EARLY, slot + LATE] and the
 # slot is at least WAIT old, within the last LOOKBACK hours and not before the oldest
@@ -76,6 +85,28 @@ OVERALL_WORDS = {
     "SKIPPED_OVERLAP": "skipped: the previous run was still going",
     "FAILED_GMAIL_AUTH": "stopped: Gmail sign-in expired",
     "FAILED_CLAUDE_AUTH": "stopped: Claude sign-in expired",
+}
+# One word for the compact --last line.
+SHORT_OVERALL = {
+    "OK": "ok",
+    "FAILED": "had problems",
+    "SKIPPED_BUDGET": "skipped",
+    "SKIPPED_OVERLAP": "skipped",
+    "STOPPED_BUDGET": "stopped",
+    "FAILED_GMAIL_AUTH": "sign-in failed",
+    "FAILED_CLAUDE_AUTH": "sign-in failed",
+}
+# Prefilter drop reasons (policy/job_filters.py) in plain words; others: underscores -> spaces.
+REASON_WORDS = {
+    "internship": "internships",
+    "qa_testing": "QA/testing roles",
+    "non_tech": "non-tech roles",
+    "too_senior": "too senior",
+    "low_pay": "low pay",
+}
+SKIP_WORDS = {
+    "SKIPPED_BUDGET": "usage limit reached",
+    "SKIPPED_OVERLAP": "the previous run was still going",
 }
 STAGE_NAMES = {
     "collector": "Gmail collector",
@@ -114,6 +145,7 @@ NEEDS_G_WORDS = {
     "field:no_true_option": "a required answer is missing from the site's own list",
     "captcha:wall_parked": "a captcha wall that cannot be passed automatically",
 }
+NEEDS_G_FALLBACK = "only a person can clear this (the run log has the details)"
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _COUNTER_RE = re.compile(r"^ {0,2}([A-Za-z][A-Za-z0-9 ()/'-]*?):\s+(\d+)\b")
@@ -159,6 +191,7 @@ class RunStatus:
     needs_you: list[dict] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    skipped_for: dict | None = None  # the unfinished run a SKIPPED_OVERLAP stub gave way to
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -201,8 +234,18 @@ def list_runs(log_dir: Path) -> list[RunLog]:
     return runs
 
 
+class UnknownRun(LookupError):
+    pass
+
+
+class AmbiguousRun(UnknownRun):
+    pass
+
+
 def resolve_run(arg: str, runs: list[RunLog]) -> RunLog | None:
-    """A run by stamp (20261221_1000), file name or path; a unique stamp prefix also works."""
+    """A run by stamp (20261221_1000), file name or path; a unique stamp prefix also works.
+
+    None when nothing matches; AmbiguousRun (naming the matches) when a prefix matches several."""
     name = Path(arg.strip()).name
     stamp = name[4:] if name.startswith("run_") else name
     stamp = stamp[:-4] if stamp.endswith(".log") else stamp
@@ -210,7 +253,13 @@ def resolve_run(arg: str, runs: list[RunLog]) -> RunLog | None:
         if r.stamp == stamp:
             return r
     hits = [r for r in runs if stamp and r.stamp.startswith(stamp)]
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) > 1:
+        shown = ", ".join(r.stamp for r in hits[-6:])
+        raise AmbiguousRun(
+            f"{arg!r} is ambiguous: it matches {len(hits)} runs ({'... ' if len(hits) > 6 else ''}{shown}). "
+            "Give more of the stamp."
+        )
+    return hits[0] if hits else None
 
 
 def _verdict_starts(verdicts_path: Path) -> list[datetime]:
@@ -218,13 +267,13 @@ def _verdict_starts(verdicts_path: Path) -> list[datetime]:
     out: list[datetime] = []
     if not verdicts_path.is_file():
         return out
-    import json
-
     with verdicts_path.open(errors="replace") as f:
         for line in f:
             try:
                 rec = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(rec, dict):
                 continue
             m = RUN_LOG_RE.match(Path(str(rec.get("log") or "")).name)
             if m:
@@ -301,9 +350,8 @@ def open_readonly_session(db_path: Path) -> Session | None:
     uri = f"file:{quote(str(db_path))}?mode=ro"
 
     def connect() -> sqlite3.Connection:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-        conn.execute("PRAGMA query_only = ON")
-        return conn
+        # mode=ro is what makes writes impossible (SQLite refuses them at the file level).
+        return sqlite3.connect(uri, uri=True, timeout=5)
 
     engine = create_engine("sqlite://", creator=connect)
     return Session(engine)
@@ -435,7 +483,7 @@ def needs_you_rows(
                 continue
             out.append({
                 "job_id": r.id, "company": r.company_name, "title": r.job_title, "kind": sig,
-                "reason": NEEDS_G_WORDS.get(sig, f"only a person can clear this ({sig})"),
+                "reason": NEEDS_G_WORDS.get(sig, NEEDS_G_FALLBACK),
                 "link": r.job_url, "this_run": True, "_order": len(order),
             })
     out.sort(key=lambda d: (d["_order"], not d["this_run"], d["job_id"]))
@@ -460,57 +508,88 @@ def _parse_slot_list(raw: str) -> list[tuple[int, int]]:
     return sorted(out)
 
 
-def _cron_slots(tab: str, root: Path | None) -> list[tuple[int, int]]:
-    """(hour, minute) of simple daily daily_pipeline.sh lines; anything fancier is ignored."""
-    out: list[tuple[int, int]] = []
+def _cron_field(text: str, lo: int, hi: int) -> set[int] | None:
+    """Numbers of a simple cron field (5, 1,3 or 1-5, and lists of those); None for anything
+    else (`*`, steps such as */5, names)."""
+    out: set[int] = set()
+    for part in text.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            return None
+        first = int(m.group(1))
+        last = int(m.group(2)) if m.group(2) else first
+        if first < lo or last > hi or first > last:
+            return None
+        out.update(range(first, last + 1))
+    return out
+
+
+def _cron_slots(tab: str, root: Path | None) -> list[Slot] | None:
+    """Slots of this checkout's daily_pipeline.sh lines: [] when there is none, None when a
+    line is not a simple "minute hour * * weekday command" one (then the schedule is unknown)."""
+    out: list[Slot] = []
     for line in tab.splitlines():
         s = line.strip()
-        if s.startswith("#") or "scripts/daily_pipeline.sh" not in s:
+        if not s or s.startswith("#") or "scripts/daily_pipeline.sh" not in s:
             continue
         if root is not None and str(root) not in s:
             continue
         parts = s.split(None, 5)
-        if len(parts) < 6 or parts[2:5] != ["*", "*", "*"]:
-            continue
-        mins, hours = parts[0], parts[1]
-        if not (re.fullmatch(r"\d+(,\d+)*", mins) and re.fullmatch(r"\d+(,\d+)*", hours)):
-            continue
-        for h in hours.split(","):
-            for mi in mins.split(","):
-                if int(h) <= 23 and int(mi) <= 59 and (int(h), int(mi)) not in out:
-                    out.append((int(h), int(mi)))
-    return sorted(out)
+        if len(parts) < 6 or parts[2] != "*" or parts[3] != "*":
+            return None
+        minutes, hours = _cron_field(parts[0], 0, 59), _cron_field(parts[1], 0, 23)
+        if minutes is None or hours is None:
+            return None
+        days: frozenset[int] | None = None
+        if parts[4] != "*":
+            raw = _cron_field(parts[4], 0, 7)  # cron: 0 and 7 are Sunday
+            if raw is None:
+                return None
+            days = frozenset((d + 6) % 7 for d in raw)  # -> Python weekday, Mon=0
+        for h in sorted(hours):
+            for mi in sorted(minutes):
+                if (h, mi, days) not in out:
+                    out.append((h, mi, days))
+    return sorted(out, key=lambda t: (t[0], t[1], sorted(t[2] or ())))
+
+
+_UNREAD = object()
 
 
 def schedule_slots(
-    *, env: dict | None = None, crontab_text: str | None = None, root: Path | None = None
-) -> tuple[list[tuple[int, int]], str]:
-    """(local daily run times, where they came from)."""
+    *, env: dict | None = None, crontab_text: str | None | object = _UNREAD, root: Path | None = None
+) -> tuple[list[Slot] | None, str]:
+    """(scheduled run times, where they came from); slots None = schedule unknown.
+
+    crontab_text: None means `crontab -l` could not be read."""
     raw = ((os.environ if env is None else env).get(SCHEDULE_ENV) or "").strip()
     if raw:
         slots = _parse_slot_list(raw)
         if slots:
-            return slots, SCHEDULE_ENV
-    if crontab_text:
-        slots = _cron_slots(crontab_text, root)
-        if slots:
-            return slots, "crontab"
+            return [(h, m, None) for h, m in slots], SCHEDULE_ENV
+    if crontab_text is _UNREAD or crontab_text is None:
+        return None, "unknown (crontab could not be read)"
+    cron = _cron_slots(str(crontab_text), root)
+    if cron is None:
+        return None, "unknown (a daily_pipeline.sh crontab line is not a simple schedule)"
+    if cron:
+        return cron, "crontab"
     return list(DEFAULT_SLOTS), "default"
 
 
 def read_crontab_safely() -> str | None:
-    """`crontab -l` (read-only), None when it cannot be read."""
+    """`crontab -l` (read-only, CRONTAB_TIMEOUT_SEC), None when it cannot be read in time."""
     try:
         from jobo_setup.doctor import read_crontab
 
-        return read_crontab()
-    except Exception:
+        return read_crontab(timeout=CRONTAB_TIMEOUT_SEC)
+    except Exception:  # timeout, no permission, missing binary: the schedule is just unknown
         return None
 
 
 def missed_slots(
     run_starts: list[datetime],
-    slots: list[tuple[int, int]],
+    slots: list[Slot],
     now: datetime,
 ) -> list[datetime]:
     """Scheduled slots in the last MISSED_LOOKBACK_HOURS that no run started near."""
@@ -522,8 +601,10 @@ def missed_slots(
     day0 = (now - timedelta(hours=MISSED_LOOKBACK_HOURS)).replace(hour=0, minute=0, second=0, microsecond=0)
     for d in range((now.date() - day0.date()).days + 1):
         base = day0 + timedelta(days=d)
-        for h, m in slots:
+        for h, m, days in slots:
             slot = base.replace(hour=h, minute=m)
+            if days is not None and slot.weekday() not in days:
+                continue
             if slot < horizon or slot < earliest or slot > now - timedelta(minutes=SLOT_WAIT_MIN):
                 continue
             lo, hi = slot - timedelta(minutes=SLOT_EARLY_MIN), slot + timedelta(minutes=SLOT_LATE_MIN)
@@ -532,21 +613,26 @@ def missed_slots(
     return sorted(missed)
 
 
+SOURCE_WORDS = {SCHEDULE_ENV: SCHEDULE_ENV, "crontab": "your crontab", "default": "the default 10:00 and 22:00"}
+
+
 def missed_run_problems(
     runs: list[RunLog], verdicts_path: Path, now: datetime, *,
-    slots: tuple[list[tuple[int, int]], str] | None = None,
+    slots: tuple[list[Slot] | None, str] | None = None,
 ) -> list[str]:
-    starts = [r.start for r in runs] + _verdict_starts(verdicts_path)
+    """One line per missed slot; none when the schedule is unknown (nothing is guessed)."""
     if slots is None:
         slots = schedule_slots(crontab_text=read_crontab_safely(), root=REPO)
     found, source = slots
-    out = []
-    for slot in missed_slots(starts, found, now):
-        out.append(
-            f"missed run: nothing started for the {slot:%H:%M} slot on {slot:%a %d %b} "
-            f"(schedule from {source}). Is the machine on and cron installed? `jobo doctor` checks cron."
-        )
-    return out
+    if found is None:
+        return []
+    starts = [r.start for r in runs] + _verdict_starts(verdicts_path)
+    return [
+        f"missed run: nothing started for the {slot:%H:%M} slot on {slot:%a %d %b} "
+        f"(slot from {SOURCE_WORDS.get(source, source)}). Is the machine on and cron installed? "
+        "`jobo doctor` checks cron."
+        for slot in missed_slots(starts, found, now)
+    ]
 
 
 # ------------------------------------------------------------------ build
@@ -596,7 +682,7 @@ def build_status(
     state = "finished" if finished else ("stuck" if age_min > stuck_minutes else "running")
 
     if overall:
-        overall_text = OVERALL_WORDS.get(overall, overall)
+        overall_text = OVERALL_WORDS.get(overall, str(overall).replace("_", " ").lower())
     elif state == "finished":
         overall_text = "finished (no verdict line was recorded)"
     elif state == "stuck":
@@ -655,7 +741,10 @@ def build_status(
         st.notes.append("jobs database not found: good-fit counts, replies and the needs-you list are unavailable")
     else:
         try:
-            fun = compute_funnel(session, since=start, until=end + timedelta(seconds=1))
+            # jobs.first_seen_at is naive UTC; the log's window is naive local time.
+            fun = compute_funnel(
+                session, since=_utc_naive(start), until=_utc_naive(end + timedelta(seconds=1))
+            )
             if st.triage is not None:
                 st.triage["good_fits"] = fun.should_apply_total
             elif fun.should_apply_total:
@@ -675,27 +764,34 @@ def build_status(
             if rep is not None:
                 rep["since"] = prev.stamp if prev else None
             st.replies = rep
-        except SQLAlchemyError as exc:
-            st.notes.append(f"jobs database could not be read ({type(exc).__name__}): some sections are missing")
+        except SQLAlchemyError:
+            st.notes.append(
+                "jobs database could not be read (damaged, or from an old version?): "
+                "some sections are missing"
+            )
 
     # --- problems
-    for s in st.stages:
-        v = str(s.get("verdict"))
-        name = STAGE_NAMES.get(str(s.get("stage")), str(s.get("stage")))
+    for stg in st.stages:
+        v = str(stg.get("verdict"))
+        name = STAGE_NAMES.get(str(stg.get("stage")), str(stg.get("stage")))
         if v in QUIET_VERDICTS:
             continue
-        if v == "FAILED_CLAUDE_AUTH" or (s.get("stage") == "claude_auth" and v == "FAILED"):
+        if v in ("FAILED_CLAUDE_AUTH", "FAILED_GMAIL_AUTH") or (stg.get("stage") == "claude_auth" and v == "FAILED"):
             continue  # reported once below with the fix
         if v == "DEGRADED":
-            st.problems.append(f"{name}: finished but went badly (see the HEALTH lines in the log)")
+            st.problems.append(f"{name}: finished, but with trouble (the run log has the details)")
         elif v.startswith("SKIPPED"):
-            st.problems.append(f"{name}: skipped ({v.removeprefix('SKIPPED_').replace('_', ' ').lower()})")
+            why = SKIP_WORDS.get(v) or v.removeprefix("SKIPPED_").replace("_", " ").lower()
+            st.problems.append(f"{name}: skipped ({why})")
+        elif v == "FAILED":
+            st.problems.append(f"{name}: failed")
         else:
             st.problems.append(f"{name}: {v.replace('_', ' ').lower()}")
     if not st.stages:  # no verdict line: fall back on the log's own markers
         for name, info in facts.stages.items():
             if info["status"] in ("failed", "degraded"):
-                st.problems.append(f"{STAGE_NAMES.get(name, name)}: {info['status']} (see the run log)")
+                what = "finished, but with trouble" if info["status"] == "degraded" else "failed"
+                st.problems.append(f"{STAGE_NAMES.get(name, name)}: {what} (see the run log)")
     if overall in ("SKIPPED_BUDGET", "STOPPED_BUDGET", "SKIPPED_OVERLAP"):
         st.problems.append(OVERALL_WORDS[overall])
     if overall == "FAILED_GMAIL_AUTH" or facts.gmail_auth:
@@ -742,7 +838,7 @@ ASIDE_WORDS = {
     "needs_google_signin": "Google sign-in needed",
     "captcha_wall": "captcha wall",
     "email_draft": "email draft",
-    "app_cap": "site application cap",
+    "app_cap": "waiting out a site's application cap",
 }
 
 
@@ -752,6 +848,7 @@ def _aside_text(aside: dict[str, int]) -> str:
 
 def _set_aside(a: dict) -> tuple[dict[str, int], int]:
     """(parked jobs by reason without the may-have-been-sent ones, how many of those).
+    Both views (the detail text and the --last line) count them this way.
 
     The rows know every park kind; a log with no database falls back on its counters."""
     aside = {k: n for k, n in a["set_aside"].items() if k != "may_have_been_sent"}
@@ -769,8 +866,8 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
     elif st.state == "running":
         head += "still running"
     else:
-        head += "STUCK"
-    lines = [head + f". Verdict: {st.overall or 'none'} - {st.overall_text}.", ""]
+        head += "looks stuck"
+    lines = [head + f". Result: {st.overall_text}.", ""]
 
     what: list[str] = []
     if st.collected:
@@ -782,7 +879,7 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
         what.append(f"Enriched: {e['succeeded']} of {e['attempted']} read" + (f", {e['failed']} failed" if e["failed"] else ""))
     if st.prefilter:
         p = st.prefilter
-        why = "; ".join(f"{k} {v}" for k, v in p["reasons"].items())
+        why = "; ".join(f"{REASON_WORDS.get(k, k.replace('_', ' '))} {v}" for k, v in p["reasons"].items())
         what.append(f"Filtered out before scoring: {p['dropped']}" + (f" ({why})" if why else ""))
     if st.triage:
         t = st.triage
@@ -800,9 +897,9 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
         bits = [f"{a['applied']} applied"]
         if a["emailed"] or a["email_drafted"]:
             bits.append(f"{a['emailed']} emailed, {a['email_drafted']} email drafts")
-        bits.append(f"{sum(aside.values())} set aside" + (f" ({_aside_text(aside)})" if aside else ""))
+        bits.append(f"{sum(aside.values())} parked (set aside" + (f": {_aside_text(aside)})" if aside else ")"))
         bits.append(f"{a['failed']} failed")
-        bits.append(f"{sent} may have been sent" + (" - check these" if sent else ""))
+        bits.append(f"{sent} may have been sent" + (" - check them" if sent else ""))
         if a["closed"]:
             bits.append(_plural(a["closed"], "dead listing"))
         what.append("Apply: " + ", ".join(bits))
@@ -845,9 +942,9 @@ def render_line(st: RunStatus) -> str:
     """One compact line per run for `--last N`."""
     started = datetime.fromisoformat(st.started)
     if st.overall:
-        state = st.overall
+        state = SHORT_OVERALL.get(st.overall, st.overall.replace("_", " ").lower())
     else:
-        state = {"finished": "no verdict", "running": "running", "stuck": "STUCK"}[st.state]
+        state = {"finished": "no verdict", "running": "running", "stuck": "stuck"}[st.state]
     new = sum(st.collected.values()) if st.collected else None
     fits = st.triage["good_fits"] if st.triage else None
     a = st.apply
@@ -858,11 +955,12 @@ def render_line(st: RunStatus) -> str:
     replies = None
     if st.replies is not None:
         replies = st.replies["rejected"] + sum(len(st.replies[k]) for k in ("interview", "assessment", "offer"))
-    aside = sum(_set_aside(a)[0].values()) + _set_aside(a)[1] if a else None
+    parked, sent = _set_aside(a) if a else ({}, None)
     mine = sum(1 for d in st.needs_you if d["this_run"])
     return (
-        f"{st.run_id}  {started:%a %H:%M}  {state:<18} new {n(new)}  fits {n(fits)}  "
-        f"applied {n(a['applied'] if a else None)}  aside {n(aside)}  failed {n(a['failed'] if a else None)}  "
+        f"{st.run_id}  {started:%a %H:%M}  {state:<14} new {n(new)}  good-fits {n(fits)}  "
+        f"applied {n(a['applied'] if a else None)}  parked {n(sum(parked.values()) if a else None)}  "
+        f"failed {n(a['failed'] if a else None)}  may-have-been-sent {n(sent)}  "
         f"replies {n(replies)}  needs-you {mine}  problems {len(st.problems)}"
     )
 
@@ -875,16 +973,40 @@ class StatusReport:
     runs: list[RunStatus]
     missed: list[str]
     message: str | None = None  # set when there is nothing to show
+    schedule: str | None = None  # where the scheduled run times came from (None: not checked)
+    schedule_known: bool = True
 
     def to_json(self) -> dict:
-        return {"runs": [r.to_json() for r in self.runs], "missed_runs": self.missed, "message": self.message}
-
-
-class UnknownRun(LookupError):
-    pass
+        out = {"runs": [r.to_json() for r in self.runs], "missed_runs": self.missed, "message": self.message,
+               "schedule": self.schedule}
+        if not self.schedule_known:
+            out["missed_run_check"] = "skipped: schedule unknown"
+        return out
 
 
 _READ_CRONTAB = object()
+
+
+def _attach_overlap_blocker(st: RunStatus, runs: list[RunLog], verdicts_path: Path, now: datetime) -> None:
+    """A SKIPPED_OVERLAP run gave way to an unfinished one: say which, and whether it is stuck."""
+    idx = next((i for i, r in enumerate(runs) if r.stamp == st.run_id), len(runs))
+    for prev in reversed(runs[:idx]):
+        other = build_status(prev, runs, verdicts_path=verdicts_path, session=None, now=now)
+        if other.state == "finished":
+            continue
+        started = datetime.fromisoformat(other.started)
+        st.skipped_for = {
+            "run_id": other.run_id, "started": other.started, "state": other.state,
+            "last_activity": other.last_activity,
+        }
+        st.problems = [x for x in st.problems if x != OVERALL_WORDS["SKIPPED_OVERLAP"]]  # said better below
+        st.problems.append(
+            f"it was skipped because run {other.run_id} (started {started:%a %d %b %H:%M}) had not finished; "
+            f"that run is {'still running' if other.state == 'running' else 'stuck'}"
+        )
+        st.problems += [f"{other.run_id}: {x}" for x in other.problems]
+        return
+    st.notes.append("the run it was skipped for has finished since (or is not in the logs)")
 
 
 def status(
@@ -894,7 +1016,7 @@ def status(
     log_dir: Path | None = None,
     db_path: Path | None = None,
     now: datetime | None = None,
-    crontab_text: str | None = _READ_CRONTAB,  # type: ignore[assignment]
+    crontab_text: str | None | object = _READ_CRONTAB,
     env: dict | None = None,
 ) -> StatusReport:
     """Build the report. By default the schedule is read from `crontab -l`; tests pass text or None."""
@@ -927,12 +1049,18 @@ def status(
             session.close()
             engine.dispose()  # type: ignore[union-attr]
 
+    if run is None and not last and built[0].overall == "SKIPPED_OVERLAP":
+        _attach_overlap_blocker(built[0], runs, verdicts_path, now)
+
     missed: list[str] = []
+    source: str | None = None
+    known = True
     if run is None:
         tab = read_crontab_safely() if crontab_text is _READ_CRONTAB else crontab_text
-        slots = schedule_slots(env=env, crontab_text=tab or None, root=REPO)
+        slots = schedule_slots(env=env, crontab_text=tab, root=REPO)
+        source, known = slots[1], slots[0] is not None
         missed = missed_run_problems(runs, verdicts_path, now, slots=slots)
-    return StatusReport(built, missed)
+    return StatusReport(built, missed, schedule=source, schedule_known=known)
 
 
 def render(report: StatusReport, *, compact: bool = False) -> str:
