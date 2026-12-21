@@ -201,8 +201,7 @@ def long_form_run(listings, *, is_retry=False, budget_boost=False):
         "JOBO_TOOL_JOB_ID": "3048", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
         "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
     base = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
-    timeout = (agent_driver.AGENT_TIMEOUT_ESCALATED_SEC if budget_boost
-               else agent_driver.AGENT_TIMEOUT_RETRY_SEC if is_retry else agent_driver.AGENT_TIMEOUT_FIRST_SEC)
+    timeout = opencode_driver.attempt_timeout(is_retry=is_retry, budget_boost=budget_boost)  # the driver's own rule
     lift = opencode_driver.long_form_lift(is_retry=is_retry, budget_boost=budget_boost, timeout_sec=timeout)
     with patch.object(agent_driver, "_resolve_fields_listing", side_effect=fake_list), \
             patch.object(agent_driver, "_seen_workday", return_value=False):

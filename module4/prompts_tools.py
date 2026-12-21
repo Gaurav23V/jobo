@@ -1,8 +1,7 @@
 """Apply-agent prompt for the OpenCode runner, which drives jobo's own tool server.
 
-Same rules and ATS knowledge as module4/prompts.py, but written for tools
-(open_url, view_page, click, list_fields, set_field, upload_file, click_button,
-finish, ...) instead of stdout NEED_* lines and a browser toolset.
+The rules and ATS knowledge of the apply agent, written for tools (open_url,
+view_page, click, list_fields, set_field, upload_file, click_button, finish, ...).
 
 Everything is built at CALL time. Nothing in this module reads personal data,
 the blocklist, the paused-site list or the environment when it is imported, so
@@ -22,8 +21,7 @@ from module4 import constants, identity_walls, password_reset
 from policy import employer_blocklist, paused_sites, personal
 
 # A stored failure saying the emailed code or reset mail never showed up.
-# (Same pattern as module4.prompts; copied so importing this module does not
-# pull in prompts.py, which reads personal data at import time.)
+# (Matched against the previous attempt's stored detail text.)
 _MISSED_MAIL_RE = re.compile(
     r"\b(otp|code|verification|reset)\b.*\b(arriv\w*|not found|never came|not received)",
     re.I,
@@ -714,7 +712,7 @@ def user_prompt(
     step_budget: int | None = None,
     listing_url: str | None = None,
 ) -> str:
-    """The per-job task message (same keyword signature as prompts.user_prompt)."""
+    """The per-job task message (see the call in module4/runner.py)."""
     upload_name = Path(resume_path).name if resume_path else "(none)"
     retry_note = ""
     if previous_failure and _MISSED_MAIL_RE.search(previous_failure):

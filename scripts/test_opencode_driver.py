@@ -141,9 +141,12 @@ class Spawner:
                            "config_dir_empty": cfg_dir.is_dir() and not any(cfg_dir.iterdir()),
                            "cwd_empty": Path(cwd).is_dir() and not any(Path(cwd).iterdir())})
         script = self.runs.pop(0)
-        proc = FakeProcess(env=env, **script)
+        proc = self.make(env, script)
         self.procs.append(proc)
         return proc
+
+    def make(self, env, script):
+        return FakeProcess(env=env, **script)
 
     @property
     def models(self):
@@ -319,6 +322,105 @@ def test_no_finish_and_budget():
     with patch.object(od, "FINISH_GRACE_SEC", 0.2):
         out = run_job(done, job_id=88014)
     check("after finish a process that lingers is killed", out.status == "submitted" and done.procs[0].killed, str(out))
+
+
+def step_events(n: int) -> list[str]:
+    """n step_finish events: each one is a model step the driver counts."""
+    sf = next(l for l in fixture("normal") if '"step_finish"' in l)
+    return [sf] * n
+
+
+LONG_FORM = dict(extra_steps=agent_driver.LONG_FORM_STEPS, extra_sec=agent_driver.LONG_FORM_SEC, long_form_extra=True)
+
+
+def budget_ends(n_steps: int, state: dict, *, job_id: int, **kw) -> bool:
+    """True when `n_steps` model steps are enough to hit the step budget (and not the end of the stream)."""
+    out = run_job(Spawner({"lines": step_events(n_steps), "state": dict(NO_ACTIONS, **state)}), job_id=job_id, **kw)
+    return "ran out of step budget" in out.detail
+
+
+def test_budgets():
+    print("\n[4b] step and time budgets: first try, retry, escalated; one budget across the main and fallback runs")
+    unblock()
+    first, retry, esc = agent_driver.AGENT_STEPS_FIRST, agent_driver.AGENT_STEPS_RETRY, agent_driver.AGENT_STEPS_ESCALATED
+    seen: list[dict] = []
+
+    def capture(reports):
+        def fake(**kw):
+            kw["left"] = kw["deadline"] - time.monotonic()
+            seen.append(kw)
+            return reports[len(seen) - 1]
+        return fake
+
+    def planned(**kw):
+        seen.clear()
+        with patch.object(od, "run_once", side_effect=capture([od.RunReport(model=PRIMARY, steps=3, ended="eof")])):
+            run_job(Spawner(), **kw)
+        return seen[0]
+
+    for label, kw, steps, secs, lift in (
+            ("first try", {}, first, agent_driver.AGENT_TIMEOUT_FIRST_SEC, (0, 0)),
+            ("retry", {"is_retry": True}, retry, agent_driver.AGENT_TIMEOUT_RETRY_SEC,
+             (first - retry, agent_driver.AGENT_TIMEOUT_FIRST_SEC - agent_driver.AGENT_TIMEOUT_RETRY_SEC)),
+            ("escalated retry", {"is_retry": True, "budget_boost": True}, esc, agent_driver.AGENT_TIMEOUT_ESCALATED_SEC, (0, 0))):
+        got = planned(job_id=88100, **kw)
+        check(f"{label}: {steps} steps", got["step_limit"] == steps, str(got["step_limit"]))
+        check(f"{label}: {secs}s to the deadline", abs(got["left"] - secs) < 10, str(got["left"]))
+        check(f"{label}: the long-form lift is {lift}", got["long_form_lift"] == lift, str(got["long_form_lift"]))
+    check("the three time limits really differ (retry < first < escalated)",
+          agent_driver.AGENT_TIMEOUT_RETRY_SEC < agent_driver.AGENT_TIMEOUT_FIRST_SEC < agent_driver.AGENT_TIMEOUT_ESCALATED_SEC)
+    got = planned(job_id=88101, is_retry=True, JOBO_APPLY_MAX_TURNS="7")
+    check("JOBO_APPLY_MAX_TURNS pins the budget and switches the retry lift off",
+          got["step_limit"] == 7 and got["long_form_lift"] == (0, 0), str(got["long_form_lift"]))
+
+    # One step budget and one deadline for a job, whichever model runs it.
+    quota = dict(error_type=od.QUOTA_ERROR, error_message="quota", ended="eof", state=dict(NO_ACTIONS))
+    for label, kw, base in (("first try", {}, first), ("retry", {"is_retry": True}, retry)):
+        seen.clear()
+        reports = [od.RunReport(model=PRIMARY, steps=30, **quota),
+                   od.RunReport(model=FALLBACK, steps=5, ended="eof")]
+        with patch.object(od, "run_once", side_effect=capture(reports)):
+            run_job(Spawner(), job_id=88102, **kw)
+        check(f"{label}: the fallback re-run happened", [c["model"] for c in seen] == [PRIMARY, FALLBACK], str([c["model"] for c in seen]))
+        check(f"{label}: the fallback gets what the main run left ({base} - 30 steps)",
+              len(seen) == 2 and seen[0]["step_limit"] == base and seen[1]["step_limit"] == base - 30,
+              str([c["step_limit"] for c in seen]))
+        check(f"{label}: ... under the same deadline", len(seen) == 2 and seen[0]["deadline"] == seen[1]["deadline"])
+        unblock()
+    # no steps left at all: no fallback run
+    seen.clear()
+    with patch.object(od, "run_once", side_effect=capture([od.RunReport(model=PRIMARY, steps=first, **quota)])):
+        run_job(Spawner(), job_id=88103)
+    check("a main run that used the whole budget is not re-run on the fallback", len(seen) == 1, str(len(seen)))
+    unblock()
+
+    # The same limits, seen from the event stream: a long form lifts a RETRY to the first-try budget.
+    check("setup: a retry with a long form has retry + LONG_FORM_STEPS + the lift to the first try",
+          retry + LONG_FORM["extra_steps"] + (first - retry) == first + LONG_FORM["extra_steps"])
+    total = first + LONG_FORM["extra_steps"]
+    check("retry + long form: the budget is NOT cut at the retry budget plus the allowance",
+          not budget_ends(total - 1, LONG_FORM, job_id=88104, is_retry=True))
+    check("... it ends at first-try budget + LONG_FORM_STEPS", budget_ends(total, LONG_FORM, job_id=88105, is_retry=True))
+    plain = dict(extra_steps=agent_driver.LONG_FORM_STEPS, extra_sec=agent_driver.LONG_FORM_SEC)  # granted, no long-form flag
+    check("a retry whose extra steps are not a long form gets only that allowance (no lift)",
+          budget_ends(retry + plain["extra_steps"], plain, job_id=88106, is_retry=True)
+          and not budget_ends(retry + plain["extra_steps"] - 1, plain, job_id=88107, is_retry=True))
+    check("a first try with a long form gets exactly the allowance (the lift is zero)",
+          budget_ends(total, LONG_FORM, job_id=88108) and not budget_ends(total - 1, LONG_FORM, job_id=88109))
+
+    # Extra time: account setup / long form push the deadline back.
+    def elapsed(extra_sec: int) -> tuple[float, str]:
+        proc = Spawner({"lines": [fixture("normal")[0]], "state": dict(NO_ACTIONS, extra_sec=extra_sec), "hang": True})
+        started = time.monotonic()
+        with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
+            out = run_job(proc, job_id=88110)
+        return time.monotonic() - started, out.detail
+
+    took, detail = elapsed(0)
+    check("without extra time a hung run stops at its 1 s deadline", detail.startswith("agent timed out after 1s") and took < 2.4, f"{took:.1f}s {detail}")
+    took, detail = elapsed(2)
+    check("2 extra seconds from the tool server (account setup) push the deadline to 3 s",
+          detail.startswith("agent timed out after 1s") and 2.6 <= took < 8, f"{took:.1f}s {detail}")
 
 
 def test_rate_limit_and_errors():
@@ -765,6 +867,100 @@ def test_preflight():
 # --- [10] parking a job that may have been sent ----------------------------------------------
 
 
+class RealServerProcess:
+    """Stands in for opencode, but the tool server is REAL and in its own process: started from the
+    command and environment of the config opencode would read, driven over stdio (initialize, then
+    finish). It writes the result and state files; the driver then reads them like a real run."""
+
+    def __init__(self, env, *, finish, guard=None, seen=None, lines=()):
+        import subprocess
+
+        mcp = json.loads(env["OPENCODE_CONFIG_CONTENT"])["mcp"]["jobo"]
+        tool_env = mcp["environment"]
+        self.guard_file = tool_env["JOBO_RESUME_GUARD_FILE"]
+        from module4.guards import resume_guard
+
+        self.seen_path = resume_guard.seen_file(self.guard_file)
+        self.seen_existed_at_spawn = Path(self.seen_path).exists()
+        if guard is not None:  # what the uploader / guards of an earlier step wrote into the job's folder
+            Path(self.guard_file).write_text(json.dumps(guard))
+        if seen is not None:
+            Path(self.seen_path).write_text(json.dumps(seen))
+        self.lines, self.i, self.killed = list(lines), 0, False
+        self.server = subprocess.Popen(mcp["command"], env={**os.environ, **tool_env}, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        for mid, msg in enumerate((
+                {"method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"method": "tools/call", "params": {"name": "finish", "arguments": finish}}), start=1):
+            self.server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": mid, **msg}) + "\n")
+            self.server.stdin.flush()
+            reply = json.loads(self.server.stdout.readline())
+            assert "error" not in reply, reply
+
+    def next_line(self, timeout):
+        if self.i < len(self.lines):
+            self.i += 1
+            return self.lines[self.i - 1] + "\n"
+        return od._EOF
+
+    def kill_group(self):
+        self.killed = True
+
+    def close(self):
+        pass
+
+
+class RealServerSpawner(Spawner):
+    def make(self, env, script):
+        return RealServerProcess(env, **script)
+
+
+def test_resume_evidence_across_processes():
+    print("\n[10b] resume evidence crosses the process boundary: tool server (real process) -> state/guard files -> driver")
+    from module4 import upload_names
+
+    unblock()
+    normal = fixture("normal")
+    finish = {"status": "submitted", "detail": "Submitted; the page said thanks.", "fields_filled": {"Name": "Alex"}}
+
+    def run(job_id, *, guard=None, seen=None, stale_seen=None):
+        spawner = RealServerSpawner({"finish": finish, "guard": guard, "seen": seen, "lines": normal[:3]})
+        if stale_seen is not None:  # a file an earlier attempt of this job left in the job's folder
+            folder = upload_names.copies_dir() / str(job_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "resume_seen.json").write_text(json.dumps(stale_seen))
+        out = run_job(spawner, job_id=job_id)
+        return out, spawner.procs[0]
+
+    name_of = lambda job_id: Path(upload_names.prepare(job_id, str(TMP / "resume.pdf"), "resume")).name  # noqa: E731
+    (TMP / "resume.pdf").write_bytes(b"%PDF-fake resume")
+
+    out, proc = run(88120)
+    check("the real tool server's verdict reaches the driver", out.status == "submitted" and out.detail.startswith("Submitted"), str(out))
+    check("control: a submit with no resume evidence anywhere is flagged",
+          "no verified upload" in out.resume_rule_violation and out.resume_uploads_ok == 0, out.resume_rule_violation)
+
+    job = 88121
+    out, proc = run(job, guard={"job_id": job, "upload_name": name_of(job), "verified": False, "resume_uploads_ok": 1})
+    check("an upload proved in the job folder is published by the server process and absorbed by the driver",
+          out.resume_uploads_ok == 1 and not out.resume_rule_violation, f"{out.resume_uploads_ok} {out.resume_rule_violation}")
+
+    job = 88122
+    out, proc = run(job, seen={"upload_name": name_of(job), "what": "submit", "url": "https://example.test/"})
+    check("a page showing this job's own file, recorded by the guard's veto, vouches for the submit",
+          out.resume_seen_on_page and not out.resume_rule_violation, f"{out.resume_seen_on_page} {out.resume_rule_violation}")
+    other = run(88123, seen={"upload_name": "Someone_Else_Resume_1_abc.pdf", "what": "submit"})[0]
+    check("a record for another file name does not", not other.resume_seen_on_page and bool(other.resume_rule_violation),
+          other.resume_rule_violation)
+
+    job = 88124
+    out, proc = run(job, stale_seen={"upload_name": name_of(job), "what": "submit", "url": "https://example.test/old"})
+    check("evidence an earlier attempt left in the job folder is cleared before the run starts",
+          not proc.seen_existed_at_spawn, "the stale file was still there at spawn time")
+    check("... so it cannot vouch for a later submit", bool(out.resume_rule_violation) and not out.resume_seen_on_page,
+          f"{out.resume_seen_on_page} {out.resume_rule_violation}")
+
+
 def test_sent_park():
     print("\n[10] a job cut off after the agent acted is parked: uncharged, skipped by the queue")
     from sqlalchemy import create_engine
@@ -983,9 +1179,15 @@ def test_doctor():
         seen_binaries.append(binary)
         return problem_holder["text"]
 
-    problem_holder = {"text": None}
+    problem_holder = {"text": None, "fallback": None}
+    fallback_seen = []
+
+    def fallback_problem(binary):
+        fallback_seen.append(binary)
+        return problem_holder["fallback"]
+
     probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", ollama_tags=lambda host: [], home=lambda: home,
-                         opencode_problem=opencode_problem)
+                         opencode_problem=opencode_problem, opencode_fallback_problem=fallback_problem)
 
     def names(*, offline=True, **env):
         with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_OPENCODE_BIN": "", **env}):
@@ -1006,7 +1208,38 @@ def test_doctor():
     got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
     check("online, not signed in: the sign-in row is MISSING and carries the reason",
           got["opencode sign-in"].status == doctor.MISSING and "claude-agent" in got["opencode sign-in"].detail)
+    check("a usable fallback model: no fallback row", "opencode fallback model" not in got)
     problem_holder["text"] = None
+    problem_holder["fallback"] = "model 'opencode-go/x' is not offered by this opencode (see `opencode models`)"
+    got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
+    row = got.get("opencode fallback model")
+    check("online, fallback model not usable: a WARN row with the reason (like the preflight: it only warns)",
+          row is not None and row.status == doctor.WARN and "opencode-go/x" in row.detail and fallback_seen[-1] == sys.executable,
+          str(row))
+    check("... and the apply model's own rows are unaffected", got["opencode sign-in"].status == doctor.OK)
+    fallback_seen.clear()
+    names(JOBO_OPENCODE_BIN=sys.executable)
+    check("offline: the fallback is not probed", not fallback_seen and "opencode fallback model" not in names(JOBO_OPENCODE_BIN=sys.executable))
+    problem_holder["fallback"] = None
+    # the real probe function: what `opencode models` / `auth list` say about the fallback model
+    out = {"auth": json.dumps([{"id": "claude-agent", "connections": [{"type": "credential"}]}]),
+           "models": f"{PRIMARY}\n{FALLBACK}\n"}
+
+    def cli(binary, *args):
+        return 0, out["auth"] if args[0] == "auth" else out["models"]
+
+    with patch.object(od, "_cli", side_effect=cli), patch.dict(os.environ, {"JOBO_APPLY_MODEL": "", "JOBO_APPLY_FALLBACK_MODEL": ""}):
+        got = doctor.read_opencode_fallback_problem("/x/opencode")
+        check("real probe: the fallback provider has no sign-in -> the reason names it",
+              got is not None and "opencode-go" in got, str(got))
+        out["auth"] = json.dumps([{"id": "claude-agent", "connections": [{"type": "credential"}]},
+                                  {"id": "opencode-go", "connections": [{"type": "credential"}]}])
+        check("real probe: signed in and listed -> no problem", doctor.read_opencode_fallback_problem("/x/opencode") is None)
+        out["models"] = f"{PRIMARY}\n"
+        got = doctor.read_opencode_fallback_problem("/x/opencode")
+        check("real probe: not listed by `opencode models` -> the reason names the model", got is not None and FALLBACK in got, str(got))
+        with patch.dict(os.environ, {"JOBO_APPLY_FALLBACK_MODEL": PRIMARY}):
+            check("real probe: fallback == primary -> nothing to check", doctor.read_opencode_fallback_problem("/x/opencode") is None)
     guess = home / ".opencode" / "bin"
     guess.mkdir(parents=True)
     (guess / "opencode").write_text("#!/bin/sh\n")
@@ -1201,9 +1434,9 @@ def test_fake_provider_events():
 
 def main() -> int:
     try:
-        for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget,
+        for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget, test_budgets,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
-                   test_runner_switch, test_model_in_audit_record, test_preflight, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
+                   test_runner_switch, test_model_in_audit_record, test_preflight, test_resume_evidence_across_processes, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
                    test_harness_counts_these_suites, test_fake_provider_events):
             fn()
     finally:

@@ -146,7 +146,7 @@ def main() -> int:
     finally:
         agent_driver._JOB = agent_driver._JobContext()
         shutil.rmtree(TMP, ignore_errors=True)
-    print(f"\n{PASS} passed, {FAIL} failed")
+    print(f"\n{PASS}/{PASS + FAIL} passed" + (f", {FAIL} FAILED" if FAIL else ""))
     return 1 if FAIL else 0
 
 

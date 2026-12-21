@@ -30,7 +30,7 @@ import re
 
 MARKER = (
     "[jobo: form view - interactive elements, headings and status text only. "
-    "Call view_page with full=true to read the page's full text.]"
+    "Call view_page(full=true) to read the page's full text.]"
 )
 
 # Roles kept even without a ref: they orient the agent or report outcomes.

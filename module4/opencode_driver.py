@@ -534,6 +534,15 @@ def apply_event(report: RunReport, event: dict) -> None:
             report.error_message = str(err.get("message") or "")[:300]
 
 
+def attempt_timeout(*, is_retry: bool, budget_boost: bool) -> int:
+    """Seconds one application attempt may run: first try, retry, or escalated (budget-starved retry)."""
+    if budget_boost:
+        return agent_driver.AGENT_TIMEOUT_ESCALATED_SEC
+    if is_retry:
+        return agent_driver.AGENT_TIMEOUT_RETRY_SEC
+    return agent_driver.AGENT_TIMEOUT_FIRST_SEC
+
+
 def long_form_lift(*, is_retry: bool, budget_boost: bool, timeout_sec: int) -> tuple[int, int]:
     """(steps, seconds) a retry is lifted by when a long form shows up: up to the first-try budget."""
     if not is_retry or budget_boost or os.environ.get("JOBO_APPLY_MAX_TURNS", "").strip():
@@ -793,12 +802,7 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
              budget_boost, source_url, company, guard_file) -> agent_driver.ApplyOutcome:
     prompt = (f"{system_prompt.strip()}\n\n# Task\n{user_prompt.strip()}\n\n"
               "Begin now. Work autonomously until submitted or blocked, then call finish.")
-    if budget_boost:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_ESCALATED_SEC
-    elif is_retry:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_RETRY_SEC
-    else:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_FIRST_SEC
+    timeout_sec = attempt_timeout(is_retry=is_retry, budget_boost=budget_boost)
     base_budget = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
     lift = long_form_lift(is_retry=is_retry, budget_boost=budget_boost, timeout_sec=timeout_sec)
     deadline = time.monotonic() + timeout_sec

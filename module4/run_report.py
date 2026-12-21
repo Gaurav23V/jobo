@@ -23,10 +23,11 @@ Failures are clustered by (signature, ATS host):
     reason falls back to "other:<status prefix>".
 
 A run-wide cause (GHO-77: the host's Claude login had expired, so triage and
-the apply canary all failed on it) is reported above the clusters and kept in
-the ledger as a stage:<name> signature on host "pipeline", like the
-stage:directsdk_patch row: it is found from the run's verdict line and from
-Claude authentication errors anywhere in the log, so older logs show it too.
+every apply failed on it) is reported above the clusters and kept in the
+ledger as a stage:<name> signature on host "pipeline" (older runs also have a
+stage:directsdk_patch row, a stage that has since been removed): it is found
+from the run's verdict line and from authentication errors anywhere in the
+log, so older logs show it too.
 
 The failure ledger (db.models.FailureLedgerModel) is the one thing this writes:
 per-run rows in failure_ledger_runs are replaced, not added to, so reporting

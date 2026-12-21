@@ -302,6 +302,7 @@ def test_email_code_stub():
               calls[0]["sender"] == "acme-ats.com" and calls[0]["subject_hint"] == "Verify")
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
         check("the same code is never handed over twice", "same code" in text, text)
+        check("... and the code itself is not in that reply", "482913" not in text, text)
         err, text = call(s, "get_email_code", sender_domain="linkedin.com")
         check("a LinkedIn lookup is refused before the stub is asked",
               "OTP_REFUSED" in text and len(calls) == 2, text)
@@ -931,10 +932,115 @@ def test_otp_handoff_rules():
           err and "finished" in text.lower() and not stub.called, text)
 
 
+class FakeBrowser:
+    """Just enough of cdp_browser.Browser for click / view_page: one control, one page text."""
+
+    def __init__(self, label="Save and Continue", url="https://acme.wd1.myworkdayjobs.com/apply", text=""):
+        self.label, self.url, self.text = label, url, text
+        self.clicks = 0
+
+    def ref_info(self, ref):
+        return {"backend": 1, "role": "button", "name": self.label}
+
+    def live_label(self, ref):
+        return "button", self.label
+
+    def click(self, ref):
+        self.clicks += 1
+        return ""
+
+    def snapshot(self, *, full=False):
+        from module4 import cdp_browser
+        return cdp_browser.Snapshot(text=self.text or f'- button "{self.label}" [ref=e9]\n',
+                                    refs={9: {"backend": 1, "role": "button", "name": self.label}},
+                                    url=self.url, title="Apply")
+
+    def take_dialogs(self):
+        return []
+
+    def pages(self):
+        return [{}]
+
+
+def fake_server(browser: FakeBrowser, *, resume: bool = True):
+    resume_file = TMP / "resume_for_gate.pdf"
+    resume_file.write_bytes(b"%PDF-1.4 stub")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1", **({"JOBO_TOOL_RESUME": str(resume_file)} if resume else {}))
+    s.browser = browser
+    return s
+
+
+def test_workday_gate_through_server():
+    print("\n[8e] the Workday guard through the tool server's own guard chain (click -> _gate -> guards.pre_call)")
+    from module4.guards import workday_guard
+
+    page = {"workday": True, "url": "https://acme.wd1.myworkdayjobs.com/apply",
+            "footer": {"label": "Save and Continue", "disabled": False},
+            "missing": [{"label": "How Did You Hear About Us?", "why": "empty"}]}
+    answered = dict(page, missing=[])
+    state = {"now": page}
+    with patch.object(workday_guard, "inspect_pages", side_effect=lambda base: [state["now"]]):
+        browser = FakeBrowser()
+        s = fake_server(browser)
+        workday_guard._blocks.clear()
+        err, text = call(s, "click", ref="e9")
+        check("a click on Save and Continue with a required field empty is refused by the guard chain",
+              err and text.startswith("BLOCKED by jobo") and "How Did You Hear About Us?" in text and browser.clicks == 0, text[:200])
+        check("... and is not counted as an action (nothing was sent)", state_of()["actions"].get("click", 0) == 0, str(state_of()["actions"]))
+        err, text = call(s, "click", ref="e9")
+        check("a second try is refused too", err and text.startswith("BLOCKED by jobo") and browser.clicks == 0, text[:120])
+        err, text = call(s, "click", ref="e9")
+        check("the third try passes, so a misread cannot wall the form", not err and browser.clicks == 1, text[:160])
+        workday_guard._blocks.clear()
+        state["now"] = answered
+        err, text = call(s, "click", ref="e9")
+        check("once every required field is answered the click passes", not err and browser.clicks == 2, text[:160])
+        state["now"] = page
+        workday_guard._blocks.clear()
+        other = FakeBrowser(label="Back")
+        s2 = fake_server(other)
+        err, text = call(s2, "click", ref="e9")
+        check("a button that is not the page footer is not touched by the guard", not err and other.clicks == 1, text[:160])
+        s3 = fake_server(FakeBrowser(), resume=False)  # no resume file: not inside a jobo apply run
+        err, text = call(s3, "click", ref="e9")
+        check("outside an apply run (no resume) the Workday guard stays out of the way", not err, text[:160])
+    new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # clears JOBO_UPLOAD_RESUME_NAME again
+
+
+def test_view_page_filtering():
+    print("\n[8f] view_page: long pages are cut to form controls, full=true and short pages never are")
+    from module4.guards import snapshot_filter
+
+    prose = "\n".join(f'- paragraph "Long marketing sentence number {i} about the company and its benefits."' for i in range(60))
+    long_text = prose + '\n- textbox "Full name" [ref=e1]\n- button "Submit application" [ref=e2]\n'
+    short_prose = "\n".join(f'- paragraph "Short page sentence number {i} that the filter would drop."' for i in range(14))
+    short_text = short_prose + '\n- textbox "Full name" [ref=e1]\n'
+    check("setup: the long page is over the filter threshold, the short one under it",
+          len(long_text) >= snapshot_filter.MIN_FILTER_CHARS > len(short_text))
+    check("setup: the filter WOULD make the short page smaller, so only the threshold keeps it whole",
+          len(snapshot_filter.filter_snapshot(short_text)) < len(short_text))
+    s = fake_server(FakeBrowser(text=long_text), resume=False)
+    err, view = call(s, "view_page")
+    check("a long page is cut: the controls stay, the prose goes", 'textbox "Full name"' in view
+          and "Long marketing sentence number 5 " not in view, view[:300])
+    check("... and the cut view tells the agent how to get the whole text (view_page(full=true))",
+          "[jobo: form view" in view and "Call view_page(full=true)" in view and "view_page with full=true" not in view, view[:300])
+    err, full = call(s, "view_page", full=True)
+    check("full=true returns the page unfiltered, marked as a full view", full.startswith("[full view]")
+          and "Long marketing sentence number 5 " in full and "[jobo: form view" not in full, full[:200])
+    s = fake_server(FakeBrowser(text=short_text), resume=False)
+    err, view = call(s, "view_page")
+    check("a short page is never filtered", "Short page sentence number 5 " in view and "[jobo: form view" not in view, view)
+    # the marker the filter writes is the only text: nothing else rewrites it
+    check("the filter's own marker is what the agent sees", snapshot_filter.MARKER in call(
+        fake_server(FakeBrowser(text=long_text), resume=False), "view_page")[1])
+
+
 def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
-               test_action_counting, test_hardening, test_otp_handoff_rules):
+               test_action_counting, test_hardening, test_otp_handoff_rules, test_workday_gate_through_server,
+               test_view_page_filtering):
         fn()
     global SKIP
     try:

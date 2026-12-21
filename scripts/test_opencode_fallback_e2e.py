@@ -167,9 +167,14 @@ def main() -> int:
                                              step_budget=agent_driver.step_budget(is_retry=False, budget_boost=False))
             outcome = od.run_apply_agent(system_prompt=prompts_tools.system_prompt(), user_prompt=user, cdp_url=cdp,
                                          job_id=JOB_ID, resume_path=resume, source_url=f"{base}/form/{v}", company="Local Co")
-            time.sleep(0.5)
             models_asked = [m for _, m, _, _ in fake.requests]
+            # The driver kills the tool server by pid; give a slow machine a few seconds to reap it.
             leftovers = [p for p in tool_servers() if p not in before]
+            for _ in range(50):
+                if not leftovers:
+                    break
+                time.sleep(0.1)
+                leftovers = [p for p in tool_servers() if p not in before]
             if v in NO_ACTION:
                 ok = (len(posts) == 1 and "fallback" in models_asked and outcome.status == "submitted"
                       and not outcome.may_have_been_sent)

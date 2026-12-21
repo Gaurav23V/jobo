@@ -51,6 +51,10 @@ import urllib.parse
 import urllib.request
 
 REPO = Path(__file__).resolve().parents[1]
+# Not registered on purpose: the opt-in live suites. test_opencode_apply_e2e calls a real model;
+# test_opencode_fallback_e2e starts the real `opencode` binary (against a fake provider) and a
+# real Chrome, and this runner replaces JOBO_OPENCODE_BIN and refuses opencode processes.
+# Run them by hand (their docstrings say how), once before merging a change to the apply runner.
 SUITES = (
     'test_answer_book', 'test_budget_escalation', 'test_run_bugfixes',
     'test_upload_stale_node', 'test_upload_tab_targeting', 'test_form_filler',
@@ -106,6 +110,8 @@ SUITES = (
     'test_reply_tracking',
     'test_run_status',
     'test_needs_you',
+    'test_account_setup_budget',
+    'test_escalated_budget_not_retryable',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',

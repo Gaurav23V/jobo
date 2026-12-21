@@ -1,4 +1,4 @@
-"""The apply stage's code-side guards, shared by the tool server, the clicker and the uploader.
+"""The apply stage's code-side guards, shared by the tool server, the clicker and Easy Apply.
 
   * snapshot_filter.py - page views cut to form controls and status text
   * tab_keeper.py      - one tab once the agent leaves the job listing

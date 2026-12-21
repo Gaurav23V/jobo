@@ -73,10 +73,16 @@ class Probe:
     # opencode binary -> why it cannot run the apply model (not signed in, model not
     # offered), or None when it can.
     opencode_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
+    # opencode binary -> why the fallback model cannot be used (a warning: the fallback is optional).
+    opencode_fallback_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
 
     def __post_init__(self):
-        if self.opencode_problem is None:
+        real_probe = self.opencode_problem is None
+        if real_probe:
             self.opencode_problem = read_opencode_problem
+        if self.opencode_fallback_problem is None:
+            # A probe with its own opencode answer never runs the real CLI for the fallback either.
+            self.opencode_fallback_problem = read_opencode_fallback_problem if real_probe else (lambda binary: None)
         if self.crontab is None:
             self.crontab = read_crontab
         if self.ollama_tags is None:
@@ -98,6 +104,16 @@ def read_opencode_problem(binary: str) -> str | None:
     from module4 import opencode_driver
 
     return opencode_driver.auth_problem(binary) or opencode_driver.model_problem(binary)
+
+
+def read_opencode_fallback_problem(binary: str) -> str | None:
+    """Why the fallback model cannot be used, None when it can or when it is the primary itself."""
+    from module4 import opencode_driver
+
+    fallback = opencode_driver.fallback_model()
+    if fallback == opencode_driver.primary_model():
+        return None
+    return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(binary, fallback)
 
 
 def fetch_ollama_tags(host: str) -> list[str] | None:
@@ -283,6 +299,10 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
                 add("opencode sign-in", MISSING, problem, "opencode auth login (Claude Agent; OpenCode for the fallback model)")
             else:
                 add("opencode sign-in", OK, "signed in, apply model offered")
+            extra = probe.opencode_fallback_problem(oc)
+            if extra:  # like the apply preflight: the fallback is optional, so only a warning
+                add("opencode fallback model", WARN, extra,
+                    "opencode auth login (OpenCode), or set JOBO_APPLY_FALLBACK_MODEL to a model you can use")
     else:
         add("opencode (apply agent)", MISSING, "opencode not found",
             "install OpenCode (https://opencode.ai), run `opencode auth login`, or set JOBO_OPENCODE_BIN")

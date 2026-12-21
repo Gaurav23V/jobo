@@ -287,7 +287,7 @@ fi
 # two real submissions to the same apply host (module4/runner.py); dead
 # listings, failures and jobs on other hosts do not wait.
 # A cheap preflight skips provably-closed LinkedIn postings without spawning
-# an agent, and email-OTP walls are resolved via the NEED_OTP handoff.
+# an agent, and email-OTP walls are resolved by the agent's get_email_code tool.
 # NOTE: no --quiet here (unlike collector/triage) - apply's per-job INFO logs
 # ("Applying (attempt N/3)...", "Sleeping Ns...", agent verdicts) are the only
 # way to see what a multi-hour run is actually doing; --quiet drops to

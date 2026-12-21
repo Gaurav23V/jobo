@@ -488,17 +488,13 @@ class ToolServer:
 
     # -- guards ----------------------------------------------------------------
 
-    @staticmethod
-    def _ref_name(ref: str) -> str:
-        return account_guard._REF_NAMES.get(str(ref or "").lstrip("@"), "")
-
     def _gate(self, guard_tool: str, guard_args: dict) -> str | None:
         """module4/guards' pre-call checks, in their fixed order (guards.pre_call).
 
         A direct type (guard name browser_type) skips account_guard: its reply to a
         password-shaped value names the standard password, and this runner never
         shows it. Fails open: a guard bug must not break every tool."""
-        return guards.pre_call(guard_tool, guard_args, self._ref_name,
+        return guards.pre_call(guard_tool, guard_args, guards.ref_name,
                                include_account=guard_tool != "browser_type")
 
     def _captcha_refusal(self) -> str:
@@ -550,10 +546,7 @@ class ToolServer:
         notices = self._observe(snap)
         body = snap.text
         if not full and len(body) >= snapshot_filter.MIN_FILTER_CHARS:
-            reduced = snapshot_filter.filter_snapshot(body).replace(
-                snapshot_filter.MARKER,
-                "[jobo: form view - interactive elements, headings and status text only. "
-                "Call view_page(full=true) to read the page's full text.]")
+            reduced = snapshot_filter.filter_snapshot(body)
             if len(reduced) < len(body):
                 body = reduced
         parts = []

@@ -280,8 +280,10 @@ and it asks before replacing a file.
 4. **Resume**: the path to your LaTeX resume (or start from the bundled
    template). It must have `Programming Skills` and `Projects` sections; these
    are the only parts triage tailors. Compiled to `personal/resume.pdf`.
-5. **Job-site account password**: the one password jobo uses for job-site
-   accounts, stored in `personal/secrets.json` (mode 600).
+5. **Job-site account password**: the one password for job-site accounts, stored
+   in `personal/secrets.json` (mode 600). The OpenCode apply tools refuse every
+   password field today, so this password is not typed anywhere until the
+   Bitwarden password tool lands; jobs that need an account end `stuck`.
 6. **Gmail**: how to create your own OAuth client, then the path to its JSON
    and a browser sign-in (`auth_manual.py`).
 7. **jobo's browser**: creates the browser profile and opens it so you can sign
@@ -540,7 +542,7 @@ Everything about you lives in `personal/` at the repo root. It is gitignored and
 | `profile.md` | your profile for triage: introduction, what you want next, experience, and a `# Projects` section where each `## Heading` is one project |
 | `resume.tex` | your base LaTeX resume. Triage only replaces its `Programming Skills` and `Projects` sections |
 | `resume.pdf` | the compiled base resume, uploaded when no tailored one is made |
-| `secrets.json` | `{"account_password": "..."}`: the one password jobo uses for job-site accounts. Keep it mode 600. `JOBO_ACCOUNT_PASSWORD` in the environment works too |
+| `secrets.json` | `{"account_password": "..."}`: the one password for job-site accounts. Keep it mode 600. `JOBO_ACCOUNT_PASSWORD` in the environment works too. The apply tools do not type it yet (they refuse password fields until the Bitwarden password tool lands); jobo only uses it to scrub it from logs and to refuse a made-up one |
 
 Keep these files truthful. The apply agent copies from them into real forms.
 
@@ -639,7 +641,7 @@ The default tests are offline or use their own throwaway browsers and local test
 pages; they never use your signed-in browser and never apply anywhere
 (`scripts/run_isolated_regressions.py --help` explains the isolation). A few
 opt-in tests that drive the real apply agent against local test pages, such as
-`scripts/test_pipeline_controls_e2e.py`, are not part of the suite; their
+`scripts/test_opencode_apply_e2e.py` (a real model on a local page), are not part of the suite; their
 docstrings say how to run them. The full suite takes about ten minutes.
 
 Before merging a branch, run the merge gate from its worktree (after `git fetch
@@ -675,8 +677,10 @@ counts and file names, never the matched value.
 - **OpenCode and Claude Code change.** A new OpenCode or Claude Code release can
   break the apply stage; the apply preflight (`jobo doctor`) catches a missing binary,
   sign-in or model, not a changed event format.
-- **Your accounts.** jobo creates job-site accounts with one shared password and
-  reads one-time codes from your Gmail. Use a password you use nowhere else.
+- **Your accounts.** jobo reads one-time codes from your Gmail. The stored
+  job-site password is not typed by the OpenCode tools yet (they refuse password
+  fields until the Bitwarden password tool lands); when it is, use a password you
+  use nowhere else.
 - **One machine, one run at a time.** It needs the machine on and the desktop
   session logged in at the cron times. Linux only, tested on one setup.
 - **No warranty.** See [LICENSE](LICENSE).
