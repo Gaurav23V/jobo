@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from module4 import blockers, prompts  # noqa: E402
+from module4 import blockers, needs_you, prompts  # noqa: E402
 
 PASS = FAIL = 0
 
@@ -65,17 +65,20 @@ def main() -> int:
         got = blockers.permanent_reason_from_last_status(status)
         check(f"job {jid} retryable", got is None, repr(got))
 
-    print("\n[2] real captcha / bot walls stay permanent")
+    print("\n[2] real captcha / bot walls are still never retried: listed as a captcha for you (needs-you list)")
     for jid, status in REAL_WALLS.items():
         got = blockers.permanent_reason_from_last_status(status)
-        check(f"job {jid} still permanent", got is not None, repr(got))
+        need = needs_you.need_for_status(status)
+        check(f"job {jid} still not retried (listed, not dropped)", got is None and need is not None and need.kind == "captcha",
+              f"{got!r} {need}")
     for label, detail in (
         ("visible image grid on LinkedIn", "LinkedIn Easy Apply showed a reCAPTCHA image challenge (select all squares with buses) after Submit; invisible reCAPTCHA escalated"),
         ("checkbox on LinkedIn", "LinkedIn Easy Apply: reCAPTCHA Enterprise checkbox \"I'm not a robot\" appeared and did not clear"),
         ("invisible reCAPTCHA off LinkedIn", "Ashby form flagged as possible spam by an invisible reCAPTCHA after submit"),
     ):
         got = blockers.permanent_reason("captcha_failed", detail)
-        check(f"{label}: still permanent", got is not None, repr(got))
+        need = needs_you.need_for_outcome("captcha_failed", detail)
+        check(f"{label}: still not retried (listed, not dropped)", got is None and need is not None, f"{got!r} {need}")
 
     print("\n[3] the prompt says the frame is not a captcha")
     text = prompts.SYSTEM_PROMPT if hasattr(prompts, "SYSTEM_PROMPT") else ""

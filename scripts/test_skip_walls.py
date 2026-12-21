@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from module4 import blockers  # noqa: E402
+from module4 import blockers, needs_you  # noqa: E402
 from policy import employer_blocklist as bl  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -76,11 +76,14 @@ RETRYABLE = [
 
 
 def main() -> int:
-    print("1. ATS account walls are skipped, not retried")
+    print("1. ATS account walls are not retried: listed as needing you, never dropped (needs-you list)")
     for name, detail in [("Willowby 1464", WILLOWBY), ("Adatum 1513", ADATUM),
                          ("Wingtip 1594", WINGTIP), ("Ashford 1425", ASHFORD)]:
         why = blockers.permanent_reason("stuck", detail)
-        check(f"{name} is permanent", bool(why), str(why))
+        need = needs_you.need_for_outcome("stuck", detail)
+        # Until the needs-you list these were dropped for good (permanent_reason); now a person is asked.
+        check(f"{name} is listed as a sign-in only you can do, not dropped",
+              why is None and need is not None and need.kind == needs_you.SIGNIN, f"{why} {need}")
     print("2. Fixable failures keep their retry")
     for d in RETRYABLE:
         why = blockers.permanent_reason("stuck", d)
@@ -143,7 +146,8 @@ def main() -> int:
             "select id, company_name, job_url, module4_last_status from jobs where should_apply=1 and applied=0 "
             "and module4_closed_at is null and coalesce(module4_attempts,0)>0"
         ).fetchall()
-        perm = {r[0] for r in rows if blockers.permanent_reason_from_last_status(r[3])}
+        perm = {r[0] for r in rows if blockers.permanent_reason_from_last_status(r[3])
+                or needs_you.need_for_status(r[3])}
         blocked = {r[0] for r in rows if bl.is_blocked_job(FakeJob(r[0], r[1], r[2], r[3]))}
         expect_perm = {1425, 1464, 1513, 1594} & {r[0] for r in rows}
         check("account-wall jobs still queued are all caught", expect_perm <= perm, f"caught={sorted(perm)}")

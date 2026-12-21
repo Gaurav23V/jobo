@@ -31,7 +31,14 @@ def apply_phase1_fit(
     # carry applied=0, and only module4_closed_at keeps `triage --force` from
     # pushing a closed posting back into the apply queue.
     listing_is_dead = job.module4_closed_at is not None
-    job.should_apply = should_apply and not already_dropped_by_apply and not listing_is_dead
+    # A job the user skipped (`jobo needs skip`) or a form G's photo rule skipped (GHO-60) carries a
+    # "skipped:" status and should_apply=0. Both are final decisions; no writer uses that prefix for
+    # anything temporary (paused:, app_cap: and the parks have their own). A row that still wants an
+    # application (should_apply=1) is not final, whatever its old status says.
+    skipped_for_good = (job.module4_last_status or "").startswith("skipped:") and not job.should_apply
+    job.should_apply = (
+        should_apply and not already_dropped_by_apply and not listing_is_dead and not skipped_for_good
+    )
     # A prefiltered row only reaches triage through `triage --force --job-id`
     # (module3/query.py): the owner asked for a real verdict, so the score
     # decides from here and the prefilter drop no longer applies.

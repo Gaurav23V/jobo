@@ -14,7 +14,9 @@ Now every such stop is parked under one marker:
 
   * module4_last_status becomes 'needs_address: <detail>' and no attempt is
     charged; should_apply stays 1, so the job is still in the funnel;
-  * the apply queue skips it without an agent (`--force` still reaches it);
+  * the apply queue skips it without an agent (`--job-id` / `--force` still reach it);
+  * it is on the needs-you list (module4/needs_you.py, `jobo needs`), where `jobo needs
+    answer JOB TEXT` saves the person's address to the candidate facts and queues it once more;
   * `jobo run-report` files it as personal:address (needs_g);
   * once G's answer is in the candidate facts,
     `scripts/requeue_address_parked.py --apply` puts every parked job back in

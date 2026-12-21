@@ -275,7 +275,39 @@ def _unreachable_hosts(detail: str) -> set[str]:
 
 
 _NO_WEB_FORM = re.compile(r"mailto:|no web (?:application )?form|apply by email only", re.I)
-_BOT_WALL = re.compile(r"cloudflare|bot[- ]protection|bot[- ]fingerprint", re.I)
+_BOT_WALL = re.compile(r"cloudflare|turnstile|bot[- ]protection|bot[- ]fingerprint", re.I)
+# A bot check the agent cannot pass, in so many words. This wording WINS over an outage word in the
+# same detail: "Cloudflare is temporarily blocking this browser" and "Turnstile challenge failed,
+# verification timed out" are checks, not downtime.
+_EXPLICIT_BOT_CHECK = re.compile(
+    r"turnstile|bot[- ]protection|bot[- ]fingerprint|verify (?:that )?you(?:'re| are) (?:a )?human|"
+    r"human verification|\bchallenge\b|(?:blocks?|blocking|blocked|denies|denied)\b[^.;]{0,40}\bbrowser",
+    re.I,
+)
+# The site being down for a while: a 5xx or 429 number anywhere in the detail ("Cloudflare returned
+# 502", "got a 503 from Cloudflare", "error page 520"), a network error, or the plain words for it.
+# Explicit bot-check wording in the same detail wins over all of this (see site_outage), which is
+# what keeps "bot protection on job 512" and "Turnstile ... stuck for 500 seconds" listed.
+_OUTAGE = re.compile(
+    r"\b(?:5\d\d|429)\b|"
+    r"\bERR_[A-Z_]*(?:TIMED_OUT|TIMEOUT|CONNECTION_[A-Z_]+|NAME_NOT_RESOLVED|EMPTY_RESPONSE)\b|"
+    r"time[sd]?[- ]?out|try again (?:later|in \d+)|temporar(?:y|ily)|service unavailable|bad gateway|"
+    r"server error|rate[- ]limit|too many requests",
+    re.I,
+)
+
+
+def site_outage(detail: str | None) -> bool:
+    """The detail describes the site being down or rate limiting us, not a bot check: a retry later
+    can work. Explicit bot-check wording wins over any outage word."""
+    d = detail or ""
+    return bool(_OUTAGE.search(d)) and not _EXPLICIT_BOT_CHECK.search(d)
+
+
+def bot_wall(detail: str | None) -> bool:
+    """A bot-protection wall (Cloudflare, Turnstile, bot fingerprinting) the agent cannot pass, not an outage."""
+    d = detail or ""
+    return bool(_BOT_WALL.search(d)) and not site_outage(d)
 
 
 def permanent_reason(status: str | None, detail: str | None) -> str | None:
@@ -287,12 +319,21 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
     # first because the agent's wording ("Check your LinkedIn app ... SMS
     # verification", "Google OAuth or email/password") can otherwise trip the
     # external-identity rule below (jobs 1007, 1140, 2026-10-03).
-    from module4 import linkedin_session
+    from module4 import linkedin_session, needs_you
 
     if linkedin_session.is_signed_out_outcome(st, d):
         return None
+    # A wall only a person can clear is listed (module4/needs_you.py), never dropped:
+    # nothing needs_you lists reaches the rules below. What they still drop is a
+    # Google Form limited to one organisation, an exhausted escalated budget, a
+    # posting with no web form while email apply is off, and a form that also
+    # demands a photo (the GHO-60 skip).
+    if needs_you.is_park_status(st) or needs_you.need_for_outcome(st, d):
+        return None
     if st == "captcha_failed" and _is_easy_apply_invisible_recaptcha(d):
         return None
+    if st in ("captcha_failed", "captcha_wall") and site_outage(d):
+        return None  # an outage page or a rate limit, not a challenge: an ordinary retry (charged)
     if st == "captcha_wall" and captcha_walls.gate_host_in_text(d):
         return None  # parked, not dropped: see module4/captcha_walls.py
     if st in _PERMANENT_STATUSES:
@@ -323,7 +364,7 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
         return "verification code is never delivered"
     if _NO_WEB_FORM.search(d) and not _email_apply_on():
         return "no web application form"
-    if _BOT_WALL.search(d):
+    if bot_wall(d):
         return "site blocks automated browsers"
     return None
 

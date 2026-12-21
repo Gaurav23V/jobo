@@ -52,6 +52,7 @@ from module4 import (  # noqa: E402
     budget_guard,
     form_filler,
     linkedin_session as ls,
+    needs_you,
     password_reset,
     preflight,
     runner,
@@ -354,7 +355,9 @@ def test_blockers_and_reset():
               classify(f"stuck:{text}"))
     check("stored linkedin_signed_out status not permanent",
           blockers.permanent_reason_from_last_status("linkedin_signed_out:x") is None)
-    check("Eightfold OAuth-only wall still permanent", blockers.permanent_reason("stuck", NOT_SIGNED_OUT[0]) is not None)
+    check("Eightfold OAuth-only wall is still no sign-out: it is listed as a sign-in only the user can do (not dropped)",
+          blockers.permanent_reason("stuck", NOT_SIGNED_OUT[0]) is None
+          and getattr(needs_you.need_for_outcome("stuck", NOT_SIGNED_OUT[0]), "kind", None) == "signin")
 
 
 # --- runner -----------------------------------------------------------------

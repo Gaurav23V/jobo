@@ -42,7 +42,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, captcha_walls, query, run_report, runner  # noqa: E402
+from module4 import agent_driver, blockers, budget_guard, captcha_walls, needs_you, query, run_report, runner  # noqa: E402
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hcaptcha"
 PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
@@ -138,8 +138,9 @@ def test_verdict_and_rules():
     check("parked status is recognised", captcha_walls.is_parked(parked))
     check("a parked status is never read back as a permanent drop",
           blockers.permanent_reason_from_last_status(parked) is None)
-    check("captcha_wall naming no gate host is dropped like captcha_failed",
-          blockers.permanent_reason("captcha_wall", f"hCaptcha at {OTHER}") is not None)
+    check("captcha_wall naming no gate host is listed for the user like captcha_failed (never dropped, never retried)",
+          blockers.permanent_reason("captcha_wall", f"hCaptcha at {OTHER}") is None
+          and needs_you.need_for_outcome("captcha_wall", f"hCaptcha at {OTHER}").kind == "captcha")
     check("1878's real status is still a captcha:hcaptcha failure",
           run_report.signature_for("captcha_failed:Oracle Cloud application gated by hCaptcha image challenge") == "captcha:hcaptcha")
     sig = run_report.signature_for(parked)
@@ -234,13 +235,14 @@ def test_runner():
     _, spawned = _run(s2, ok)
     check("other LinkedIn jobs are not parked", spawned == [1935], str(spawned))
 
-    print("\n[7] runner: captcha_wall with no gate host is an ordinary captcha drop")
+    print("\n[7] runner: captcha_wall with no gate host is an ordinary captcha: listed for the user, uncharged, not walled")
     s3 = _session()
     j6 = _job(s3, 1936, f"https://{OTHER}/example/jobs/1")
     _run(s3, agent_driver.ApplyOutcome("captcha_wall", f"hCaptcha challenge on {OTHER}"))
     s3.refresh(j6)
-    check("charged and dropped, not parked",
-          j6.module4_attempts == 1 and j6.should_apply is False and not captcha_walls.is_parked(j6.module4_last_status),
+    check("listed for the user, not charged, not dropped, and the host is not walled",
+          j6.module4_attempts == 0 and j6.should_apply is True and not captcha_walls.is_parked(j6.module4_last_status)
+          and needs_you.need_for_status(j6.module4_last_status).kind == "captcha",
           f"{j6.module4_attempts} {j6.should_apply} {j6.module4_last_status}")
 
 

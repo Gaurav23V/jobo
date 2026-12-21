@@ -15,9 +15,10 @@ Strictly read-only and local:
 What it reuses instead of re-deriving: the verdict line scripts/daily_pipeline.sh writes
 per run (per-stage verdicts), the counter lines each stage prints into the log (collected,
 enriched, prefilter drops and reasons, triage and apply counts), the funnel's run window
-and should_apply count (module4/funnel.py compute_funnel), run-report's "needs a person"
-bucket (needs_g) and Claude-auth detection, the park prefixes the apply stage writes into
-module4_last_status, and the reply tables of module5.
+and should_apply count (module4/funnel.py compute_funnel), run-report's Claude-auth detection,
+the one "needs you" list (module4/needs_you.py list_needs: the same jobs `jobo needs` shows), the
+cool-down and email-draft parks the apply stage writes into module4_last_status (counted as
+"waiting", never as needs-you), and the reply tables of module5.
 
 Times: run logs are naive LOCAL time. jobs.first_seen_at (what the funnel window filters on)
 and job_replies.recorded_at are naive UTC, so the log's window is converted to UTC before
@@ -44,7 +45,7 @@ from sqlalchemy.orm import Session
 
 from db.models import JobModel, JobReplyModel
 from module3.claude_auth import FIX_HINT
-from module4 import address_wall, application_caps, captcha_walls, email_apply, google_forms, sent_park
+from module4 import application_caps, email_apply, needs_you
 from module4 import run_report as rr
 from module4.funnel import compute_funnel, run_window_from_log
 from policy import job_filters
@@ -115,6 +116,7 @@ STAGE_NAMES = {
     "collector": "Gmail collector",
     "jobfound": "jobfound collector",
     "replies": "reply tracking",
+    "needs_check": "needs-you check",
     "enrich": "enrich",
     "prefilter": "prefilter",
     "triage": "triage",
@@ -124,18 +126,10 @@ STAGE_NAMES = {
 }
 QUIET_VERDICTS = {"OK", "DISABLED"}
 
-# Why a person is needed, per park kind (module4_last_status prefix), most urgent first.
-PARK_KINDS = (
-    ("may_have_been_sent", "may already have been sent: check the employer's email or portal before re-running"),
-    ("needs_address", "the form needs a street address or postal code you have not given"),
-    ("needs_google_signin", "Google Form: sign in to Google once in the apply browser"),
-    ("captcha_wall", "a captcha wall that cannot be passed automatically"),
-    ("email_draft", "an email draft is waiting: send it with `jobo email-apply ID --send-draft`"),
-    ("app_cap", "waiting out the site's application cap (nothing to do)"),
-)
-# Parks that are only a cool-down: counted as set aside, never listed under "needs you".
-WAIT_ONLY = {"app_cap"}
-# run-report's needs_g signatures (stuck rows only a person can clear), in plain words.
+# Parks that only wait (a cool-down, an email draft) are never needs: they are counted in a run's
+# set-aside numbers (ASIDE_WORDS) and never listed. The needs-you list is module4/needs_you.py.
+# run-report's needs_g signatures for jobs stuck THIS run that are not on the needs-you list (a signed-out
+# LinkedIn, a photo form, ...): run-wide or policy causes, shown apart from the list.
 NEEDS_G_WORDS = {
     "personal:id_or_dob": "asks for an ID number, date of birth or marks you have not given",
     "personal:photo": "asks for a photo",
@@ -194,6 +188,7 @@ class RunStatus:
     apply: dict | None = None
     replies: dict | None = None
     needs_you: list[dict] = field(default_factory=list)
+    also_stuck: list[dict] = field(default_factory=list)  # stuck this run, only you can fix, NOT on the needs-you list
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     skipped_for: dict | None = None  # the unfinished run a SKIPPED_OVERLAP stub gave way to
@@ -377,16 +372,8 @@ def _detail(status: str, prefix: str) -> str:
     return (rest.split("|", 1)[1] if "|" in rest else rest).strip(" :")
 
 
-def _parked_kind(status: str | None, now: datetime) -> str | None:
-    """The park kind a module4_last_status belongs to, or None (an ordinary status)."""
-    if sent_park.is_parked(status):
-        return "may_have_been_sent"
-    if address_wall.is_parked(status):
-        return "needs_address"
-    if google_forms.is_parked(status):
-        return "needs_google_signin"
-    if captcha_walls.is_parked(status):
-        return "captcha_wall"
+def _waiting_kind(status: str | None, now: datetime) -> str | None:
+    """'email_draft' / 'app_cap' for a park that only waits (not a need), else None."""
     if email_apply.is_parked(status):
         return "email_draft"
     if application_caps.is_parked(status, now.astimezone(timezone.utc)):  # naive local -> aware UTC
@@ -394,19 +381,11 @@ def _parked_kind(status: str | None, now: datetime) -> str | None:
     return None
 
 
-def _reason_for(kind: str, status: str, company: str | None) -> str:
-    words = dict(PARK_KINDS)[kind]
-    prefixes = {
-        "may_have_been_sent": sent_park.STATUS_PREFIX,
-        "needs_address": address_wall.STATUS_PREFIX,
-        "needs_google_signin": google_forms.STATUS_PREFIX,
-        "captcha_wall": captcha_walls.STATUS_PREFIX,
-        "email_draft": email_apply.DRAFT_PREFIX,
-        "app_cap": application_caps.STATUS_PREFIX,
-    }
-    detail = _short(_detail(status, prefixes[kind]), 90)
-    # The detail of the others is the same boilerplate; only this one says what happened.
-    return f"{words} ({detail})" if detail and kind == "may_have_been_sent" else words
+def _need_reason(need: needs_you.Need) -> str:
+    """The need's plain reason; a possibly-sent job also says what the agent had done."""
+    if need.kind == needs_you.SENT_CHECK and need.detail:
+        return f"{need.reason}: {_short(need.detail, 90)}"
+    return need.reason
 
 
 # ------------------------------------------------------------------ replies
@@ -454,47 +433,51 @@ def replies_window(session: Session, lo: datetime | None, hi: datetime | None) -
 
 def needs_you_rows(
     session: Session, attempted: set[int], touched: set[int], now: datetime
-) -> tuple[list[dict], dict[str, int]]:
-    """(rows a person must act on, count of this run's touched jobs by park kind).
+) -> tuple[list[dict], dict[str, int], list[dict]]:
+    """(the needs-you list, this run's touched jobs set aside by kind, stuck-this-run extras).
 
-    Rows: every unapplied job currently parked for a person (any run: they wait until someone
-    acts), plus this run's stuck jobs that run-report files under needs_g."""
+    The list is exactly module4/needs_you.list_needs: every job waiting for a person, whatever run
+    put it there (it waits until someone acts), so it is the same set `jobo needs` prints. The
+    set-aside counts are this run's touched jobs on that list (by need kind) plus the ones that
+    only wait (cool-down, email draft). The extras are this run's stuck jobs run-report files under
+    needs_g that are NOT on the list (a signed-out LinkedIn, a photo form): causes of the run, not
+    jobs waiting for an answer."""
     out: list[dict] = []
     aside: dict[str, int] = {}
+    listed: set[int] = set()
+    for job, need in needs_you.list_needs(session):
+        listed.add(job.id)
+        if job.id in touched:
+            aside[need.kind] = aside.get(need.kind, 0) + 1
+        out.append({
+            "job_id": job.id, "company": job.company_name, "title": job.job_title, "kind": need.kind,
+            "reason": _need_reason(need), "detail": _short(need.detail, 200),
+            "link": need.link or job.job_url, "this_run": job.id in touched,
+        })
+    extras: list[dict] = []
     rows = (
         session.query(JobModel)
         .filter(JobModel.applied.isnot(True))
         .filter(JobModel.module4_last_status.isnot(None))
         .all()
     )
-    order = {k: i for i, (k, _w) in enumerate(PARK_KINDS)}
     for r in rows:
+        if r.id in listed:
+            continue
         status = r.module4_last_status or ""
-        kind = _parked_kind(status, now)
+        kind = _waiting_kind(status, now)
         if kind:
             if r.id in touched:
                 aside[kind] = aside.get(kind, 0) + 1
-            if kind in WAIT_ONLY:
-                continue
-            link = google_forms.parked_form_url(status) if kind == "needs_google_signin" else None
-            out.append({
-                "job_id": r.id, "company": r.company_name, "title": r.job_title, "kind": kind,
-                "reason": _reason_for(kind, status, r.company_name),
-                "link": link or r.job_url, "this_run": r.id in touched, "_order": order[kind],
-            })
         elif r.id in attempted and r.module4_outcome == "stuck":
             sig = rr.signature_for(status, r.company_name)
-            if rr.suggested_bucket(sig) != "needs_g":
-                continue
-            out.append({
-                "job_id": r.id, "company": r.company_name, "title": r.job_title, "kind": sig,
-                "reason": NEEDS_G_WORDS.get(sig, NEEDS_G_FALLBACK),
-                "link": r.job_url, "this_run": True, "_order": len(order),
-            })
-    out.sort(key=lambda d: (d["_order"], not d["this_run"], d["job_id"]))
-    for d in out:
-        del d["_order"]
-    return out, aside
+            if rr.suggested_bucket(sig) == "needs_g":
+                extras.append({
+                    "job_id": r.id, "company": r.company_name, "title": r.job_title, "kind": sig,
+                    "reason": NEEDS_G_WORDS.get(sig, NEEDS_G_FALLBACK), "link": r.job_url,
+                })
+    extras.sort(key=lambda d: d["job_id"])
+    return out, aside, extras
 
 
 # ------------------------------------------------------------------ schedule
@@ -762,8 +745,9 @@ def build_status(
                 st.triage["good_fits"] = fun.should_apply_total
             elif fun.should_apply_total:
                 st.triage = {"scored": None, "failed": 0, "good_fits": fun.should_apply_total}
-            rows, aside = needs_you_rows(session, seen.attempted, seen.touched, now)
+            rows, aside, extras = needs_you_rows(session, seen.attempted, seen.touched, now)
             st.needs_you = rows
+            st.also_stuck = extras
             if st.apply is not None:
                 st.apply["set_aside"] = aside
             idx = runs.index(run) if run in runs else -1
@@ -848,9 +832,9 @@ def _replies_text(rep: dict) -> str:
 
 
 ASIDE_WORDS = {
-    "needs_address": "address needed",
-    "needs_google_signin": "Google sign-in needed",
-    "captcha_wall": "captcha wall",
+    "question": "answer needed",
+    "signin": "sign-in needed",
+    "captcha": "captcha wall",
     "email_draft": "email draft",
     "app_cap": "waiting out a site's application cap",
 }
@@ -865,10 +849,10 @@ def _set_aside(a: dict) -> tuple[dict[str, int], int]:
     Both views (the detail text and the --last line) count them this way.
 
     The rows know every park kind; a log with no database falls back on its counters."""
-    aside = {k: n for k, n in a["set_aside"].items() if k != "may_have_been_sent"}
-    sent = a["set_aside"].get("may_have_been_sent", a["may_have_been_sent"])
+    aside = {k: n for k, n in a["set_aside"].items() if k != needs_you.SENT_CHECK}
+    sent = a["set_aside"].get(needs_you.SENT_CHECK, a["may_have_been_sent"])
     if not a["set_aside"]:
-        aside = {k: a[f] for k, f in (("captcha_wall", "captcha_parked"), ("needs_address", "address_parked")) if a.get(f)}
+        aside = {k: a[f] for k, f in (("captcha", "captcha_parked"), ("question", "address_parked")) if a.get(f)}
     return aside, sent
 
 
@@ -940,6 +924,15 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
         lines.append("")
     elif not any("database" in n for n in st.notes):
         lines += ["Nothing needs you.", ""]
+    if st.also_stuck:
+        lines.append(f"Also stuck this run, only you can fix it (not on the needs-you list) ({len(st.also_stuck)})")
+        for d in st.also_stuck[:LIST_CAP]:
+            label = f"#{d['job_id']} {d['company'] or '?'}" + (f" - {d['title']}" if d["title"] else "")
+            lines.append(f"  {label}: {d['reason']}")
+            lines.append(f"    {d['link']}")
+        if len(st.also_stuck) > LIST_CAP:
+            lines.append(f"  ... and {len(st.also_stuck) - LIST_CAP} more (use --json)")
+        lines.append("")
 
     problems = st.problems + (extra_problems or [])
     if problems:

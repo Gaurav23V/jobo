@@ -26,9 +26,12 @@ profile opens them. So the job is PARKED instead of dropped:
 
   * no attempt is charged and should_apply stays 1;
   * the form URL is recorded in module4_last_status;
-  * each run skips a parked job WITHOUT spawning an agent, unless the apply
-    browser is now signed in to Google (session cookie present) or the form
-    has started answering 200 signed out (the owner changed the setting).
+  * each run skips a parked job WITHOUT spawning an agent. It is on the needs-you
+    list (module4/needs_you.py): once the apply browser is signed in to Google
+    (or the owner opened the form), `jobo needs answer JOB done` queues it once
+    more, and `--job-id` runs it on purpose. (Until the needs-you list a run
+    released it by itself when the browser's Google cookie or the form's own
+    answer changed; that automatic release is gone.)
 
 Detection never reads cookie values, only whether Google's session cookie
 names exist.
@@ -233,16 +236,3 @@ def page_urls(cdp_url: str) -> list[str]:
     except Exception:  # noqa: BLE001 - any failure means "no tabs known"
         return []
     return [str(t.get("url") or "") for t in tabs if t.get("type") == "page"]
-
-
-def release_reason(last_status: str | None, cdp_url: str) -> str | None:
-    """Why a parked job may be attempted now, or None to keep it parked."""
-    signed_in = browser_signed_in(cdp_url)
-    if signed_in:
-        return "apply browser is signed in to Google"
-    form = parked_form_url(last_status)
-    if form:
-        pr = probe_form(form)
-        if pr.state == OPEN:
-            return f"form now opens signed out ({pr.reason})"
-    return None

@@ -44,8 +44,9 @@ How a job gets here:
     (walled_host_for_url); so is a LinkedIn job the parallel router finds
     applying on a site-wall host.
 
-A parked job keeps should_apply and its attempts; runs skip it. It needs a
-policy call from G to go further (no captcha-solving service without
+A parked job keeps should_apply and its attempts; runs skip it. It is on the needs-you
+list (module4/needs_you.py): the person applies on the site (`jobo needs applied JOB`) or
+skips it. Going further needs a policy call from G (no captcha-solving service without
 asking G). `--job-id` / `--force` still reach it, for testing.
 """
 

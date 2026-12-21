@@ -17,17 +17,24 @@ def _stamp_outcome(job: JobModel) -> None:
 
 
 def mark_applied(
-    session: Session, job: JobModel, *, dry_run: bool = False, status: str = "submitted"
+    session: Session,
+    job: JobModel,
+    *,
+    dry_run: bool = False,
+    status: str = "submitted",
+    submitted_at: datetime | None = None,
 ) -> None:
     """A real application was sent for this job.
 
     ONLY call this for a genuine submission. A dead listing is terminal too,
     but it sent nothing - use mark_closed() for that. `status` may carry a
     receipt after "submitted:" (an emailed application's Gmail message id).
+    `submitted_at` (naive local time) is when it went out, when that is not now
+    (`jobo needs applied --on DATE`); reply tracking matches mail against it.
     """
     job.applied = True
     job.module4_last_status = status
-    job.module4_submitted_at = datetime.now()
+    job.module4_submitted_at = submitted_at or datetime.now()
     _stamp_outcome(job)
     if not dry_run:
         session.add(job)

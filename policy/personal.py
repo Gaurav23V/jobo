@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,77 @@ def candidate_facts() -> str:
     except OSError:
         return ""
     return text.strip("\n")
+
+
+ANSWERS_HEADER = "Answers you gave jobo (jobo needs answer; reuse them on any form):"
+
+
+def clean_label(label: str) -> str:
+    """One line, no ':' (it ends the label in the facts file), no surrounding punctuation."""
+    return " ".join(str(label or "").replace(":", "-").split()).strip(" -")
+
+
+def save_answer(label: str, answer: str) -> Path:
+    """Record an answer the person gave, as a line of the private candidate facts.
+
+    The apply agent reads candidate_facts.md as ground truth (module4/prompts*.py), and the
+    code-side guards (policy/made_up_values.py, the hermes_plugin fact guard) read the same
+    text, so a value saved here is both usable and allowed on every later form. The line goes
+    under ANSWERS_HEADER as '- <label>: <answer>' (extra lines of a multi-line answer are
+    indented two spaces, like the rest of the file); the same label (ignoring case and
+    spacing) replaces its line instead of adding another. The answer is stored as given, only
+    trimmed. Never writes into personal.example/, whatever the environment says.
+    """
+    if is_example():
+        raise SystemExit(
+            f"jobo: refusing to write an answer into the example person's facts ({personal_dir()}); "
+            "run ./setup.sh or point JOBO_PERSONAL_DIR at your own config"
+        )
+    label = clean_label(label)
+    lines_in = [ln.rstrip() for ln in str(answer or "").strip().splitlines() if ln.strip()]
+    if not label or not lines_in:
+        raise ValueError("an answer needs a label and some text")
+    entry = [f"- {label}: {lines_in[0].strip()}"] + [f"  {ln.strip()}" for ln in lines_in[1:]]
+
+    target = path(FACTS_FILE)
+    try:
+        text = target.read_text(encoding="utf-8")
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        text, mode = "", 0o600
+    lines = text.splitlines()
+    head = next((i for i, ln in enumerate(lines) if ln.strip() == ANSWERS_HEADER), None)
+    if head is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ([""] if lines else []) + [ANSWERS_HEADER] + entry
+    else:
+        end = head + 1
+        while end < len(lines) and (lines[end].startswith("- ") or lines[end].startswith("  ")):
+            end += 1
+        starts = [i for i in range(head + 1, end) if lines[i].startswith("- ")] + [end]
+        for a, b in zip(starts, starts[1:]):
+            if clean_label(lines[a][2:].split(":", 1)[0]).lower() == label.lower():
+                lines[a:b] = entry
+                break
+        else:
+            lines[end:end] = entry
+    # The facts are private: the temp file is born 0600 (mkstemp opens it O_CREAT|O_EXCL, mode 0600,
+    # under a unique name) and only then takes the live file's mode, so it is never readable by others
+    # even for a moment and two writers never share a temp name.
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def profile_path() -> Path:

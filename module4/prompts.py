@@ -408,6 +408,17 @@ which is more than manual clicking can do.
   if the form will not go on without it, stop and report:
       STATUS: stuck
       DETAIL: <site> requires <field>, which is not in the candidate facts
+- The same goes for any REQUIRED question whose true answer is not in the candidate
+  facts: a personal detail, a factual question the facts do not cover, a question
+  none of whose options is true for the candidate, an essay the facts cannot
+  answer truthfully. Never guess, never pick an option that is not true, never
+  write something invented. Leave it empty and go on; only if the form will not
+  go on without it, report stuck with
+      DETAIL: <site> requires "<the exact question text>", which is not in the candidate facts
+  The person is asked and the answer is added to the candidate facts (an "Answers
+  you gave jobo" line there is their own answer: use it on any form that asks it).
+  Questions the facts DO let you answer truthfully (why this company, for example)
+  you still answer from the facts.
 - If the posting says "No longer accepting applications" or has no apply
   control, stop and report status=closed.
 - Never touch anything unrelated to this application (no messaging, no
