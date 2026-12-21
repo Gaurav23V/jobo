@@ -6,13 +6,13 @@
 ## Implementation status (shipped)
 
 - **CLI:** `python main.py enrich` or `jobo enrich` after `pip install -e .`. Flags: `--dry-run`, `--force`, `--quiet`, `--job-id`.
-- **Code:** Package `module2/` — `query.py` (pending rows), `linkedin_fetch.py` (Playwright + text extraction), `ollama_client.py` (HTTP `POST /api/generate` with `format: json` + one retry on bad JSON), `enrichment_schema.py` (Pydantic), `persist.py` (job-only `metadata_json` = LLM `job_metadata`; columns `module2_enriched_at`, `module2_model`, `module2_last_error`; `module2_attempted`), `runner.py` (orchestration).
+- **Code:** Package `module2/` — `query.py` (pending rows), `linkedin_fetch.py` (Playwright + text extraction for LinkedIn pages), `jsonld.py` (schema.org JobPosting JSON-LD finder + mapper, pure code), `page_fetch.py` (plain-HTTP read of non-LinkedIn job pages), `ollama_client.py` (HTTP `POST /api/generate` with `format: json` + one retry on bad JSON), `enrichment_schema.py` (Pydantic), `persist.py` (job-only `metadata_json` = LLM `job_metadata`; columns `module2_enriched_at`, `module2_model`, `module2_last_error`; `module2_attempted`), `runner.py` (orchestration).
 - **Setup:** Install browsers once: **`playwright install chromium`** (or `playwright install`). Configure `.env` using `.env.example` at repo root (`OLLAMA_*`, `JOBO_PLAYWRIGHT_*`, optional `JOBO_LINKEDIN_*`, optional `JOBO_ENRICH_DELAY_MS_MAX`).
-- **Verification:** Manual only — run `collector` then `enrich`; use `--dry-run` to exercise Playwright + Ollama without DB writes.
+- **Verification:** Manual only — run `collector` then `enrich`; use `--dry-run` to exercise the page read (Playwright for LinkedIn rows, a plain HTTP GET for others) + Ollama without DB writes.
 
 ---
 
-This document describes how Module 2 is intended to work: load job URLs from the database, open listing pages in a browser, extract text (not raw HTML) for the fields we care about, call a local LLM to produce structured JSON, and persist results. It reflects decisions and constraints discussed so far; anything not yet built or validated is called out explicitly.
+This document describes how Module 2 is intended to work: load job URLs from the database, open LinkedIn listing pages in a browser (other links with one plain HTTP GET), extract text (not raw HTML) for the fields we care about, call a local LLM to produce structured JSON, and persist results. It reflects decisions and constraints discussed so far; anything not yet built or validated is called out explicitly.
 
 ---
 
@@ -73,10 +73,15 @@ Using **company name, job id, or similar** from Module 1 to skip opening some UR
 ## Pipeline (high level)
 
 1. **Query** – Select every row where `module2_attempted` is false (full pending set; no `source_platform` or limit clause).
-2. **Browser** – Open `job_url` with Playwright (Python). Session handling (persistent Chromium profile, CDP attach to running browser, headless vs headed) is **implementation detail to be tuned**; see “Browser” below.
+2. **Browser** – Open a LinkedIn `job_url` with Playwright (Python); a batch with no LinkedIn row never starts the browser, and any other URL is read with one plain HTTP GET (step 4a). Session handling (persistent Chromium profile, CDP attach to running browser, headless vs headed) is **implementation detail to be tuned**; see “Browser” below.
 3. **Extract (LinkedIn-specific)** – Pull only the text (and minimal structure if needed) from regions of the page where title, company, location, and description live. **Do not** send full HTML to the LLM.
 4. **Normalize** – Single plain-text bundle (or a few labeled sections as text) suitable for the model context window.
-5. **LLM** – Prompt + desired JSON shape; model returns JSON (local **Ollama** first).
+4a. **JSON-LD first** – If the page HTML embeds a schema.org `JobPosting` (`<script type="application/ld+json">`, also inside `@graph`/lists), `module2/jsonld.py` maps it to title, company, location, date, employment type, salary, experience and description with code. Lever/Ashby-style boards and jobfound have it; LinkedIn's guest and logged-out pages do not (checked), so LinkedIn rows mostly still use Ollama. A non-LinkedIn `job_url` is read with one plain HTTP GET (`page_fetch.py`: no browser, cookies or login, UTF-8 first; a redirect to another path or an `error=` query means the posting is gone). One bad URL fails only its own row.
+   - Complete (title + company + description): **Ollama is skipped**, `module2_model = 'jsonld'`.
+   - Partial: Ollama runs, JSON-LD values win for company/title/location/date and the metadata keys it carries, `module2_model = 'jsonld+<ollama model>'`. If Ollama fails but JSON-LD (or the page scrape) gives a title, a company and a description, the JSON-LD result is saved.
+   - Absent: unchanged, Ollama only (`module2_model` = model name).
+   - Salary is kept as text; `_facts.salary` is set only for INR per year/month (as `N-M LPA`), `_facts.experience` from `monthsOfExperience` (as `N+ years`), `_facts.job_type` from `employmentType` (INR amounts under 1 lakh a year are not read as rupees), so the prefilter can use them. `_facts` is written only when at least one of them has a value; in the partial path a missing `job_type` is filled from Ollama's `employment_type` (an internship type only, as the prefilter does for rows without `_facts`). Each module 2 save replaces `_facts` with its own or removes it; other `_` keys stay.
+5. **LLM** – Prompt + desired JSON shape; model returns JSON (local **Ollama**), only when step 4a did not complete the row.
 6. **Validate** – Parse JSON with Pydantic; on failure, **one** retry via Ollama with a short “fix JSON” follow-up.
 7. **Persist** – Map into `company_name`, `job_title`, `location`, `date_released`, `metadata_json`, etc.; set **`module2_attempted = true`**; commit.
 
@@ -111,7 +116,7 @@ Using **company name, job id, or similar** from Module 1 to skip opening some UR
 ## CLI / integration
 
 - Mirror Module 1: a **Click** subcommand on `main.py` named **`enrich`** that opens a DB session, runs the pipeline over **all** rows with `module2_attempted` false, and prints a short summary (**attempted**, **succeeded**, **failed**, plus error lines when present).
-- **`--dry-run`:** Run the **full** pipeline (Playwright, extraction, Ollama, validation) but **do not** write to the database—no column updates, no `module2_attempted` changes, no commits. Log or print what would have been saved. Still uses LinkedIn and Ollama (not a lightweight “preview only” mode).
+- **`--dry-run`:** Run the **full** pipeline (page read, extraction, Ollama, validation) but **do not** write to the database—no column updates, no `module2_attempted` changes, no commits. Log or print what would have been saved. Still uses LinkedIn and Ollama (not a lightweight “preview only” mode).
 - **`--force`:** Re-run even when `module2_attempted` is true (re-process all rows).
 - **`--quiet`:** Optional; same idea as `collector` (less log noise).
 
@@ -122,6 +127,8 @@ Using **company name, job id, or similar** from Module 1 to skip opening some UR
 | Situation | Direction |
 |-----------|-----------|
 | HTTP error, timeout, login wall | Record minimal details in `metadata_json` if useful; set **`module2_attempted = true`**; do not infinite-loop. (With **`--dry-run`**, skip any DB updates.) |
+| Ollama down or unreachable | With JSON-LD (or scrape) giving title, company and description the row is still saved (`module2_model = 'jsonld'`); without them the row fails as before. |
+| Plain-fetch failures (`page_fetch.py`) | `fetch_failed: <error>` (network error, malformed URL), `http_<status>`, `posting_not_found_404`, `posting_closed` (redirected to another path or an `error=` URL; a legitimate cross-path redirect is also reported closed), `empty_page` (no readable text). Saved as `scrape: <code>`, row marked attempted. |
 | Partial JSON from LLM | Retry policy + validation; avoid writing junk into typed columns without clear rules. |
 | Page removed / 404 | Set **`module2_attempted = true`**; no automatic repeat unless `--force` (or equivalent) exists. |
 
@@ -158,3 +165,4 @@ Exact fields stored for debugging should be minimal and reviewable (e.g. error c
 | 2026-03-22 | CLI: command `enrich`; `--dry-run` = full pipeline, no DB writes. |
 | 2026-03-22 | Initial `module2` implementation, docs synced to shipped behavior. |
 | 2026-03-24 | Clarified Module 2 vs Module 3; linked `docs/module3_overview.md`. |
+| 2026-12-20 | JSON-LD JobPosting is read with code first; Ollama only for pages without it or fields it lacks (`module2/jsonld.py`, `page_fetch.py`). |

@@ -1,0 +1,64 @@
+<!-- Synthetic job page (fictional company) for the module 2 JSON-LD tests. -->
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Backend Engineer (graph)</title>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": "Umbrella Careers"
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {
+      "@type": "ListItem",
+      "position": 1,
+      "name": "Jobs"
+    }
+  ]
+}
+</script>
+<script data-n-head='ssr'  TYPE='application/ld+json'>
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "name": "Umbrella Scheduling",
+      "url": "https://example.com/"
+    },
+    {
+      "@type": "WebPage",
+      "name": "Careers"
+    },
+    {
+      "@context": "https://schema.org",
+      "@type": [
+        "JobPosting",
+        "Thing"
+      ],
+      "title": "Backend Engineer (graph)",
+      "description": "<p><strong>About the role</strong></p><p>Build and run the services behind our scheduling product. You will own features end to end, review code and talk to customers.</p><p><strong>Requirements</strong></p><ul><li>Solid Python and SQL</li><li>Experience with queues and caches</li><li>Clear written communication</li></ul>",
+      "datePosted": "2026-11-02T09:30:00Z",
+      "validThrough": "2026-12-31T23:59:59Z",
+      "hiringOrganization": {
+        "@type": "Organization",
+        "name": "Umbrella Scheduling"
+      },
+      "jobLocation": {
+        "@type": "Place",
+        "address": {
+          "@type": "PostalAddress",
+          "addressLocality": "Springfield",
+          "addressRegion": "Northshire",
+          "addressCountry": "IN"
+        }
+      },
+      "employmentType": "FULL_TIME"
+    }
+  ]
+}
+</script>
+</head><body><h1>Backend Engineer (graph)</h1><p>See the details below.</p></body></html>

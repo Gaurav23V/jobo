@@ -19,7 +19,7 @@ Gmail job alerts
       │  module1  collect  (Gmail API, read-only use of your mail)
       ▼
 data/jobs.db  (SQLite, one row per job link)
-      │  module2  read     (Playwright + a local Ollama model)
+      │  module2  read     (page JSON-LD or Playwright text, then a local Ollama model)
       ▼
 structured job fields (title, company, location, description, ...)
       │  module3  sort     (claude CLI, or Hermes)
@@ -49,11 +49,14 @@ job link as a row in `data/jobs.db`. Links already in the database are skipped.
 The OAuth scope is `gmail.modify`: jobo reads job-alert mail and marks it read;
 it never sends or deletes mail.
 
-**2. Read (`module2/`, `jobo enrich`).** Opens each new job page with
-Playwright, keeps only the page text that matters (title, company, location,
-description) and asks a small local model in [Ollama](https://ollama.com/)
-(`OLLAMA_MODEL`; `./setup.sh` sets `qwen2.5:3b`) to turn it into structured JSON.
-Each row is tried once; `--force` retries.
+**2. Read (`module2/`, `jobo enrich`).** Opens each new LinkedIn job page with
+Playwright (other links get one plain HTTP request, no browser), keeps only the
+page text that matters (title, company, location,
+description). If the page embeds a schema.org JobPosting (JSON-LD), plain code
+reads it and Ollama is skipped; otherwise a small local model in
+[Ollama](https://ollama.com/) (`OLLAMA_MODEL`; `./setup.sh` sets `qwen2.5:3b`)
+turns the text into structured JSON. LinkedIn's public pages carry no JSON-LD, so
+LinkedIn rows mostly still use Ollama. Each row is tried once; `--force` retries.
 
 **3. Sort (`module3/`, `jobo triage`).** For every enriched job:
 

@@ -7,7 +7,7 @@ into ``JobCandidate`` objects and hands them to
 Two kinds of candidate:
 
   * bare link (the LinkedIn alert email): only ``job_url`` is known. The row is
-    inserted un-enriched and module 2 (browser + Ollama) enriches it later.
+    inserted un-enriched and module 2 (browser, page JSON-LD, Ollama) enriches it later.
   * pre-enriched (jobfound): the source already has title, company, location,
     description and structured facts. ``enrichment`` carries the module 2
     shape, so the row is inserted already enriched (``module2_attempted``,
@@ -16,7 +16,7 @@ Two kinds of candidate:
 
 ``metadata_json`` contract for an enriched row (what module 3's job bundle
 reads, see module3/job_bundle.py): a flat-ish JSON object of job facts, the
-same shape module 2's Ollama step writes (``employment_type``,
+same shape module 2 writes (from page JSON-LD or the Ollama step: ``employment_type``,
 ``responsibilities``, ..., ``description_full``). Keys that start with ``_``
 are jobo bookkeeping, not job facts:
 

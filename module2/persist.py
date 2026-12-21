@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from db.models import JobModel
 from module2.enrichment_schema import EnrichmentOutput
+from sources.base import FACTS_KEY
 
 _MODULE2_LAST_ERROR_MAX_LEN = 10_000
 
@@ -68,7 +69,10 @@ def save_enrichment_result(
     """Persist Module 2 outcome.
 
     Success: ``metadata_json`` is replaced with the job-only ``job_metadata`` object
-    as JSON, keeping the old ``_``-prefixed bookkeeping keys (``_sources``); sets ``module2_enriched_at``, ``module2_model``, clears
+    as JSON, keeping the old ``_``-prefixed bookkeeping keys (``_sources``, ``_jobfound``) except ``_facts``:
+    that is always the new enrichment's own, or absent when it has none (sources/store.py only
+    writes ``_facts`` for new jobfound rows, which module 2 never selects, so an old one here
+    came from an earlier module 2 run and would be stale); sets ``module2_enriched_at``, ``module2_model``, clears
     ``module2_last_error``.
 
     Failure: leaves ``metadata_json`` unchanged; sets ``module2_last_error``;
@@ -85,8 +89,10 @@ def save_enrichment_result(
         session.commit()
         return
 
+    old = _bookkeeping_keys(job.metadata_json)
+    old.pop(FACTS_KEY, None)  # replaced by the new facts, or dropped when there are none
     job.metadata_json = json.dumps(
-        {**enrichment.job_metadata, **_bookkeeping_keys(job.metadata_json)},
+        {**enrichment.job_metadata, **old},
         default=str,
         ensure_ascii=False,
     )
