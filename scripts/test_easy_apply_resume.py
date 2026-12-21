@@ -11,21 +11,24 @@ application"), served by a local server that records what was uploaded and
 submitted, under the host www.linkedin.com (mapped to 127.0.0.1) in its own
 headless Chromium on a random port. Never 9333.
 
-The driver loop is the real one (module4.agent_driver.run_apply_agent) with
-only the model replaced by a scripted fake agent, so the real NEED_UPLOAD and
-NEED_CLICK handoffs act on the page. The Hermes plugin's pre_tool_call hook is
-called the way Hermes calls it.
+The tools are the real ToolServer's (module4/tool_server.py: upload_file,
+click_button, click, press_key, finish) driven one call at a time in place of
+the model, so the real upload and click handoffs act on the page. The guards'
+pre-call chain (module4/guards) is called through guards.pre_call.
 
-Part 1 is offline (names, rule table, prompt, plugin parsing); part 2 drives
+Part 1 is offline (names, rule table, prompt, guard parsing); part 2 drives
 the replica. On origin/main the bad path SUBMITS with resume.pdf, so the
 browser checks fail there.
 """
 from __future__ import annotations
 
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import hashlib
-import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,10 +42,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import agent_driver, prompts  # noqa: E402
+from module4 import agent_driver, guards, prompts_tools, tool_server, upload_names  # noqa: E402
+from module4.guards import resume_guard  # noqa: E402
 
 PROBE = Path(__file__).with_name("easy_apply_probe.html")
-PLUGIN_DIR = ROOT / "hermes_plugin" / "jobo-browser"
 JOB_ID = 1543
 
 results: list[bool] = []
@@ -60,13 +63,6 @@ def guarded(name, fn):
         fn()
     except Exception as e:
         check(f"{name} (raised {type(e).__name__}: {str(e)[:160]})", False)
-
-
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # --- local LinkedIn stand-in ---------------------------------------------------
@@ -171,42 +167,39 @@ class Page:
                          " return [b.left + b.width/2, b.top + b.height/2]; })()")
 
 
-# --- fake agent around the REAL driver loop -------------------------------------
+# --- the real tool server, driven call by call ------------------------------------
 
-VERDICT = "STATUS: submitted\nDETAIL: Easy Apply application submitted.\nFIELDS_FILLED_JSON: {}\n"
+WORK: list[Path] = []  # [tmp dir], set by main()
+_servers = [0]
 
 
-def drive(cdp: str, resume: Path, rounds: list, job_id: int = JOB_ID):
-    """Run agent_driver.run_apply_agent with scripted agent turns.
+def tools(cdp: str, resume: Path, job_id: int = JOB_ID):
+    """A real ToolServer for this job, on a fresh resume guard state."""
+    _servers[0] += 1
+    work = WORK[0] / f"srv{_servers[0]}"
+    work.mkdir(parents=True)
+    named = upload_names.prepare(job_id, str(resume))
+    return tool_server.ToolServer({
+        "JOBO_TOOL_CDP_URL": cdp, "JOBO_TOOL_JOB_ID": str(job_id), "JOBO_TOOL_RESUME": named,
+        "JOBO_TOOL_RESULT": str(work / "result.json"), "JOBO_TOOL_STATE": str(work / "state.json"),
+        "JOBO_RESUME_GUARD_FILE": str(work / "resume_guard.json")})
 
-    Each round is a string (agent output) or a callable(prompt) -> string, so
-    a round can act on the page first (a real agent clicking Next)."""
-    prompts_seen: list[str] = []
 
-    def run_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        prompts_seen.append(prompt)
-        i = len(prompts_seen) - 1
-        r = rounds[i] if i < len(rounds) else VERDICT
-        out = r(prompt) if callable(r) else r
-        return "session_id: s1\n" + out, False
+def call(server, name: str, **args) -> tuple[bool, str]:
+    """One tool call -> (is_error, text)."""
+    res = server.call_tool(name, args)
+    return bool(res.get("isError")), "\n".join(c.get("text", "[image]") for c in res["content"])
 
-    saved = (agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls)
-    agent_driver._run_hermes = run_hermes
-    agent_driver._dump_debug_transcript = lambda *a, **k: None
-    agent_driver.session_api_calls = lambda *a, **k: 1
-    try:
-        out = agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK", cdp_url=cdp,
-                                           job_id=job_id, resume_path=str(resume))
-    finally:
-        agent_driver._run_hermes, agent_driver._dump_debug_transcript, agent_driver.session_api_calls = saved
-    return out, prompts_seen
+
+def verdict(detail: str = "Easy Apply application submitted.", job_id: int = JOB_ID):
+    """The agent says 'submitted': the outcome the driver would record, resume rule applied."""
+    return agent_driver._check_resume_rule(agent_driver.ApplyOutcome("submitted", detail), job_id)
 
 
 # --- part 1: offline ---------------------------------------------------------------
 
 
 def test_names(resume: Path):
-    from module4 import upload_names
     name = upload_names.upload_name(JOB_ID, resume)
     sha = hashlib.sha256(resume.read_bytes()).hexdigest()
     check("upload name is Alex_Example_Resume_<job>_<sha6>.pdf",
@@ -222,7 +215,7 @@ def test_names(resume: Path):
 
 
 def test_rule():
-    g = _load("rg_offline", PLUGIN_DIR / "resume_guard.py")
+    g = resume_guard
     ours = f"Alex_Example_Resume_{JOB_ID}_abc123.pdf"
     card = lambda n, c: {"name": n, "checked": c}  # noqa: E731
     pre = {"modal": True, "cards": [card("resume.pdf", True), card(ours, False)], "selected": ["resume.pdf"]}
@@ -247,35 +240,33 @@ def test_rule():
 
 
 def test_prompt(resume: Path):
-    sp = prompts.SYSTEM_PROMPT
-    check("prompt: Easy Apply resume step always asks NEED_UPLOAD: resume",
-          "LinkedIn Easy Apply resume step" in sp and "NEED_UPLOAD: resume" in sp and "pre-selects one" in sp)
+    sp = " ".join(prompts_tools.system_prompt().split())
+    check("prompt: Easy Apply resume step always calls upload_file('resume')",
+          "LinkedIn Easy Apply resume step" in sp and "upload_file('resume')" in sp and "pre-selects one" in sp)
     check("prompt: never click another card / never deselect ours",
           "never click another resume card and never deselect ours" in sp)
     check("prompt: generic rule for every ATS (saved resume / resume from profile)",
           "use resume from profile" in sp and "previously saved resume" in sp)
-    from module4 import upload_names
     named = upload_names.prepare(JOB_ID, str(resume))
-    up = prompts.user_prompt(job_id=JOB_ID, company="Acme", title="Dev", url="u", resume_path=named, cover_path=None)
+    up = prompts_tools.user_prompt(job_id=JOB_ID, company="Acme", title="Dev", url="u", resume_path=named, cover_path=None)
     check("task prompt names this job's upload file", f"resume_upload_name: {Path(named).name}" in up, up[:300])
     check("no em dash in the prompt", "\u2014" not in sp.replace("No em dashes (\u2014), ever", ""))
 
 
-def test_plugin_parsing():
-    plugin = _load("jobo_browser_plugin_resume_t", PLUGIN_DIR / "__init__.py")
-    rg = plugin.resume_guard
-    plugin.account_guard.remember_refs('- button "Submit application" [ref=e9]\n- button "Next" [ref=e10]')
-    gated = lambda t, a: rg._submit_attempt(t, a, plugin._ref_name)[0]  # noqa: E731
-    check("plugin: browser_click on the Submit ref is gated", gated("browser_click", {"ref": "@e9"}))
-    check("plugin: browser_click on Next is not gated", not gated("browser_click", {"ref": "e10"}))
-    check("plugin: a console script clicking Submit is gated",
+def test_guard_parsing():
+    rg = resume_guard
+    guards.account_guard.remember_refs('- button "Submit application" [ref=e9]\n- button "Next" [ref=e10]')
+    gated = lambda t, a: rg._submit_attempt(t, a, guards.ref_name)[0]  # noqa: E731
+    check("guards: a click on the Submit ref is gated", gated("browser_click", {"ref": "@e9"}))
+    check("guards: a click on Next is not gated", not gated("browser_click", {"ref": "e10"}))
+    check("guards: a console script clicking Submit is gated",
           gated("browser_console", {"expression": "[...document.querySelectorAll('button')].find(b=>/Submit/.test(b.innerText)).click()"}))
-    check("plugin: a read-only console script is not gated",
+    check("guards: a read-only console script is not gated",
           not gated("browser_console", {"expression": "document.title"}))
     old = os.environ.pop("JOBO_UPLOAD_RESUME_NAME", None)
     try:
-        check("plugin: outside a jobo apply run the guard does nothing",
-              rg.check_tool_call("browser_click", {"ref": "e9"}, plugin._ref_name) is None)
+        check("guards: outside a jobo apply run the guard does nothing",
+              rg.check_tool_call("browser_click", {"ref": "e9"}, guards.ref_name) is None)
     finally:
         if old is not None:
             os.environ["JOBO_UPLOAD_RESUME_NAME"] = old
@@ -291,52 +282,45 @@ def test_bad_path_single_step(cdp, srv, page, base, resume):
     page.open_modal()
     check("replica: resume.pdf is pre-selected and the DOM has no file input",
           page.selected() == "resume.pdf" and page.eval("document.querySelectorAll('input[type=file]').length") == 0)
-    names = {}
-
-    def after_refusal(prompt):
-        names["refusal"] = prompt
-        names["sel_after_refusal"] = page.selected()
-        return "NEED_UPLOAD: resume"
-
-    def after_upload(prompt):
-        names["upload_reply"] = prompt
-        names["sel_after_upload"] = page.selected()
-        return "NEED_CLICK: Submit application"
-
-    out, seen = drive(cdp, resume, ["NEED_CLICK: Submit application", after_refusal, after_upload])
-    from module4 import upload_names
+    s = tools(cdp, resume)
+    _, first = call(s, "click_button", label="Submit application")
+    sel_after_refusal = page.selected()
+    _, upload_reply = call(s, "upload_file", kind="resume")
+    sel_after_upload = page.selected()
+    call(s, "click_button", label="Submit application")
     want = upload_names.upload_name(JOB_ID, resume)
     sha = hashlib.sha256(resume.read_bytes()).hexdigest()
-    first = names.get("refusal", "")
-    check("bad path: NEED_CLICK Submit with the saved resume.pdf selected is REFUSED (no click sent)",
+    check("bad path: click_button Submit with the saved resume.pdf selected is REFUSED (no click sent)",
           first.startswith("CLICK_FAILED") and "Easy Apply Submit refused" in first
-          and "resume.pdf" in first and names.get("sel_after_refusal") == "resume.pdf",
+          and "resume.pdf" in first and sel_after_refusal == "resume.pdf",
           first[:200] or f"submits={srv.submits}")
-    check("refusal tells the agent to NEED_UPLOAD: resume", "NEED_UPLOAD: resume" in first)
+    check("refusal tells the agent to call upload_file('resume')", "upload_file" in first, first[:300])
     check("upload: the server received exactly one file, named for this job",
           [u["name"] for u in srv.uploads] == [want], str(srv.uploads))
     check("upload: the uploaded bytes are the job's own resume (sha256 match)",
           bool(srv.uploads) and srv.uploads[0]["sha256"] == sha)
     check("upload: our new card is the selected one and the agent is told so",
-          names.get("sel_after_upload") == want and names.get("upload_reply", "").startswith("UPLOAD_DONE")
-          and want in names.get("upload_reply", ""), names.get("upload_reply", "")[:200])
+          sel_after_upload == want and upload_reply.startswith("UPLOAD_DONE") and want in upload_reply,
+          upload_reply[:200])
     check("submit: exactly one application sent, carrying our uploaded file",
           len(srv.submits) == 1 and srv.submits[0].get("resume") == want and srv.submits[0].get("upload_id"),
           str(srv.submits))
+    out = verdict()
     check("outcome records the verified Easy Apply upload, no rule violation",
-          out.status == "submitted" and out.easy_apply_resume_verified and out.resume_uploads_ok == 1
-          and not out.resume_rule_violation, f"{out}")
+          out.easy_apply_resume_verified and out.resume_uploads_ok == 1 and not out.resume_rule_violation, f"{out}")
 
 
 def test_never_uploads(cdp, srv, page, base, resume):
     srv.reset()
     page.goto(base + "/jobs/view/1/?steps=1")
     page.open_modal()
-    out, seen = drive(cdp, resume, ["NEED_CLICK: Submit application", "NEED_CLICK", "NEED_CLICK: Submit application",
-                                    "NEED_CLICK: Submit application", "NEED_CLICK: Submit application"])
-    refused = [p for p in seen[1:] if "Easy Apply Submit refused" in p]
-    check("an agent that never uploads can NEVER submit (5 attempts incl. a blank NEED_CLICK)",
+    s = tools(cdp, resume)
+    replies = [call(s, "click_button", label=label)[1]
+               for label in ("Submit application", "", "Submit application", "Submit application", "Submit application")]
+    refused = [r for r in replies if "Easy Apply Submit refused" in r]
+    check("an agent that never uploads can NEVER submit (5 attempts incl. a blank click_button)",
           not srv.submits and len(refused) >= 4, f"submits={srv.submits} refused={len(refused)}")
+    out = verdict()
     check("its claimed 'submitted' verdict is flagged as a resume-rule violation",
           bool(out.resume_rule_violation) and "Easy Apply" in out.resume_rule_violation, out.resume_rule_violation)
 
@@ -346,90 +330,62 @@ def test_switch_back(cdp, srv, page, base, resume):
     srv.reset()
     page.goto(base + "/jobs/view/1/?steps=1&autoselect=0")
     page.open_modal()
-    from module4 import upload_names
     want = upload_names.upload_name(JOB_ID, resume)
-    st = {}
-
-    def pick_old(prompt):
-        st["after_upload"] = page.selected()
-        page.eval("document.querySelectorAll('#modal fieldset input[type=radio]')[1].click()")  # an old card
-        st["picked"] = page.selected()
-        return "NEED_CLICK: Submit application"
-
-    def reupload(prompt):
-        st["refusal"] = prompt
-        return "NEED_UPLOAD: resume"
-
-    def submit(prompt):
-        st["reupload"] = prompt
-        st["after_reupload"] = page.selected()
-        return "NEED_CLICK: Submit application"
-
-    out, seen = drive(cdp, resume, ["NEED_UPLOAD: resume", pick_old, reupload, submit])
+    s = tools(cdp, resume)
+    call(s, "upload_file", kind="resume")
+    after_upload = page.selected()
+    page.eval("document.querySelectorAll('#modal fieldset input[type=radio]')[1].click()")  # an old card
+    picked = page.selected()
+    _, refusal = call(s, "click_button", label="Submit application")
+    _, reupload = call(s, "upload_file", kind="resume")
+    after_reupload = page.selected()
+    call(s, "click_button", label="Submit application")
     check("upload that LinkedIn does not auto-select: the driver selects our card itself",
-          st.get("after_upload") == want, str(st.get("after_upload")))
+          after_upload == want, str(after_upload))
     check("agent switches to an old saved card: Submit refused again",
-          st.get("picked") != want and "Easy Apply Submit refused" in st.get("refusal", ""), st.get("refusal", "")[:160])
-    check("NEED_UPLOAD again re-selects our card without a second upload",
-          st.get("after_reupload") == want and len(srv.uploads) == 1 and "ALREADY_ATTACHED" in st.get("reupload", ""),
-          f"{st.get('reupload', '')[:120]} uploads={len(srv.uploads)}")
+          picked != want and "Easy Apply Submit refused" in refusal, refusal[:160])
+    check("upload_file again re-selects our card without a second upload",
+          after_reupload == want and len(srv.uploads) == 1 and "ALREADY_ATTACHED" in reupload,
+          f"{reupload[:120]} uploads={len(srv.uploads)}")
     check("then exactly one submission, with our file",
           len(srv.submits) == 1 and srv.submits[0].get("resume") == want, str(srv.submits))
 
 
 def test_multi_step(cdp, srv, page, base, resume):
-    from module4 import upload_names
     want = upload_names.upload_name(JOB_ID, resume)
     # Agent skips the resume step entirely, reaches Review.
     srv.reset()
     page.goto(base + "/jobs/view/1/?steps=4")
     page.open_modal()
-
-    def to_review(prompt):
-        for _ in range(3):
-            page.eval("[...document.querySelectorAll('#modal footer button')].find(b => !b.classList.contains('hidden') && /Next|Review/.test(b.innerText)).click()")
-            time.sleep(0.1)
-        return "NEED_CLICK: Submit application"
-
-    st = {}
-
-    def note(prompt):
-        st["refusal"] = prompt
-        return "STATUS: stuck\nDETAIL: refused\nFIELDS_FILLED_JSON: {}\n"
-
-    out, _ = drive(cdp, resume, [to_review, note])
+    for _ in range(3):
+        page.eval("[...document.querySelectorAll('#modal footer button')].find(b => !b.classList.contains('hidden') && /Next|Review/.test(b.innerText)).click()")
+        time.sleep(0.1)
+    s = tools(cdp, resume)
+    _, refusal = call(s, "click_button", label="Submit application")
     review = page.eval("document.getElementById('review').innerText")
     check("multi-step: Review shows resume.pdf (resume step skipped) -> Submit refused",
-          "resume.pdf" in (review or "") and "Easy Apply Submit refused" in st.get("refusal", "") and not srv.submits,
-          f"{review!r} {st.get('refusal', '')[:120]}")
+          "resume.pdf" in (review or "") and "Easy Apply Submit refused" in refusal and not srv.submits,
+          f"{review!r} {refusal[:120]}")
 
     # Proper flow: Next to the resume step, upload, Next, Review, Submit.
     srv.reset()
     page.goto(base + "/jobs/view/1/?steps=4")
     page.open_modal()
-
-    def to_resume(prompt):
-        page.eval("document.getElementById('next').click()")
-        return "NEED_UPLOAD: resume"
-
-    def forward(prompt):
-        st["upload"] = prompt
-        page.eval("document.getElementById('next').click()")
-        page.eval("document.getElementById('reviewbtn').click()")
-        st["review"] = page.eval("document.getElementById('review').innerText")
-        return "NEED_CLICK: Submit application"
-
-    out, _ = drive(cdp, resume, [to_resume, forward])
+    s = tools(cdp, resume)
+    page.eval("document.getElementById('next').click()")
+    _, upload = call(s, "upload_file", kind="resume")
+    page.eval("document.getElementById('next').click()")
+    page.eval("document.getElementById('reviewbtn').click()")
+    review = page.eval("document.getElementById('review').innerText")
+    call(s, "click_button", label="Submit application")
     check("multi-step: upload on the resume step, Review shows our file, one submission with it",
-          st.get("upload", "").startswith("UPLOAD_DONE") and want in (st.get("review") or "")
+          upload.startswith("UPLOAD_DONE") and want in (review or "")
           and len(srv.submits) == 1 and srv.submits[0].get("resume") == want,
-          f"{st.get('upload', '')[:100]} {st.get('review')!r} {srv.submits}")
+          f"{upload[:100]} {review!r} {srv.submits}")
 
 
-def test_plugin_veto(cdp, srv, page, base, resume, tmp: Path):
-    from module4 import upload_names
+def test_guard_veto(cdp, srv, page, base, resume, tmp: Path):
     named = Path(upload_names.prepare(JOB_ID, str(resume)))
-    plugin = _load("jobo_browser_plugin_resume_live", PLUGIN_DIR / "__init__.py")
     state = tmp / "guard_state.json"
     state.write_text(json.dumps({"verified": False}))
     env = {"BROWSER_CDP_URL": cdp, "JOBO_UPLOAD_RESUME_NAME": named.name, "JOBO_RESUME_GUARD_FILE": str(state)}
@@ -439,28 +395,29 @@ def test_plugin_veto(cdp, srv, page, base, resume, tmp: Path):
         srv.reset()
         page.goto(base + "/jobs/view/1/?steps=1")
         page.open_modal()
-        plugin.account_guard.remember_refs('- button "Submit application" [ref=e9]\n- button "Upload resume" [ref=e8]')
+        guards.reset_job_state()
+        guards.account_guard.remember_refs('- button "Submit application" [ref=e9]\n- button "Upload resume" [ref=e8]')
         x, y = page.submit_point()
-        blocked = plugin._pre_tool_call("browser_click", {"ref": "@e9"})
-        check("plugin veto: browser_click Submit with saved resume.pdf selected is BLOCKED",
-              (blocked or {}).get("action") == "block" and "resume.pdf" in blocked.get("message", ""), str(blocked)[:200])
-        cdpm = plugin._pre_tool_call("browser_cdp", {"method": "Input.dispatchMouseEvent",
-                                                     "params": {"type": "mousePressed", "x": x, "y": y}})
-        check("plugin veto: a raw CDP mouse press on Submit is BLOCKED", (cdpm or {}).get("action") == "block")
-        js = plugin._pre_tool_call("browser_console", {"expression": "document.getElementById('submit').click()"})
-        check("plugin veto: a console script clicking Submit is BLOCKED", (js or {}).get("action") == "block")
-        check("plugin veto: clicking 'Upload resume' is never blocked",
-              plugin._pre_tool_call("browser_click", {"ref": "e8"}) is None)
-        check("plugin veto: a mouse press elsewhere is not blocked",
-              plugin._pre_tool_call("browser_cdp", {"method": "Input.dispatchMouseEvent",
-                                                    "params": {"type": "mousePressed", "x": 5, "y": 5}}) is None)
+        blocked = guards.pre_call("browser_click", {"ref": "@e9"})
+        check("guard veto: a click on Submit with saved resume.pdf selected is BLOCKED",
+              bool(blocked) and "resume.pdf" in blocked, str(blocked)[:200])
+        cdpm = guards.pre_call("browser_cdp", {"method": "Input.dispatchMouseEvent",
+                                               "params": {"type": "mousePressed", "x": x, "y": y}})
+        check("guard veto: a raw CDP mouse press on Submit is BLOCKED", bool(cdpm))
+        js = guards.pre_call("browser_console", {"expression": "document.getElementById('submit').click()"})
+        check("guard veto: a console script clicking Submit is BLOCKED", bool(js))
+        check("guard veto: clicking 'Upload resume' is never blocked",
+              guards.pre_call("browser_click", {"ref": "e8"}) is None)
+        check("guard veto: a mouse press elsewhere is not blocked",
+              guards.pre_call("browser_cdp", {"method": "Input.dispatchMouseEvent",
+                                              "params": {"type": "mousePressed", "x": 5, "y": 5}}) is None)
         # Now upload ours through the driver path and re-check.
         from module4 import easy_apply
         res = easy_apply.upload_and_select(cdp, str(named))
         check("easy_apply.upload_and_select attaches the uniquely named file and selects its card",
               res is not None and res.ok and page.selected() == named.name, res and res.detail)
-        check("plugin veto lifts once our card is selected",
-              plugin._pre_tool_call("browser_click", {"ref": "e9"}) is None)
+        check("guard veto lifts once our card is selected",
+              guards.pre_call("browser_click", {"ref": "e9"}) is None)
         check("nothing was submitted by any guard check", not srv.submits, str(srv.submits))
     finally:
         for k, v in old.items():
@@ -470,8 +427,25 @@ def test_plugin_veto(cdp, srv, page, base, resume, tmp: Path):
                 os.environ[k] = v
 
 
+def test_tool_veto(cdp, srv, page, base, resume):
+    """The same veto through the agent's own click tool, on the live page."""
+    srv.reset()
+    page.goto(base + "/jobs/view/1/?steps=1")
+    page.open_modal()
+    s = tools(cdp, resume)
+    _, view = call(s, "view_page")
+    ref = lambda name: re.search(rf'- button "{name}"[^\n]*?\[ref=(e\d+)\]', view).group(1)  # noqa: E731
+    err, text = call(s, "click", ref=ref("Submit application"))
+    check("tool veto: click on Submit with saved resume.pdf selected is refused, nothing sent",
+          err and "resume.pdf" in text and not srv.submits and page.selected() == "resume.pdf", text[:200])
+    call(s, "upload_file", kind="resume")
+    _, view = call(s, "view_page")
+    err, text = call(s, "click", ref=ref("Submit application"))
+    check("tool veto lifts once our card is selected: the same click sends one application",
+          not err and len(srv.submits) == 1, f"{text[:160]} {srv.submits}")
+
+
 def test_other_sites(cdp, srv, page, base, resume):
-    from module4 import upload_names
     want = upload_names.upload_name(JOB_ID, resume)
     # Same modal markup but NOT on linkedin.com: the Easy Apply gate stays out
     # of the way. The form has an "Upload resume" field and nothing was
@@ -479,24 +453,19 @@ def test_other_sites(cdp, srv, page, base, resume):
     srv.reset()
     page.goto(f"http://127.0.0.1:{srv.port}/jobs/view/1/?steps=1")
     page.open_modal()
-    out, seen = drive(cdp, resume, ["NEED_CLICK: Submit application"])
-    reply = seen[1] if len(seen) > 1 else ""
+    s = tools(cdp, resume)
+    _, reply = call(s, "click_button", label="Submit application")
     check("non-LinkedIn site: no Easy Apply refusal; the external resume gate holds Submit",
           not srv.submits and "Easy Apply Submit refused" not in reply
           and "Submit refused, resume not verified" in reply,
           f"{srv.submits} {reply[:120]}")
     # Generic ATS input: the uniquely named copy is what lands in the input.
     page.goto(f"http://127.0.0.1:{srv.port}/ats")
-    st = {}
-
-    def note(prompt):
-        st["reply"] = prompt
-        return VERDICT
-
-    drive(cdp, resume, ["NEED_UPLOAD: resume", note])
+    s = tools(cdp, resume)
+    _, reply = call(s, "upload_file", kind="resume")
     got = page.eval("document.getElementById('resume').files[0] && document.getElementById('resume').files[0].name")
-    check("generic ATS: NEED_UPLOAD attaches the job-named copy (file chip shows the job id)",
-          got == want and st.get("reply", "").startswith("UPLOAD_DONE"), f"{got} {st.get('reply', '')[:120]}")
+    check("generic ATS: upload_file attaches the job-named copy (file chip shows the job id)",
+          got == want and reply.startswith("UPLOAD_DONE"), f"{got} {reply[:120]}")
 
 
 def main() -> int:
@@ -506,16 +475,17 @@ def main() -> int:
         resume = tmp / "artifacts" / str(JOB_ID) / "resume.pdf"
         resume.parent.mkdir(parents=True)
         resume.write_bytes(b"%PDF-1.4\n% jobo easy apply regression resume\n" + os.urandom(64) + b"\n%%EOF\n")
+        WORK[:] = [tmp / "work"]
 
         guarded("names", lambda: test_names(resume))
         guarded("rule", test_rule)
         guarded("prompt", lambda: test_prompt(resume))
-        guarded("plugin parsing", test_plugin_parsing)
+        guarded("guard parsing", test_guard_parsing)
 
         srv = Server()
         profile = tmp / "profile"
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,1000", "--user-data-dir=" + str(profile),
              f"--host-resolver-rules=MAP www.linkedin.com 127.0.0.1:{srv.port}, MAP * ~NOTFOUND, "
              "EXCLUDE localhost, EXCLUDE 127.0.0.1",
@@ -536,7 +506,8 @@ def main() -> int:
             guarded("never uploads", lambda: test_never_uploads(cdp, srv, page, base, resume))
             guarded("switch back", lambda: test_switch_back(cdp, srv, page, base, resume))
             guarded("multi step", lambda: test_multi_step(cdp, srv, page, base, resume))
-            guarded("plugin veto", lambda: test_plugin_veto(cdp, srv, page, base, resume, tmp))
+            guarded("guard veto", lambda: test_guard_veto(cdp, srv, page, base, resume, tmp))
+            guarded("tool veto", lambda: test_tool_veto(cdp, srv, page, base, resume))
             guarded("other sites", lambda: test_other_sites(cdp, srv, page, base, resume))
         finally:
             proc.terminate()

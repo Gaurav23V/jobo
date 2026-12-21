@@ -60,7 +60,7 @@ OTHER_DETAILS = [
     ("Microsoft's Eightfold careers site only offers OAuth sign-up (Microsoft, LinkedIn, Google, Facebook), no email/password option", "listed"),
     ("Google Careers apply flow forces sign-in to a Google Account with no email/password ATS option; account creation requires phone/SMS verification", None),
     # The OAuth-only wall in its button wording (job 2046's shape): permanent
-    # by the prompts.py policy since GHO-76, and still not a Google Form wall.
+    # by the apply prompt's policy since GHO-76, and still not a Google Form wall.
     ("Workable portal only offers Continue with Google sign-in, no email/password option", "listed"),
     ("Lever careers site is SSO-only via Google Workspace", "listed"),
     ("Google Form fully filled but the Submit click did not register", None),
@@ -149,7 +149,8 @@ def _run(s, *, outcome=None, signed_in=False, tabs=(), form_open=False, **run_kw
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=SimpleNamespace(should_skip=False)))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))

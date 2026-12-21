@@ -27,7 +27,7 @@ done
 # Works on Linux (cron) and macOS. Paths are
 # derived from $HOME and this script's location, never hardcoded.
 OS=$(uname -s)
-export PATH="$HOME/.hermes/node/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 if [ "$OS" = "Darwin" ]; then
   # cron/launchd on macOS start with a bare PATH; add Homebrew (pandoc,
   # chromium, pdfinfo), /usr/local/bin (ollama) and the per-user TinyTeX.
@@ -283,23 +283,11 @@ if ! run_stage "triage" triage --quiet; then
   [ "$STAGE_RC" -eq 77 ] && stop_claude_auth "apply:SKIPPED_CLAUDE_AUTH"
 fi
 
-# Without Hermes' Claude plugin turning off Claude Code's session-title request,
-# every apply agent answers with a session-title JSON and no verdict (GHO-10).
-# Plugin 0.3.1 does it upstream; a plugin or Claude Code update could undo it.
-# (The stage keeps its old name: run-report and the failure ledger key on it.)
-if python3 -I -B "$REPO/scripts/check_directsdk_title.py" >> "$LOG" 2>&1; then
-  STAGE_VERDICTS+=("directsdk_patch:OK")
-else
-  log "!!! directsdk title fix missing - applies may all end verdict-less, see GHO-10 / GHO-53 !!!"
-  STAGE_VERDICTS+=("directsdk_patch:FAILED")
-  FAILED=1
-fi
-
 # Stage 4: apply to should_apply jobs not yet applied. Pacing ~30-45s between
 # two real submissions to the same apply host (module4/runner.py); dead
 # listings, failures and jobs on other hosts do not wait.
 # A cheap preflight skips provably-closed LinkedIn postings without spawning
-# an agent, and email-OTP walls are resolved via the NEED_OTP handoff.
+# an agent, and email-OTP walls are resolved by the agent's get_email_code tool.
 # NOTE: no --quiet here (unlike collector/triage) - apply's per-job INFO logs
 # ("Applying (attempt N/3)...", "Sleeping Ns...", agent verdicts) are the only
 # way to see what a multi-hour run is actually doing; --quiet drops to

@@ -16,6 +16,9 @@ Self-isolated: launches its own headless Chromium on a random port, never the
 production browser, never a real site. Every check reads the page itself, not
 the tool's own report.
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
@@ -38,7 +41,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="jobo-dropdowns-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:

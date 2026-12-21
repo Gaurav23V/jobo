@@ -6,11 +6,11 @@ Live failures, 2026-10-03 (steps counted from the jobo profile's state.db):
     the resume input and that Continue sit in a display:none fieldset that only
     the "From Device" toggle opens, and our uploader filled the hidden input, so
     the upload "succeeded" with no Continue on screen.
-  * Both jobs: Hermes cuts a snapshot over 15k chars and stores the full tree;
-    the jobo snapshot filter then dropped the "[... N more lines truncated]"
-    note. 45 of 53 compact snapshots on these forms ended at the Country
-    <select>, with nothing saying the page went on. Password, the consent box
-    and Continue never appeared; the agents scrolled and probed for them.
+  * Both jobs: a snapshot cut at 15k chars ended at the Country <select>
+    (45 of 53 compact snapshots), with nothing saying the page went on.
+    Password, the consent box and Continue never appeared; the agents scrolled
+    and probed for them. The filter must show the whole long form (this suite
+    pins the filter half; the cut itself belonged to a former browser tool).
   * Both jobs: the required consent box has an EMPTY <label for>; its question
     is the fieldset legend. NEED_FIELDS listed it as "6388 | 6388" /
     "7065 | 7065", and NEED_CLICK "I have read and agree to ..." matched nothing
@@ -20,7 +20,9 @@ Runs against scripts/avature_register_probe.html (markup copied from both live
 pages). Self-isolated: own headless Chromium on a random port, never 9333.
 Nothing on the probe submits; the test also asserts no Continue was pressed.
 """
-import importlib.util
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import json
 import subprocess
 import sys
@@ -31,10 +33,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from module4 import clicker, form_filler as ff, uploader  # noqa: E402
+from module4.guards import snapshot_filter  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 PROBE = Path(__file__).with_name("avature_register_probe.html")
-PLUGIN = ROOT / "hermes_plugin" / "jobo-browser" / "snapshot_filter.py"
 
 results: list[bool] = []
 
@@ -42,29 +44,6 @@ results: list[bool] = []
 def check(name, ok, detail=""):
     results.append(bool(ok))
     print(f"{'PASS' if ok else 'FAIL'} {name}" + (f"  [{detail}]" if detail and not ok else ""), flush=True)
-
-
-def _load_filter():
-    spec = importlib.util.spec_from_file_location("jobo_snapshot_filter_avature", PLUGIN)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _hermes_truncate(text: str, stored: str, max_chars: int = 15000) -> str:
-    """Same cut and note as Hermes tools/browser_tool_snapshot._truncate_snapshot."""
-    lines = text.split("\n")
-    out, chars = [], 0
-    reserve = min(110 + len(stored), max_chars // 2)
-    for line in lines:
-        if chars + len(line) + 1 > max_chars - reserve:
-            break
-        out.append(line)
-        chars += len(line) + 1
-    remaining = len(lines) - len(out)
-    out.append(f'\n[... {remaining} more lines truncated \u2014 full snapshot: '
-               f'read_file path="{stored}" offset={len(out) + 1} limit=200]')
-    return "\n".join(out)
 
 
 def _register_tree() -> str:
@@ -85,60 +64,34 @@ def _register_tree() -> str:
     return "\n".join(rows)
 
 
-def test_snapshot_filter(tmp: Path):
-    sf = _load_filter()
+def test_snapshot_filter():
+    sf = snapshot_filter
     full = _register_tree()
-    web = tmp / "cache" / "web"
-    web.mkdir(parents=True)
-    stored = web / "browser-snapshot-0123abcd45.txt"
-    stored.write_text(full)
-    cut = _hermes_truncate(full, str(stored))
-    check("fixture: Hermes' cut drops Password/consent/Continue", len(full) > 15000 and "checkbox" not in cut
-          and "more lines truncated" in cut, f"len={len(full)}")
+    check("fixture: the register tree is a long form (> 15k chars) with Password/consent/Continue at the end",
+          len(full) > 15000 and "checkbox" in full and 'button "Continue"' in full, f"len={len(full)}")
 
-    out = json.loads(sf.transform_result("browser_snapshot", {}, json.dumps({"success": True, "snapshot": cut})))
-    snap = out["snapshot"]
-    check("truncated snapshot: filtered view comes from the stored FULL tree",
+    snap = sf.filter_snapshot(full)
+    check("long form: filtered view still reaches the consent box, Password and Continue",
           "checkbox [checked=false" in snap and 'button "Continue"' in snap and 'textbox "Password"' in snap,
           snap[-400:])
-    check("truncated snapshot: expanded view is still compact (< 4k chars)", len(snap) < 4000, str(len(snap)))
+    check("long form: filtered view is compact (< 4k chars)", len(snap) < 4000, str(len(snap)))
+    check("long form: job-description prose is dropped", "Benefits and culture" not in snap)
 
-    gone = _hermes_truncate(full, str(web / "browser-snapshot-ffffffffff.txt"))
-    snap2 = json.loads(sf.transform_result("browser_snapshot", {}, json.dumps({"snapshot": gone})))["snapshot"]
-    check("stored file missing: view SAYS the page continues and points at NEED_FIELDS",
-          "page CONTINUES below" in snap2 and "NEED_FIELDS" in snap2, snap2[-300:])
-
-    def view(path: str) -> str:
-        res = sf.transform_result("browser_snapshot", {}, json.dumps({"snapshot": _hermes_truncate(full, path)}))
-        return json.loads(res)["snapshot"] if res else ""
-
-    outside = tmp / "browser-snapshot-0123abcd45.txt"  # right name, not under cache/web
-    outside.write_text('- button "SECRET" [ref=e9]')
-    snap3 = view(str(outside))
-    check("a path outside cache/web is never read", "SECRET" not in snap3 and "page CONTINUES" in snap3)
-    passwd = view("/etc/passwd")
-    check("an arbitrary path named in page text is never read", "root:" not in passwd and "page CONTINUES" in passwd)
-
-    # Untruncated: same as before the fix (filtered when that shrinks it,
-    # otherwise left alone).
-    plain = "\n".join(rows for rows in _register_tree().split("\n")[:300])
-    res = sf.transform_result("browser_snapshot", {}, json.dumps({"snapshot": plain}))
-    check("untruncated snapshot: plain filter, unchanged behaviour",
-          res is not None and json.loads(res)["snapshot"] == sf.filter_snapshot(plain))
-    dense = json.dumps({"snapshot": "- button \"Go\" [ref=e1]\n" * 100})
-    check("untruncated snapshot that cannot shrink is left alone",
-          sf.transform_result("browser_snapshot", {}, dense) is None)
+    check("filtered view starts with the filter marker", snap.startswith(sf.MARKER))
+    dense = "- button \"Go\" [ref=e1]\n" * 100
+    check("a page of only controls keeps every control",
+          sf.filter_snapshot(dense).count("ref=e1") == 100)
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="jobo-avature-budget-", ignore_cleanup_errors=True) as tmpd:
         tmp = Path(tmpd)
-        test_snapshot_filter(tmp)
+        test_snapshot_filter()
         pdf = tmp / "resume.pdf"
         pdf.write_bytes(b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n")
         profile = tmp / "profile"
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + str(profile),
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

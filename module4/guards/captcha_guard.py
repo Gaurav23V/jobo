@@ -47,8 +47,8 @@ widget hangs with error 300030 in the jobo browser and the save returns 401,
 so the form waits at "Reading your resume..." forever (nine jobs, none
 submitted). Turnstile shows no challenge in the snapshot either.
 
-State is per Hermes process (one agent run; a NEED_* handoff starts a new
-process, which is fine: the counters only need to stop loops inside a run).
+State is per tool-server process (one job). reset_state() clears it for an
+in-process caller (guards.reset_job_state, called when a ToolServer is built).
 """
 
 from __future__ import annotations
@@ -79,8 +79,7 @@ _HCAPTCHA_CONTROLS = re.compile(
     r'^\s*- button "(?:Skip Challenge|Refresh Challenge|Challenge refreshed)', re.I | re.M
 )
 
-# Same lists as module4/captcha_walls (this plugin cannot import module4);
-# scripts/test_hcaptcha_walls.py keeps them equal.
+# Same lists as module4/captcha_walls; scripts/test_hcaptcha_walls.py keeps them equal.
 SITE_WALLS = {
     "paycomonline.net": "hCaptcha",
     "lever.co": "hCaptcha",
@@ -343,24 +342,3 @@ def observe(tool_name: str, result) -> tuple[str, str] | None:
             _state["walls"] += 1
         return kind, datadome_notice(wall_tracker(data))
     return kind, JIGSAW_NOTICE
-
-
-def prepend(result: str, notice: str, kind: str = "") -> str | None:
-    """Put `notice` at the top of a result's snapshot. Call AFTER filtering:
-    snapshot_filter keeps only '- role' lines and would drop a notice."""
-    try:
-        data = json.loads(result)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    data["snapshot"] = notice + "\n" + str(data.get("snapshot") or "")
-    if kind:
-        data["jobo_captcha_wall"] = kind
-    return json.dumps(data, ensure_ascii=False)
-
-
-def annotate(tool_name: str, result):
-    """observe + prepend in one go (for callers that do no filtering)."""
-    seen = observe(tool_name, result)
-    return prepend(result, seen[1], seen[0]) if seen else None

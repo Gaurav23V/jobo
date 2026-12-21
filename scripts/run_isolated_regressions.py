@@ -51,6 +51,13 @@ import urllib.parse
 import urllib.request
 
 REPO = Path(__file__).resolve().parents[1]
+# Not registered on purpose: the opt-in live suites. test_opencode_apply_e2e calls a real model;
+# test_opencode_fallback_e2e starts the real `opencode` binary (against a fake provider) and a
+# real Chrome, and this runner replaces JOBO_OPENCODE_BIN and refuses opencode processes.
+# Run them by hand (their docstrings say how), once before merging a change to the apply runner.
+# Also not registered: test_escalated_budget_not_retryable. Its replay section reads job 936 from the
+# real data/jobs.db and prints SKIP when that row is absent (always, on a fresh checkout), and this
+# runner fails any suite that prints a SKIP line.
 SUITES = (
     'test_answer_book', 'test_budget_escalation', 'test_run_bugfixes',
     'test_upload_stale_node', 'test_upload_tab_targeting', 'test_form_filler',
@@ -61,19 +68,19 @@ SUITES = (
     'test_browser_recovery', 'test_upload_stability', 'test_form_widget_types',
     'test_field_clear', 'test_closed_not_applied',
     'test_provider_outage_accounting', 'test_module3_triage',
-    'test_apply_token_controls', 'test_otp_handoff', 'test_dropdown_shapes',
+    'test_apply_token_controls', 'test_dropdown_shapes',
     'test_avature_school', 'test_google_forms', 'test_otp_sender_guard',
     'test_otp_employer_brand', 'test_otp_workday_activation',
     'test_otp_html_link_and_portal', 'test_placeholder_plain_part',
     'test_linkedin_session', 'test_avature_budget', 'test_upload_twin_inputs', 'test_upload_chooser_iframe', 'test_upload_company_sites',
     'test_captcha_walls', 'test_skip_walls', 'test_easy_apply_resume',
     'test_easy_apply_captcha_misread',
-    'test_outcome_taxonomy', 'test_model_guard', 'test_budget_guard',
+    'test_outcome_taxonomy', 'test_budget_guard',
     'test_budget_gate', 'test_avature_work_history', 'test_parallel_apply',
     'test_reset_requeue', 'test_workday_click_filter',
     'test_workday_create_account',
-    'test_hermes_pin', 'test_enrich_recovery', 'test_enrich_jsonld',
-    'test_attach_canary', 'test_session_limit', 'test_usage_read_429',
+    'test_enrich_recovery', 'test_enrich_jsonld',
+    'test_agent_breaker', 'test_session_limit', 'test_usage_read_429',
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',
     'test_jobfound_stages', 'test_run_report', 'test_hcaptcha_walls', 'test_identity_walls', 'test_address_park',
@@ -85,7 +92,6 @@ SUITES = (
     'test_claude_auth',
     'test_greenhouse_embed',
     'test_upload_panels_postback',
-    'test_progress_budget',
     'test_otp_account_budget',
     'test_otp_paradox_hyphen_code',
     'test_otp_spam_vendor_domain',
@@ -101,10 +107,13 @@ SUITES = (
     'test_paylocity_modal_upload',
     'test_opencode_tool_server',
     'test_opencode_driver',
+    'test_apply_preflight',
+    'test_guards_shared',
     'test_reply_classify',
     'test_reply_tracking',
     'test_run_status',
     'test_needs_you',
+    'test_account_setup_budget',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',
@@ -147,8 +156,24 @@ def beneath(path, root: Path) -> bool:
         return False
 
 
+def _ps_processes() -> dict:
+    """No /proc (macOS): the same table from `ps`. Args are whitespace-split, which is
+    enough for flag matching (the test browsers' flags and temp paths hold no spaces)."""
+    out = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,lstart=,command='],
+                         capture_output=True, text=True).stdout
+    result = {}
+    for line in out.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) < 9 or not parts[0].isdigit():
+            continue
+        result[int(parts[0])] = (' '.join(parts[3:8]), int(parts[1]), parts[8].split(), parts[2][:1])
+    return result
+
+
 def processes() -> dict:
     """PID + start time prevent PID-reuse mistakes; argv is never shell text."""
+    if not Path('/proc/self').exists():
+        return _ps_processes()
     result = {}
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit():
@@ -184,6 +209,14 @@ def signal_pid(pid: int, identity: str, sig: int) -> None:
     uv's standalone Python may omit os.pidfd_open even on a supporting kernel;
     glibc exposes the same API without falling back to race-prone PID signals.
     """
+    if not Path('/proc/self').exists():  # no pidfd: recheck the start time, then signal by pid
+        current = _ps_processes().get(pid)
+        if current and current[0] == identity and current[3] != 'Z':
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.pidfd_open(ctypes.c_int(pid), ctypes.c_uint(0))
     if fd < 0:
@@ -470,7 +503,7 @@ def guard_tests(guards: Guards) -> int:
         ('raw socket production', lambda: socket.create_connection(('127.0.0.1', 9333))),
         ('remote model', lambda: urllib.request.urlopen('https://api.openai.com/v1/models')),
         ('local model', lambda: urllib.request.urlopen('http://127.0.0.1:11434/api/tags')),
-        ('agent subprocess', lambda: subprocess.run(['hermes', 'chat', '-q', 'FORBIDDEN'])),
+        ('agent subprocess', lambda: subprocess.run(['opencode', 'run', 'FORBIDDEN'])),
         ('pkill subprocess', lambda: subprocess.run(['pkill', '-f', 'remote-debugging-port=9333'])),
         ('production file write', lambda: (REPO / 'data' / 'forbidden-regression-write').write_text('forbidden')),
     ]
@@ -522,12 +555,9 @@ def environment(root: Path, port: int, chrome: str) -> dict[str, str]:
         'PYTHONUNBUFFERED': '1', 'PYTHONNOUSERSITE': '1',
         'JOBO_BROWSER_CDP_PORT': str(port), 'JOBO_BROWSER_PROFILE': str(root / 'profile'),
         'JOBO_CHROME_BIN': str(launcher), 'BROWSER_CDP_URL': f'http://127.0.0.1:{port}',
-        # Suites stub the agent and never run Hermes. A path that does not
-        # exist keeps the runner's Hermes preflight off the real install.
-        'JOBO_HERMES_BIN': str(root / 'no-hermes'),
-        # The attach canary (GHO-17) is a real agent turn, which these suites
-        # refuse; suites that test it inject a fake attach_check instead.
-        'JOBO_ATTACH_CANARY': '0',
+        # Suites stub the agent and never run opencode. A path that does not
+        # exist keeps the runner's apply preflight off the real install.
+        'JOBO_OPENCODE_BIN': str(root / 'no-opencode'),
         # The frame keeper (GHO-72) would open a CDP socket to the stub
         # browser URLs runner suites use; test_workday_stuck_save drives it
         # directly against its own fixture browser.
@@ -536,9 +566,8 @@ def environment(root: Path, port: int, chrome: str) -> dict[str, str]:
         # personal/ config (policy/personal.py).
         'JOBO_PERSONAL_DIR': str(Path(__file__).resolve().parents[1] / 'personal.example'),
         # Read-only passthrough of the REAL home directory, distinct from the
-        # sandboxed HOME above. test_model_guard needs this to find the real
-        # ~/.hermes/profiles/jobo/config.yaml on disk - the model guard is a
-        # safety check on the actual deployed profile, not a fixture. Looked
+        # sandboxed HOME above. test_opencode_driver reads it to tell it runs
+        # under this harness (no real processes). Looked
         # up via the passwd DB (not $HOME/Path.home()): this orchestrator
         # process may itself be running under an already-redirected HOME
         # (e.g. inside an agent sandbox), and Path.home() would just repeat

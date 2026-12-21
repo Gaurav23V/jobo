@@ -407,6 +407,7 @@ def write_incident_log(path: Path) -> Path:
         fit.format(j=11), fit.format(j=12), fit.format(j=13),
         "[2026-01-02 10:23:06] === triage OK ===",
         "[2026-01-02 10:23:08] === apply starting ===",
+        # a retired check's wording: old run logs still carry it and the report must keep reading them
         "2026-01-02 10:23:16,671 - [li] module4.runner - ERROR - ATTACH CANARY FAILED: attach canary FAILED on "
         "worker li (CDP http://127.0.0.1:9333): agent output tail: at a logged-in config directory, then try "
         f"again. (native: {EXPIRED[:50]}",

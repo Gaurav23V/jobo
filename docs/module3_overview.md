@@ -3,9 +3,8 @@
 **Status:** Product overview **and** technical implementation spec (implementer-facing)  
 **Last updated:** March 25, 2026 (paths, backend and layout updated since)
 
-> The triage LLM is now the Claude Code CLI (`claude -p`, `module3/claude_client.py`)
-> or Hermes (`JOBO_LLM_BACKEND=hermes`, `module3/hermes_client.py`), chosen in
-> `module3/llm.py`. The sections that describe Gemini (**Why Gemini**,
+> The triage LLM is the Claude Code CLI (`claude -p`, `module3/claude_client.py`),
+> reached through `module3/llm.py`. The sections that describe Gemini (**Why Gemini**,
 > **External references**, **Gemini call pattern**) are the original plan and
 > are kept for history. The [README](../README.md) describes how jobo works today.
 
@@ -164,7 +163,7 @@ Re-run **both** phases for selected rows: ignore the skip rules above, re-call G
 
 Before this call, `module4/preflight.py` checks whether the LinkedIn listing is already closed; a provably closed job is marked closed and gets no materials.
 
-**LLM backend:** `module3/llm.py` sends both calls to Claude Code (`claude -p` with tools, MCP, settings and slash commands off, `--json-schema` for the reply). Set `JOBO_LLM_BACKEND=hermes` to use the old `hermes chat` path. The fit phase runs one call first so the shared system prompt is cached before the parallel calls start.
+**LLM backend:** `module3/llm.py` sends both calls to Claude Code (`claude -p` with tools, MCP, settings and slash commands off, `--json-schema` for the reply). `JOBO_LLM_BACKEND` may be unset or `claude`; the old Hermes backend was removed after commit `df19a5c` and any other value is an error. The fit phase runs one call first so the shared system prompt is cached before the parallel calls start.
 
 ---
 
@@ -247,7 +246,7 @@ Update `[tool.setuptools.packages.find]` `include` to add `"module3"`.
 
 | Variable | Required | Purpose |
 | -------- | -------- | ------- |
-| `JOBO_LLM_BACKEND` | No | `claude` (default, `claude -p`) or `hermes`. |
+| `JOBO_LLM_BACKEND` | No | `claude` (the default and only backend, `claude -p`); any other value is an error. |
 | `JOBO_CLAUDE_MODEL` | No | Model for triage calls (default `sonnet`). |
 | `JOBO_CLAUDE_FIT_MODEL` | No | Optional cheaper model for the fit call only. |
 | `JOBO_TRIAGE_WORKERS` | No | Parallel fit calls. |
@@ -290,9 +289,8 @@ module3/
   constants.py          # FIT_SCORE_MIN_APPLY = 3, default paths, model default
   schema.py             # Pydantic models for Gemini structured outputs + internal DTOs
   context_loader.py     # Read profile.md; extract project blocks by heading rules
-  llm.py                # picks the backend: claude_client (default) or hermes_client
+  llm.py                # the LLM entry point: claude_client (checks JOBO_LLM_BACKEND)
   claude_client.py      # `claude -p` with a JSON schema for the reply
-  hermes_client.py      # one-shot `hermes chat` (JOBO_LLM_BACKEND=hermes)
   prompts.py            # SYSTEM / USER templates for call 1 and call 2 (strings or functions)
   job_bundle.py         # Build text blob from JobModel + json.dumps(metadata, ensure_ascii=False)
   exclusions.py         # hard exclusions applied whatever the fit score
@@ -309,7 +307,7 @@ personal/               # gitignored, written by ./setup.sh (see policy/personal
   resume.pdf            # compiled base resume
 ```
 
-(The table below is the original plan; `gemini_client.py` became `claude_client.py` / `hermes_client.py` behind `llm.py`.)
+(The table below is the original plan; `gemini_client.py` became `claude_client.py` behind `llm.py`.)
 
 **Purpose summary**
 

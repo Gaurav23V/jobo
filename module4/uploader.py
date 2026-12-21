@@ -5,7 +5,7 @@ Why this exists
 Resume upload is the single largest apply-failure cause: 9 of 19 failures on
 2026-09-01 and 15 of 28 on 2026-09-02. On 2026-09-02 the correct CDP technique
 was established by experiment (scripts/test_cdp_upload.py) and written into
-`module4/prompts.py`. It did not help: on the very next run job393 - the exact
+`module4/prompts_tools.py`. It did not help: on the very next run job393 - the exact
 SmartRecruiters shadow-DOM job the experiment was built from - failed again,
 and its transcript shows the agent reached for `Runtime.evaluate` -> objectId
 -> `DOM.requestNode` anyway, with a single `DOM.getDocument` call and no

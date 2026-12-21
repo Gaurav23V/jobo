@@ -1,7 +1,7 @@
 """Run one application attempt by driving OpenCode with jobo's own tool server.
 
-Opt-in replacement for agent_driver.run_apply_agent (JOBO_APPLY_RUNNER=opencode;
-the default stays hermes). Same keyword signature, same ApplyOutcome.
+The apply stage's only runner (the Hermes runner was removed after commit df19a5c;
+recover it from git history). Returns an agent_driver.ApplyOutcome.
 
 How a job runs
   * One `opencode run --standalone` process per job, in its own process group,
@@ -79,9 +79,20 @@ QUOTA_ERROR = "provider.quota"
 RATE_LIMIT_ERROR = "provider.rate-limit"
 
 
-def enabled() -> bool:
-    """JOBO_APPLY_RUNNER=opencode switches the apply stage to this runner."""
-    return os.environ.get("JOBO_APPLY_RUNNER", "hermes").strip().lower() == "opencode"
+HERMES_LAST_COMMIT = "df19a5c"
+RUNNER_REMOVED_NOTE = (
+    f"The Hermes apply runner was removed after commit {HERMES_LAST_COMMIT} (recover it from git "
+    f"history); OpenCode is the only apply runner. Unset JOBO_APPLY_RUNNER, or set it to opencode"
+)
+CLI_TIMEOUT_SEC = 15
+
+
+def runner_setting_error() -> str | None:
+    """A message when JOBO_APPLY_RUNNER names anything but OpenCode (unset or blank is fine)."""
+    raw = os.environ.get("JOBO_APPLY_RUNNER", "").strip()
+    if raw and raw.lower() != "opencode":
+        return f"JOBO_APPLY_RUNNER={raw!r} is not supported. {RUNNER_REMOVED_NOTE}."
+    return None
 
 
 def primary_model() -> str:
@@ -101,6 +112,88 @@ def opencode_binary() -> str | None:
         return found
     home = Path.home() / ".opencode" / "bin" / "opencode"
     return str(home) if home.exists() else None
+
+
+def _cli(binary: str, *args: str) -> tuple[int, str]:
+    """(exit code, stdout) of a short opencode CLI query; (-1, reason) when it cannot run."""
+    try:
+        proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=CLI_TIMEOUT_SEC,
+                              stdin=subprocess.DEVNULL, env={**os.environ, "NO_COLOR": "1"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, f"{type(e).__name__}: {e}"
+    return proc.returncode, proc.stdout or ""
+
+
+def _provider_ids(listing_json: str) -> set[str] | None:
+    """Provider ids that hold a credential in `opencode auth list --format json`, or None
+    when the output is not the shape this reads (never a reason to stop a working install)."""
+    try:
+        data = json.loads(listing_json)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    out = set()
+    for entry in data:
+        if isinstance(entry, dict) and entry.get("id") and entry.get("connections"):
+            out.add(str(entry["id"]).lower())
+    return out
+
+
+def _provider_has_auth(provider: str, have: set[str]) -> bool:
+    # opencode-go is served under the `opencode` login
+    p = provider.lower()
+    return any(p == h or p.startswith(h + "-") for h in have)
+
+
+def auth_problem(binary: str, model: str | None = None) -> str | None:
+    """Why `model` (default: the primary) cannot be used: no sign-in for its provider."""
+    model = model or primary_model()
+    code, out = _cli(binary, "auth", "list", "--format", "json")
+    if code != 0:
+        return f"`opencode auth list` failed (exit {code}: {out.strip()[:120]}); is opencode installed correctly?"
+    have = _provider_ids(out)
+    if have is None:
+        logger.warning("`opencode auth list --format json` printed something unexpected; not checking sign-in.")
+        return None
+    provider = model.split("/", 1)[0]
+    if not _provider_has_auth(provider, have):
+        return (f"opencode is not signed in for provider {provider!r} (model {model}); run `opencode auth login`"
+                f" (signed in: {', '.join(sorted(have)) or 'nothing'})")
+    return None
+
+
+def model_problem(binary: str, model: str | None = None, setting: str = "JOBO_APPLY_MODEL") -> str | None:
+    """`model` (default: the primary) is not one `opencode models` lists; `setting` names the
+    environment variable the message tells the user to fix."""
+    model = model or primary_model()
+    code, out = _cli(binary, "models")
+    if code != 0:
+        return f"`opencode models` failed (exit {code}: {out.strip()[:120]})"
+    listed = {line.strip() for line in out.splitlines() if line.strip()}
+    if listed and model not in listed:
+        return f"model {model!r} is not offered by this opencode (see `opencode models`); fix {setting}"
+    return None
+
+
+def preflight_problem() -> str | None:
+    """Why the apply stage cannot start, or None. First problem wins; nothing here costs a model call."""
+    problem = runner_setting_error()
+    if problem:
+        return problem
+    binary = opencode_binary()
+    if not binary:
+        return ("the opencode binary was not found (install OpenCode from https://opencode.ai and sign in with "
+                "`opencode auth login`, or set JOBO_OPENCODE_BIN)")
+    problem = auth_problem(binary) or model_problem(binary)
+    if problem:
+        return problem
+    fallback = fallback_model()
+    if fallback != primary_model():
+        extra = auth_problem(binary, fallback) or model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
+        if extra:  # the fallback is optional: say so, do not stop
+            logger.warning("Fallback model %s is not usable: %s", fallback, extra)
+    return None
 
 
 def state_dir() -> Path:
@@ -442,10 +535,43 @@ def apply_event(report: RunReport, event: dict) -> None:
             report.error_message = str(err.get("message") or "")[:300]
 
 
+def attempt_timeout(*, is_retry: bool, budget_boost: bool) -> int:
+    """Seconds one application attempt may run: first try, retry, or escalated (budget-starved retry)."""
+    if budget_boost:
+        return agent_driver.AGENT_TIMEOUT_ESCALATED_SEC
+    if is_retry:
+        return agent_driver.AGENT_TIMEOUT_RETRY_SEC
+    return agent_driver.AGENT_TIMEOUT_FIRST_SEC
+
+
+def long_form_lift(*, is_retry: bool, budget_boost: bool, timeout_sec: int) -> tuple[int, int]:
+    """(steps, seconds) a retry is lifted by when a long form shows up: up to the first-try budget."""
+    if not is_retry or budget_boost or os.environ.get("JOBO_APPLY_MAX_TURNS", "").strip():
+        return (0, 0)
+    base = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
+    return (max(0, agent_driver.AGENT_STEPS_FIRST - base),
+            max(0, agent_driver.AGENT_TIMEOUT_FIRST_SEC - timeout_sec))
+
+
+def allowance(state: dict, lift: tuple[int, int] = (0, 0)) -> tuple[int, int]:
+    """(extra steps, extra seconds) on top of the base budget: what the tool server grants
+    (account setup, a long form) plus the retry lift once it reported a long form."""
+    steps, secs = int(state.get("extra_steps") or 0), int(state.get("extra_sec") or 0)
+    if state.get("long_form_extra"):
+        steps, secs = steps + lift[0], secs + lift[1]
+    return steps, secs
+
+
 def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path: str,
              cover_path: str | None, guard_file: str, source_url: str, company: str,
-             work_dir: Path, step_limit: int, deadline: float, tag: str) -> RunReport:
-    """One opencode run until it finishes, errors, runs out of steps or time."""
+             work_dir: Path, step_limit: int, deadline: float, tag: str,
+             long_form_lift: tuple[int, int] = (0, 0)) -> RunReport:
+    """One opencode run until it finishes, errors, runs out of steps or time.
+
+    `long_form_lift` (steps, seconds) is added once the tool server reports a long form (its
+    `long_form_extra` state flag), on top of the extra it grants itself: a retry is lifted to
+    the first-try budget before the long-form allowance (Liberty 3048 ran out at 50/50 on its
+    retry, GHO-107)."""
     report = RunReport(model=model)
     binary = opencode_binary()
     if not binary:
@@ -488,7 +614,7 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                 line = proc.next_line(min(1.0, max(0.05, limit - now)))
                 state = _read_json(state_path)
                 if state:
-                    extra_steps, extra_sec = int(state.get("extra_steps") or 0), int(state.get("extra_sec") or 0)
+                    extra_steps, extra_sec = allowance(state, long_form_lift)
                 if finish_seen_at is None and result_path.exists():
                     finish_seen_at = time.monotonic()
                 if line is None:
@@ -677,13 +803,9 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
              budget_boost, source_url, company, guard_file) -> agent_driver.ApplyOutcome:
     prompt = (f"{system_prompt.strip()}\n\n# Task\n{user_prompt.strip()}\n\n"
               "Begin now. Work autonomously until submitted or blocked, then call finish.")
-    if budget_boost:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_ESCALATED_SEC
-    elif is_retry:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_RETRY_SEC
-    else:
-        timeout_sec = agent_driver.AGENT_TIMEOUT_FIRST_SEC
+    timeout_sec = attempt_timeout(is_retry=is_retry, budget_boost=budget_boost)
     base_budget = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
+    lift = long_form_lift(is_retry=is_retry, budget_boost=budget_boost, timeout_sec=timeout_sec)
     deadline = time.monotonic() + timeout_sec
     model, quota_from = choose_model(), ""
     if model != primary_model():
@@ -700,7 +822,7 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
                 model=model, prompt=prompt, cdp_url=cdp_url, job_id=job_id, resume_path=resume_path,
                 cover_path=cover_path, guard_file=guard_file, source_url=source_url, company=company,
                 work_dir=work_root, step_limit=max(1, base_budget - steps_used), deadline=deadline,
-                tag=f"run{attempt}")
+                tag=f"run{attempt}", long_form_lift=lift)
             steps_used += report.steps
             logger.info("[%s] OpenCode run %d ended: %s (%d steps, %d tool calls, error=%s).", job_id,
                         attempt, report.ended or "?", report.steps, report.tool_calls, report.error_type or "-")

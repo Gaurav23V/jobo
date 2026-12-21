@@ -36,7 +36,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from module4 import agent_driver, password_reset as pr, prompts  # noqa: E402
+from module4 import agent_driver, password_reset as pr, prompts_tools  # noqa: E402
 from test_emailed_mail_lookup import FakeGmail, reset_for  # noqa: E402
 
 # --- fixtures -------------------------------------------------------------------
@@ -147,10 +147,10 @@ def unit_cases() -> list[tuple[str, object, object]]:
 
 
 def account_flow_cases() -> list[tuple[str, object, object]]:
-    sp = prompts.SYSTEM_PROMPT
-    section = sp[sp.index("## Locked-out accounts"):sp.index("## Account passwords")]
-    sign_in = section.find(f"Sign in with {prompts.CANDIDATE_EMAIL} / {prompts.ACCOUNT_PASSWORD} first")
-    forgot = section.find("Click the portal's \"Forgot password\"")
+    # The tool prompt carries no password (PR B adds Bitwarden typing), so a locked-out account ends
+    # 'needs an account password' and never goes through "Forgot password": there is no reset tool.
+    sp = " ".join(prompts_tools.system_prompt().split())
+    section = sp[sp.index("## Sign-in and account walls"):][:600]
     hit = pr.ResetLinkResult(url="https://careers.hazelton.com/reset?token=abcdefghijklmnop",
                              subject="Password activation", sender="careers.hazelton.com")
     with patch.object(agent_driver.time, "sleep"), \
@@ -159,9 +159,9 @@ def account_flow_cases() -> list[tuple[str, object, object]]:
         reply = agent_driver._resolve_password_reset(
             "NEED_PASSWORD_RESET: careers.hazelton.com", job_id=1708)
     return [
-        ("prompt_has_sign_in_first_step", True, sign_in >= 0),
-        ("prompt_sign_in_before_forgot", True, 0 <= sign_in < forgot),
-        ("prompt_reused_password_means_sign_in", True, "used before" in section),
+        ("prompt_locked_out_account_is_stuck_needs_password", True,
+         "locked-out accounts" in section and "needs an account password: <site>" in section),
+        ("prompt_never_forgot_password", True, 'Do not click "Forgot password"' in section),
         ("reset_reply_still_gives_link", True, reply.startswith("PASSWORD_RESET_LINK: ")),
         ("reset_reply_reused_password_hint", True,
          "used before" in reply and "normal sign-in page" in reply),

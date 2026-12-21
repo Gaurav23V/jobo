@@ -582,11 +582,12 @@ class TestDirective(unittest.TestCase):
         self.assertEqual(clicker.parse_request("NEED_CLICK:\nNext line"), "")
 
     def test_prompt_has_scoped_consistent_handoff(self):
-        from module4.prompts import SYSTEM_PROMPT
+        from module4 import prompts_tools
 
-        self.assertIn("DEFAULT for clicking", SYSTEM_PROMPT)
+        SYSTEM_PROMPT = prompts_tools.system_prompt()
+        self.assertIn("click_button(label) is the DEFAULT for", SYSTEM_PROMPT)
         self.assertIn("not for every navigation", SYSTEM_PROMPT)
-        self.assertIn("at most 5 NEED_CLICK", SYSTEM_PROMPT)
+        self.assertIn("At most 5 click_button calls per job", SYSTEM_PROMPT)
         self.assertIn("ENSURE CHECKED", SYSTEM_PROMPT)
         self.assertIn("continue filling", SYSTEM_PROMPT)
         self.assertIn("UNCONFIRMED", SYSTEM_PROMPT)

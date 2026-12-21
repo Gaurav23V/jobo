@@ -668,13 +668,25 @@ def test_queued_selection():
 
 
 def test_backend_switch():
-    print("\n[6] llm: backend switch")
+    print("\n[6] llm: claude is the only backend")
     old = os.environ.get("JOBO_LLM_BACKEND")
     try:
         os.environ.pop("JOBO_LLM_BACKEND", None)
         check("claude is the default", llm.backend() == "claude")
+        check("unset: no error, check_backend passes", llm.backend_error() is None and llm.check_backend() is None)
+        for fine in ("claude", "Claude", " CLAUDE ", ""):
+            os.environ["JOBO_LLM_BACKEND"] = fine
+            check(f"JOBO_LLM_BACKEND={fine!r}: fine", llm.backend_error() is None and llm.backend() == "claude")
         os.environ["JOBO_LLM_BACKEND"] = "Hermes"
-        check("hermes selectable", llm.backend() == "hermes")
+        msg = llm.backend_error()
+        check("JOBO_LLM_BACKEND=hermes: an error that names the removal and the last Hermes commit",
+              bool(msg) and "df19a5c" in msg and "Hermes" in msg, str(msg))
+        try:
+            llm.check_backend()
+            raised = ""
+        except RuntimeError as e:
+            raised = str(e)
+        check("check_backend raises it before any job is touched", raised == msg and "df19a5c" in raised, raised)
     finally:
         if old is None:
             os.environ.pop("JOBO_LLM_BACKEND", None)

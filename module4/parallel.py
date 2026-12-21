@@ -252,7 +252,7 @@ def _merge(results: dict[str, dict]):
             elif f.name == "linkedin_signed_out_reason" and v:
                 total.linkedin_signed_out_reason = v
             elif isinstance(getattr(total, f.name), str) and v:
-                # Stop reasons (attach_failed, attach_mismatch, hermes_unusable,
+                # Stop reasons (apply_unusable,
                 # agent_browser_mismatch): every worker's reason counts.
                 setattr(total, f.name, "; ".join(filter(None, [getattr(total, f.name), v])))
     return total
@@ -302,7 +302,6 @@ def run_parallel(
     job_id: int | None = None,
     job_ids: list[int] | None = None,
     budget_check=None,
-    canary_only: bool = False,
 ):
     """Coordinator: queue the run, start the workers, wait, merge their results."""
     from module4.runner import Module4Result
@@ -327,27 +326,26 @@ def run_parallel(
         )
         logger.warning("Weekly Claude budget at %.0f%%; not starting the parallel apply.", budget.utilization * 100)
         return result
-    from module4.runner import hermes_preflight
+    from module4.runner import apply_preflight
 
-    if not dry_run and not hermes_preflight(result):
+    if not dry_run and not apply_preflight(result):
         return result
 
     jobs = query.list_jobs_to_apply(session, limit=None if job_ids else limit, force=force, job_id=job_id,
-                                    job_ids=job_ids, retire_blocked=not (dry_run or canary_only))
+                                    job_ids=job_ids, retire_blocked=not dry_run)
     if job_ids:
         jobs = jobs[: limit or None]
     cap = constants.max_jobs_per_run()
     if cap and not limit:
         jobs = jobs[:cap]
-    if not jobs and not canary_only:
+    if not jobs:
         logger.info("No jobs eligible for submission.")
         return result
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
     queue = apply_queue.ApplyQueue(run_id)
-    queue.create_run([] if canary_only else [(j.id, j.company_name) for j in jobs])
-    if not canary_only:
-        preroute(queue, jobs)
+    queue.create_run([(j.id, j.company_name) for j in jobs])
+    preroute(queue, jobs)
     session.rollback()  # the workers own jobs.db from here; hold no read snapshot
     run_dir = RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -388,8 +386,6 @@ def run_parallel(
         argv_tail.append("--dry-run")
     if force:
         argv_tail.append("--force")
-    if canary_only:
-        argv_tail.append("--canary-only")
     for i, (name, env) in enumerate(specs):
         argv = [sys.executable, "-m", "main", *argv_tail]
         argv[argv.index("--result") + 1] = str(run_dir / f"{name}.json")

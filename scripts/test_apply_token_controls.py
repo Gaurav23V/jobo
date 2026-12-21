@@ -2,11 +2,10 @@
 """Apply-stage token and waste controls added on 2026-09-28.
 
 Covers:
-  * hermes_plugin/jobo-browser: snapshots cut to form controls/status text
+  * module4/guards: snapshots cut to form controls/status text, the tab keeper
   * module4/blockers.py: failures a retry cannot fix
   * policy/paused_sites.py: temporarily paused ATS sites
-  * agent_driver: ONE step budget across all handoff rounds, jobo profile,
-    --ignore-rules
+  * agent_driver.step_budget: first / retry / escalated budgets
   * runner: drop not-retryable jobs, park paused-site jobs, stop the stage on
     a model usage limit or 3 infrastructure failures in a row
 
@@ -14,15 +13,12 @@ Offline: temporary SQLite DB, no browser, no model calls, no subprocesses.
 """
 from __future__ import annotations
 
-import importlib.util
-import json
 import os
 import sys
 import tempfile
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
@@ -33,9 +29,9 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
 from module4 import agent_driver, blockers, budget_guard, needs_you, preflight, query, runner  # noqa: E402
+from module4.guards import snapshot_filter as sf, tab_keeper as tk  # noqa: E402
 from policy import paused_sites  # noqa: E402
 
-PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
 FIXTURE = REPO / "scripts" / "fixtures" / "greenhouse_compact_snapshot.txt"
 
 # Under the isolated runner TMPDIR points inside the suite directory.
@@ -53,17 +49,6 @@ def check(label: str, cond: bool, extra: str = "") -> None:
     else:
         FAIL += 1
         print(f"  FAIL {label} {extra}")
-
-
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-sf = _load("jobo_snapshot_filter_test", PLUGIN_DIR / "snapshot_filter.py")
-tk = _load("jobo_tab_keeper_test", PLUGIN_DIR / "tab_keeper.py")
 
 
 # --------------------------------------------------------------------------
@@ -116,41 +101,8 @@ def test_snapshot_filter():
     check("elements after the list still kept", 'button "Next"' in v)
 
 
-def test_transform_result():
-    print("\n[2] plugin hook: which results are rewritten")
-    full = FIXTURE.read_text(encoding="utf-8")
-    nav = json.dumps({"success": True, "url": "https://x", "title": "T", "snapshot": full,
-                      "element_count": 48, "stealth_features": ["cdp_override"]})
-    out = sf.transform_result("browser_navigate", {"url": "https://x"}, nav)
-    data = json.loads(out) if out else {}
-    check("navigate snapshot filtered", out is not None and data["snapshot"].startswith(sf.MARKER))
-    check("other navigate fields untouched",
-          data.get("url") == "https://x" and data.get("element_count") == 48
-          and data.get("stealth_features") == ["cdp_override"])
-    snap = json.dumps({"success": True, "snapshot": full, "element_count": 48})
-    check("snapshot (default) filtered", sf.transform_result("browser_snapshot", {}, snap) is not None)
-    check("snapshot full=true untouched",
-          sf.transform_result("browser_snapshot", {"full": True}, snap) is None)
-    small = json.dumps({"success": True, "snapshot": "- button \"OK\" [ref=e1]"})
-    check("small snapshot untouched", sf.transform_result("browser_snapshot", {}, small) is None)
-    check("other tools untouched", sf.transform_result("browser_click", {}, snap) is None)
-    check("non-JSON untouched", sf.transform_result("browser_snapshot", {}, "not json snapshot") is None)
-    check("error result untouched",
-          sf.transform_result("browser_snapshot", {}, '{"success": false, "error": "x"}') is None)
-
-    plugin = _load("jobo_browser_plugin_test", PLUGIN_DIR / "__init__.py")
-    hooks = {}
-    plugin.register(SimpleNamespace(register_hook=lambda name, cb: hooks.setdefault(name, cb)))
-    check("plugin registers transform_tool_result", "transform_tool_result" in hooks)
-    hooked = hooks["transform_tool_result"](tool_name="browser_snapshot", args={}, result=snap,
-                                            session_id="s", duration_ms=5)
-    check("hook accepts Hermes's keyword arguments", isinstance(hooked, str))
-    check("hook fails open on garbage", hooks["transform_tool_result"](
-        tool_name="browser_snapshot", args=None, result=object()) is None)
-
-
 def test_tab_keeper():
-    print("\n[2b] tab keeper: close the listing only once the agent has left it")
+    print("\n[2] tab keeper: close the listing only once the agent has left it")
     listing = "https://www.linkedin.com/jobs/view/4000000106/"
     tabs = [
         {"id": "L", "url": "https://www.linkedin.com/jobs/view/4000000106/?trk=public_jobs"},
@@ -167,17 +119,6 @@ def test_tab_keeper():
           tk.tabs_to_close(tabs[:1], "https://boards.greenhouse.io/acme/jobs/1", listing) == [])
     check("no listing URL, nothing closed", tk.tabs_to_close(tabs, tabs[1]["url"], "") == [])
     check("unknown agent location, nothing closed", tk.tabs_to_close(tabs, "", listing) == [])
-    check("only clicks and key presses trigger it",
-          tk.TRIGGER_TOOLS == {"browser_click", "browser_press"})
-    with patch.dict(os.environ, {"JOBO_SOURCE_URL": "", "BROWSER_CDP_URL": ""}):
-        check("inert without a listing URL", tk.after_tool("browser_click", "t") is None)
-
-    plugin = _load("jobo_browser_plugin_tabs_test", PLUGIN_DIR / "__init__.py")
-    hooks = {}
-    plugin.register(SimpleNamespace(register_hook=lambda name, cb: hooks.setdefault(name, cb)))
-    check("plugin registers post_tool_call", "post_tool_call" in hooks)
-    with patch.object(plugin.tab_keeper, "after_tool", side_effect=RuntimeError("boom")):
-        check("post hook fails open", hooks["post_tool_call"](tool_name="browser_click", task_id="t") is None)
 
 
 # --------------------------------------------------------------------------
@@ -331,75 +272,16 @@ def test_paused_sites():
 # --------------------------------------------------------------------------
 
 
-def test_step_budget_across_handoffs():
-    print("\n[5] driver: one step budget for the whole job, across handoffs")
-    calls = []
-    counts = iter([30, 60, 85])
-
-    def fake_run(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append({"max_turns": max_turns, "resume": resume_session})
-        return "working...\nNEED_FIELD: #1 = India\n\nsession_id: s1\n", False
-
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", side_effect=lambda sid, p: next(counts)))
-        st.enter_context(patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: #1"))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}))
-        out = agent_driver.run_apply_agent(
-            system_prompt="S", user_prompt="U", cdp_url="http://x", job_id=1, resume_path="/r.pdf"
-        )
+def test_step_budget():
+    print("\n[5] driver: step budgets")
     budget = agent_driver.AGENT_STEPS_FIRST
-    check("first round gets the whole budget", calls[0]["max_turns"] == str(budget), calls[0]["max_turns"])
-    check("second round gets only what is left", calls[1]["max_turns"] == str(budget - 30), calls[1]["max_turns"])
-    check("third round shrinks again", calls[2]["max_turns"] == str(budget - 60), calls[2]["max_turns"])
-    check("no fourth round once the budget is spent", len(calls) == 3, f"{len(calls)} rounds")
-    check("resumes the same session", calls[1]["resume"] == "s1")
-    check("verdict is stuck", out.status == "stuck")
-    check("detail says the budget ran out", "step budget" in out.detail, out.detail)
-    check("runner reads it as budget exhaustion (next try gets more room)",
-          runner._is_budget_exhaustion(f"stuck:{out.detail}"))
-
     check("retry budget is smaller", agent_driver.step_budget(is_retry=True, budget_boost=False) < budget)
     check("escalated budget is larger", agent_driver.step_budget(is_retry=True, budget_boost=True) > budget)
+    with patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}):
+        check("first attempt gets AGENT_STEPS_FIRST",
+              agent_driver.step_budget(is_retry=False, budget_boost=False) == budget)
     with patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": "7"}):
         check("env override wins", agent_driver.step_budget(is_retry=False, budget_boost=False) == 7)
-
-
-def test_hermes_command():
-    print("\n[6] driver: hermes command line")
-    seen = {}
-
-    def fake_subprocess_run(cmd, **kw):
-        seen["cmd"] = cmd
-        seen["env"] = kw.get("env", {})
-        return SimpleNamespace(stdout="STATUS: submitted\nDETAIL: ok\nsession_id: s9\n", stderr="")
-
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_hermes_bin", return_value="/usr/bin/hermes"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.object(agent_driver.subprocess, "run", side_effect=fake_subprocess_run))
-        agent_driver._run_hermes(prompt="p", cdp_url="http://127.0.0.1:9333", timeout_sec=5, max_turns="12")
-    cmd = seen["cmd"]
-    check("runs in the jobo profile, before the subcommand",
-          cmd[1:4] == ["-p", "jobo", "chat"], str(cmd[:5]))
-    check("--ignore-rules keeps persona and memory out", "--ignore-rules" in cmd)
-    check("browser + vision tools only", cmd[cmd.index("-t") + 1] == agent_driver.APPLY_AGENT_TOOLSETS)
-    check("max turns passed through", cmd[cmd.index("--max-turns") + 1] == "12")
-    check("CDP URL handed to the browser tools", seen["env"].get("BROWSER_CDP_URL") == "http://127.0.0.1:9333")
-
-    with tempfile.TemporaryDirectory() as home:
-        with patch.object(agent_driver.Path, "home", return_value=Path(home)):
-            with patch.dict(os.environ, {"JOBO_HERMES_PROFILE": "jobo"}):
-                check("missing profile falls back to default", agent_driver.hermes_profile() is None)
-            (Path(home) / ".hermes" / "profiles" / "jobo").mkdir(parents=True)
-            with patch.dict(os.environ, {"JOBO_HERMES_PROFILE": "jobo"}):
-                check("existing profile is used", agent_driver.hermes_profile() == "jobo")
-            with patch.dict(os.environ, {"JOBO_HERMES_PROFILE": "default"}):
-                check("'default' means no -p", agent_driver.hermes_profile() is None)
-            check("state DB path follows the profile",
-                  agent_driver._state_db("jobo") == Path(home) / ".hermes" / "profiles" / "jobo" / "state.db")
 
 
 # --------------------------------------------------------------------------
@@ -449,7 +331,8 @@ def run_with(session, outcomes: dict):
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
@@ -458,7 +341,7 @@ def run_with(session, outcomes: dict):
 
 
 def test_runner_controls():
-    print("\n[7] runner: not-retryable, paused sites, model-limit stop")
+    print("\n[6] runner: not-retryable, paused sites, model-limit stop")
     FAKE_PDF.write_bytes(b"%PDF-fake")
     session, db = make_session()
     Outcome = agent_driver.ApplyOutcome
@@ -645,12 +528,10 @@ def main() -> int:
     """Entrypoint. The isolated regression runner imports this module and calls main()."""
     print("apply token and waste controls")
     test_snapshot_filter()
-    test_transform_result()
     test_tab_keeper()
     test_blockers()
     test_paused_sites()
-    test_step_budget_across_handoffs()
-    test_hermes_command()
+    test_step_budget()
     test_runner_controls()
     total = PASS + FAIL
     print(f"\n{PASS}/{total} passed, {FAIL} failed")

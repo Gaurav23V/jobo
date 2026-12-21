@@ -1,15 +1,11 @@
-"""LLM via Claude Code one-shot (`claude -p`), replacing the Hermes harness.
+"""LLM via Claude Code one-shot (`claude -p`): the triage backend.
 
-Why not Hermes: Hermes's Claude provider already shells out to `claude -p` for
-every model call, but wraps it in its own persona, skills index and tool
-schemas (~25k tokens per call), and the model then wandered into those tools
-(skill_view, read_file, terminal) on what is a pure text-in, JSON-out job.
-Calling Claude Code directly with tools, settings, MCP and slash commands all
-switched off leaves ~1k tokens of overhead, and --json-schema validates the
-reply for us.
+A pure text-in, JSON-out job, so Claude Code runs with tools, settings, MCP and
+slash commands all switched off: ~1k tokens of overhead, and --json-schema
+validates the reply for us.
 
-Contract (same as hermes_client): system + user text + Pydantic response
-model -> validated instance, retried on failure.
+Contract: system + user text + Pydantic response model -> validated instance,
+retried on failure.
 
 Put the part of the prompt that is identical across jobs (instructions,
 profile, base resume) in system_instruction: Claude Code caches the system
@@ -22,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -34,7 +31,6 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from module3.claude_auth import ClaudeAuthError, is_auth_error
-from module3.hermes_client import extract_json, repair_json
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +40,37 @@ DEFAULT_MODEL = "sonnet"
 DEFAULT_EFFORT = "low"
 DEFAULT_TIMEOUT_SEC = 300
 MAX_ATTEMPTS = 3
+
+
+_JSON_BLOCK_RE = re.compile(r"[\[{].*[\]}]", re.DOTALL)
+
+# A literal newline/tab inside a JSON string value (common when models emit
+# multi-line LaTeX in a JSON field). Escape control chars that sit between
+# unescaped quotes so json.loads can parse it.
+_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def repair_json(raw_json: str) -> str:
+    """Escape bare control characters inside JSON string literals."""
+
+    def _fix(m: re.Match) -> str:
+        s = m.group(0)
+        return s.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+    return _STRING_RE.sub(_fix, raw_json)
+
+
+def extract_json(raw: str) -> str:
+    """Pull the first JSON object/array out of CLI output."""
+    text = (raw or "").strip()
+    # Strip markdown fences if present.
+    fence = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    m = _JSON_BLOCK_RE.search(text)
+    if m:
+        return m.group(0)
+    return text
 
 
 def _claude_bin() -> str:

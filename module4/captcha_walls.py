@@ -20,7 +20,7 @@ now loads hCaptcha's enclave mode (secure-api.js): a page-sized iframe that
 covers Submit, with the challenge nested inside it. Since 4 Oct every Lever
 attempt ended captcha_failed (1496, 1662, 1739, 2134; 2134 spent 72 steps
 clicking Submit). Paycom's challenge frame is hidden until shown and never
-reaches the accessibility snapshot (2197 spent 33 steps). The plugin cannot
+reaches the accessibility snapshot (2197 spent 33 steps). The captcha guard cannot
 see either challenge, so on these hosts the job is parked on arrival.
 
 Measured 2026-10-23 (GHO-81): Cutshort (cutshort.io) is a Cloudflare Turnstile
@@ -36,7 +36,7 @@ reputation rather than every visitor; either way the agent cannot pass it.)
 A challenge on any other host stays an ordinary captcha_failed.
 
 How a job gets here:
-  * in a run, hermes_plugin/jobo-browser/captcha_guard.py sees the challenge on
+  * in a run, module4/guards/captcha_guard.py sees the challenge on
     a gate host (or the agent reaches a site-wall host) and tells the agent to
     end with STATUS: captcha_wall;
   * before a run, a job whose job_url is on a site-wall host, or on a host that
@@ -55,8 +55,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-# Keep these in sync with hermes_plugin/jobo-browser/captcha_guard.py (the
-# plugin cannot import module4); scripts/test_hcaptcha_walls.py checks it.
+# Keep these in sync with module4/guards/captcha_guard.py;
+# scripts/test_hcaptcha_walls.py checks it.
 # Site-wall host suffix -> the captcha it shows.
 SITE_WALLS: dict[str, str] = {
     "paycomonline.net": "hCaptcha",

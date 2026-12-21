@@ -14,7 +14,7 @@ protocol, logs go to stderr and the optional JOBO_TOOL_LOG file):
 Tools (names reach the model as jobo_<name>):
   open_url view_page click type_text press_key scroll screenshot   browser layer
   list_fields set_field upload_file click_button solve_slider      existing helpers
-  get_email_code  (only when JOBO_MAIL_TOOLS=1)                     emailed codes
+  get_email_code  (on unless JOBO_MAIL_TOOLS=0)                     emailed codes
   finish                                                            the verdict
 
 reset_password is NOT offered: agent_driver._resolve_password_reset returns the
@@ -24,10 +24,9 @@ password field refuses it first. Every reply goes through
 submission_audit.scrub_passwords as a last line of defence.
 
 The browser tools wrap module4/cdp_browser.py. The numbered-field / upload / click /
-slider tools wrap the SAME agent_driver._resolve_* handlers the Hermes runner uses,
-through a small adapter that builds the old NEED_* line, so their behaviour is
-unchanged. The guards of hermes_plugin/jobo-browser (account, captcha, resume,
-workday, made-up values) are loaded by path and run before each action.
+slider tools wrap the agent_driver._resolve_* handlers, through a small adapter that
+builds the NEED_* line they take. The guards of module4/guards (account, captcha,
+resume, workday, made-up values) run before each action.
 
 Configuration comes from the environment the driver puts in the MCP config:
   JOBO_TOOL_CDP_URL        http://127.0.0.1:<port> of this job's Chrome
@@ -38,13 +37,12 @@ Configuration comes from the environment the driver puts in the MCP config:
   JOBO_TOOL_SOURCE_URL / _COMPANY / JOBO_TOOL_LOG / JOBO_TOOL_MAX_CALLS
   JOBO_TOOL_STOP           a file the driver creates to stop the server: checked before every call
   JOBO_RESUME_GUARD_FILE   the resume guard's state file (as in agent_driver)
-  JOBO_MAIL_TOOLS=1        offer get_email_code
+  JOBO_MAIL_TOOLS=0        do not offer get_email_code (default: offered)
 """
 
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import logging
 import os
@@ -59,13 +57,13 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from module4 import agent_driver, cdp_browser, clicker, easy_apply, form_filler, submission_audit, uploader  # noqa: E402
+from module4 import agent_driver, cdp_browser, clicker, constants, form_filler, guards, submission_audit, uploader  # noqa: E402
+from module4.guards import account_guard, captcha_guard, snapshot_filter, tab_keeper  # noqa: E402
 
 logger = logging.getLogger("jobo.tool_server")
 
 SERVER_NAME = "jobo-apply-tools"
 SERVER_VERSION = "1"
-PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
 DEFAULT_MAX_CALLS = 400
 # Replies are cut here (view_page(full=true) may be longer, see MAX_FULL_CHARS).
 MAX_REPLY_CHARS = 24000
@@ -132,20 +130,7 @@ def _mask_password_values() -> None:
     form_filler.list_fields = masked
 
 
-def _load_plugin(name: str):
-    spec = importlib.util.spec_from_file_location(f"jobo_tool_{name}", PLUGIN_DIR / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-    spec.loader.exec_module(module)  # type: ignore[union-attr]
-    return module
-
-
-account_guard = _load_plugin("account_guard")
-captcha_guard = _load_plugin("captcha_guard")
-workday_guard = _load_plugin("workday_guard")
-fact_guard = _load_plugin("fact_guard")
-snapshot_filter = _load_plugin("snapshot_filter")
-tab_keeper = _load_plugin("tab_keeper")
-resume_guard = easy_apply.guard  # the one module the driver-side gates already use
+resume_guard = guards.resume_guard  # the one module the driver-side gates (easy_apply) use too
 
 # --- NEED_* wording -> tool wording --------------------------------------------
 
@@ -277,8 +262,9 @@ class ToolServer:
         self.log_path = env.get("JOBO_TOOL_LOG", "").strip()
         self.stop_path = env.get("JOBO_TOOL_STOP", "").strip()
         self.max_calls = int(env.get("JOBO_TOOL_MAX_CALLS", "") or DEFAULT_MAX_CALLS)
-        self.mail_tools = env.get("JOBO_MAIL_TOOLS", "").strip() == "1"
-        # The plugin's guards read these (they were written for a Hermes process).
+        self.mail_tools = constants.mail_tools_enabled(env.get("JOBO_MAIL_TOOLS", ""))
+        # The guards read these from the environment; they hold per-process state, so start clean.
+        guards.reset_job_state()
         if self.cdp_url:
             os.environ["BROWSER_CDP_URL"] = self.cdp_url
         upload_name = Path(self.resume_path).name if self.resume_path and Path(self.resume_path).is_file() else ""
@@ -474,7 +460,7 @@ class ToolServer:
         job = agent_driver._JOB
         return {
             "job_id": self.job_id, "pid": os.getpid(), "calls": self.calls, "tool_counts": dict(self.counts),
-            "finished": self.finished,
+            "finished": self.finished, "long_form_extra": self.long_form_extra,
             "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
             "last_url": self.last_url,
@@ -502,33 +488,14 @@ class ToolServer:
 
     # -- guards ----------------------------------------------------------------
 
-    @staticmethod
-    def _ref_name(ref: str) -> str:
-        return account_guard._REF_NAMES.get(str(ref or "").lstrip("@"), "")
+    def _gate(self, guard_tool: str, guard_args: dict) -> str | None:
+        """module4/guards' pre-call checks, in their fixed order (guards.pre_call).
 
-    def _gate(self, hermes_tool: str, hermes_args: dict) -> str | None:
-        """The jobo-browser plugin's pre_tool_call guards, in the plugin's order.
-
-        Raw browser_type is excluded: account_guard's reply to a password-shaped
-        value names the standard password, and this runner never shows it."""
-        try:
-            checks = []
-            if hermes_tool != "browser_type":
-                checks.append(lambda: account_guard.check_tool_call(hermes_tool, hermes_args))
-            checks += [
-                lambda: captcha_guard.check_tool_call(hermes_tool, hermes_args),
-                lambda: resume_guard.check_tool_call(hermes_tool, hermes_args, self._ref_name),
-                lambda: workday_guard.check_tool_call(hermes_tool, hermes_args, self._ref_name),
-                lambda: fact_guard.check_tool_call(hermes_tool, hermes_args, self._ref_name),
-            ]
-            for check in checks:
-                message = check()
-                if message:
-                    logger.warning("guard blocked %s: %s", hermes_tool, message[:100])
-                    return message
-        except Exception as e:  # fail open, like the plugin: a guard bug must not break every tool
-            logger.warning("guard skipped for %s: %s", hermes_tool, e)
-        return None
+        A direct type (guard name browser_type) skips account_guard: its reply to a
+        password-shaped value names the standard password, and this runner never
+        shows it. Fails open: a guard bug must not break every tool."""
+        return guards.pre_call(guard_tool, guard_args, guards.ref_name,
+                               include_account=guard_tool != "browser_type")
 
     def _captcha_refusal(self) -> str:
         c = self.captcha
@@ -539,7 +506,7 @@ class ToolServer:
                 "says so).")
 
     def _observe(self, snap) -> list[str]:
-        """Feed a page view to the plugin's observers; return the notices to show."""
+        """Feed a page view to the guards' observers; return the notices to show."""
         raw = json.dumps({"success": True, "url": snap.url, "title": snap.title, "snapshot": snap.text})
         notices: list[str] = []
         self.last_url = snap.url or self.last_url
@@ -579,10 +546,7 @@ class ToolServer:
         notices = self._observe(snap)
         body = snap.text
         if not full and len(body) >= snapshot_filter.MIN_FILTER_CHARS:
-            reduced = snapshot_filter.filter_snapshot(body).replace(
-                snapshot_filter.MARKER,
-                "[jobo: form view - interactive elements, headings and status text only. "
-                "Call view_page(full=true) to read the page's full text.]")
+            reduced = snapshot_filter.filter_snapshot(body)
             if len(reduced) < len(body):
                 body = reduced
         parts = []

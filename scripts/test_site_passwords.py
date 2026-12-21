@@ -10,12 +10,14 @@ refused ("Be different from your previous 3 passwords"). Five jobs stuck.
 
 secrets.json `site_passwords` records that host's password. Covers:
   [1] policy.personal lookup: host, subdomain and parent-domain matches only
-  [2] plugin guard: the recorded password passes and is what a password field
-      gets on that host; elsewhere the standard rule is unchanged
-  [3] driver: NEED_FIELD password gets the recorded one while a tab is on the
-      host; NEED_PASSWORD_RESET for that host is answered with "sign in"
+  [2] account guard (guards.pre_call): the recorded password passes on that
+      host and an invented one is blocked with the recorded one named;
+      elsewhere the standard rule is unchanged
+  [3] field handoff: a password field gets the recorded password while a tab is
+      on the host; a password reset for that host is answered with "sign in"
       and never reads the mailbox
-  [4] prompt names the recorded password for that host only
+  [4] the tool-runner prompt carries no password for any host (the tools
+      refuse password fields; the secrets stay out of the model's context)
   [5] audit and verdict detail redact the recorded and standard passwords
 
 Offline. Run via
@@ -23,7 +25,6 @@ Offline. Run via
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -51,9 +52,9 @@ from policy import personal  # noqa: E402
 
 personal.reload()
 
-from module4 import agent_driver, form_filler, password_reset, prompts, submission_audit  # noqa: E402
+from module4 import agent_driver, form_filler, guards, password_reset, prompts_tools, submission_audit  # noqa: E402
+from module4.guards import account_guard as g  # noqa: E402
 
-PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
 results: list[tuple[str, bool, str]] = []
 
 
@@ -62,19 +63,12 @@ def check(label: str, ok: bool, note: str = "") -> None:
     print(f"  {'PASS' if ok else 'FAIL'}  {label:62s} {note}")
 
 
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def test_personal():
     print("\n[1] policy.personal.site_password")
     std = personal.account_password()
     check("standard password still loads", bool(std) and std != KNOWN)
     check("exact host", personal.site_password(HOST) == KNOWN)
-    check("agent's parent domain (NEED_PASSWORD_RESET: wingtip.example)",
+    check("agent's parent domain (a password-reset request names wingtip.example)",
           personal.site_password("wingtip.example") == KNOWN)
     check("subdomain of the host", personal.site_password("eu." + HOST) == KNOWN)
     check("unrelated host", personal.site_password("careers.other.example") == "")
@@ -87,27 +81,27 @@ def _snap(url: str, ref_label: str = "Password") -> str:
                        "snapshot": f'- textbox "{ref_label}" [required, ref=e17]\n- button "LOGIN" [ref=e19]'})
 
 
-def test_plugin_guard():
-    print("\n[2] plugin guard")
-    g = _load("jobo_site_pw_guard", PLUGIN_DIR / "account_guard.py")
+def _type(text: str, ref: str = "e17") -> str | None:
+    """The block message the pre-call guards give a browser_type, or None."""
+    return guards.pre_call("browser_type", {"ref": ref, "text": text})
+
+
+def test_account_guard():
+    print("\n[2] account guard")
     std = g.STANDARD_PASSWORD
     check("guard sees the recorded password", g.SITE_PASSWORDS.get(HOST) == KNOWN)
 
-    # Fresh handoff turn (new Hermes process): host not seen yet.
-    g.reset_state()
-    check("recorded password typed before any snapshot is not blocked",
-          g.check_tool_call("browser_type", {"ref": "e17", "text": KNOWN}) is None)
-    check("...and not rewritten", g.password_rewrite("browser_type", {"ref": "e17", "text": KNOWN}) is None)
+    # Fresh job: host not seen yet.
+    guards.reset_job_state()
+    check("recorded password typed before any snapshot is not blocked", _type(KNOWN) is None)
 
     # 1481's login page, 2026-10-23 22:30:31.
     g.observe_result("browser_navigate", _snap(f"https://{HOST}/jobs/Login?folderId=109191"))
     check("password field on the host expects the recorded one", g.expected_password() == KNOWN)
-    check("recorded password allowed on the host",
-          g.check_tool_call("browser_type", {"ref": "e17", "text": KNOWN}) is None
-          and g.password_rewrite("browser_type", {"ref": "e17", "text": KNOWN}) is None)
-    check("standard password in that field becomes the recorded one",
-          g.password_rewrite("browser_type", {"ref": "e17", "text": std}) == {"text": KNOWN})
-    msg = g.check_tool_call("browser_type", {"ref": "e99", "text": "Alex@Zeno2026!"}) or ""
+    check("password field is recognised by its label", g.is_password_ref("e17"))
+    check("recorded password allowed on the host", _type(KNOWN) is None)
+    check("standard password in that field is let through (the field handoff swaps it)", _type(std) is None)
+    msg = _type("Alex@Zeno2026!", "e99") or ""
     check("invented password still blocked, told the recorded one", KNOWN in msg and "BLOCKED" in msg, msg[:60])
 
     # A LinkedIn page in between does not reset the employer host.
@@ -117,10 +111,11 @@ def test_plugin_guard():
     # Another employer: the standard rule is unchanged.
     g.observe_result("browser_navigate", _snap("https://jobs.other.example/register"))
     check("other host expects the standard password", g.expected_password() == std)
-    check("recorded password on another host is rewritten to the standard",
-          g.password_rewrite("browser_type", {"ref": "e17", "text": KNOWN}) == {"text": std})
     check("recorded password into an unknown field on another host is blocked",
-          bool(g.check_tool_call("browser_type", {"ref": "e98", "text": KNOWN})))
+          bool(_type(KNOWN, "e98")))
+    check("recorded password into the password field on another host is let through (the swap handles it)",
+          _type(KNOWN) is None)
+    guards.reset_job_state()
 
 
 def test_driver():
@@ -165,12 +160,15 @@ def test_driver():
 
 
 def test_prompt():
-    print("\n[4] user prompt")
+    print("\n[4] tool-runner prompt")
     kw = dict(job_id=1481, company="Wingtip", title="Data Engineer", resume_path="/tmp/r.pdf", cover_path=None)
-    on_site = prompts.user_prompt(url=f"https://{HOST}/jobs/FolderDetail?folderId=109191", **kw)
-    elsewhere = prompts.user_prompt(url="https://jobs.other.example/apply/1", **kw)
-    check("prompt for the host names the recorded password", "EXISTING ACCOUNT" in on_site and KNOWN in on_site)
-    check("prompt elsewhere does not", "EXISTING ACCOUNT" not in elsewhere and KNOWN not in elsewhere)
+    std = password_reset.STANDARD_PASSWORD
+    on_site = prompts_tools.user_prompt(url=f"https://{HOST}/jobs/FolderDetail?folderId=109191", **kw)
+    elsewhere = prompts_tools.user_prompt(url="https://jobs.other.example/apply/1", **kw)
+    system = prompts_tools.system_prompt()
+    check("prompt for the host does not carry the recorded password", KNOWN not in on_site and KNOWN not in system)
+    check("prompt elsewhere carries no password either", KNOWN not in elsewhere)
+    check("no prompt carries the standard password", all(std not in t for t in (on_site, elsewhere, system)))
 
 
 def test_audit():
@@ -198,7 +196,7 @@ def test_audit():
 
 def main() -> int:
     try:
-        for t in (test_personal, test_plugin_guard, test_driver, test_prompt, test_audit):
+        for t in (test_personal, test_account_guard, test_driver, test_prompt, test_audit):
             t()
     finally:
         shutil.rmtree(_TMP, ignore_errors=True)

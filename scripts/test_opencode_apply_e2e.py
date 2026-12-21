@@ -178,7 +178,7 @@ def run_single(args) -> int:
     resume = ROOT / "personal.example" / "resume.pdf"
     work = Path(tempfile.mkdtemp(prefix=f"jobo-oc-e2e-{job_id}-"))
     os.environ.update({
-        "JOBO_APPLY_RUNNER": "opencode", "JOBO_APPLY_MODEL": args.model,
+        "JOBO_APPLY_MODEL": args.model,
         "JOBO_APPLY_FALLBACK_MODEL": args.fallback or args.model,
         "JOBO_OPENCODE_EVENT_DIR": str(work / "events"), "JOBO_OPENCODE_STATE_DIR": str(work / "state"),
         "JOBO_UPLOAD_COPY_DIR": str(work / "copies"),

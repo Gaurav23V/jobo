@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from module4 import prompts, runner  # noqa: E402
+from module4 import prompts_tools, runner  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
 
@@ -119,8 +119,8 @@ def main() -> int:
             "",
         )
 
-    print("\nFIX 4: the prompt forbids hand-clicking after a FIELD_SET_FAILED")
-    sp = prompts.SYSTEM_PROMPT
+    print("\nFIX 4: the tool prompt forbids hand-clicking after a FIELD_SET_FAILED")
+    sp = " ".join(prompts_tools.system_prompt().split())  # line breaks in the prompt are not part of the rule
     check(
         "THE BUG: prompt explicitly forbids the manual fallback",
         "Do NOT fall back to hand-clicking" in sp,
@@ -133,7 +133,7 @@ def main() -> int:
     )
     check(
         "prompt gives a next directive for each failure kind",
-        "print NEED_FIELDS" in sp and "wrong control" in sp,
+        "list_fields for fresh numbers" in sp and "wrong control" in sp,
         "",
     )
     check(
@@ -147,15 +147,15 @@ def main() -> int:
         "",
     )
 
-    print("\nFIX 5 (found by the 6-job batch): NEED_CLICK is the DEFAULT")
+    print("\nFIX 5 (found by the 6-job batch): click_button is the DEFAULT")
     # All four jobs that reached a form died at the final click - an unticked
     # consent box, a submit that did nothing - and every one reported click=0
-    # handoffs. The prompt framed NEED_CLICK as a fallback for buttons that
+    # handoffs. The prompt framed the click handoff as a fallback for buttons that
     # "won't click", so agents hand-fought checkboxes until the budget ran out
-    # and never reached the fallback.
+    # and never reached the fallback (the tool prompt's wording: click_button).
     check(
-        "THE BUG: NEED_CLICK is framed as the default, not a fallback",
-        "DEFAULT for clicking" in sp,
+        "THE BUG: click_button is framed as the default, not a fallback",
+        "click_button(label) is the DEFAULT for" in sp,
         "",
     )
     check(

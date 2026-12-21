@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 # guests too, so they prove nothing.
 SESSION_COOKIE = "li_at"
 
-# The verdict status the agent prints for this condition (module4/prompts.py).
+# The verdict status the agent prints for this condition (module4/prompts_tools.py).
 SIGNED_OUT_STATUS = "linkedin_signed_out"
 
 _AUTH_PATH_PREFIXES = (

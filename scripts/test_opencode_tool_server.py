@@ -35,6 +35,7 @@ os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
 from module4 import (  # noqa: E402
     agent_driver, browser_session, form_filler, otp_lookup, submission_audit, tool_server, uploader, upload_names)
+from module4.guards import account_guard, captcha_guard  # noqa: E402
 from policy import personal  # noqa: E402
 
 def _never_launch_a_browser(*args, **kwargs):
@@ -46,7 +47,7 @@ def _never_launch_a_browser(*args, **kwargs):
 browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 PASS = FAIL = SKIP = 0
-PASSWORDS = [pw for pw in (personal.account_password(), tool_server.account_guard.STANDARD_PASSWORD) if pw]
+PASSWORDS = [pw for pw in (personal.account_password(), account_guard.STANDARD_PASSWORD) if pw]
 
 
 def check(label: str, cond: bool, extra: str = "") -> None:
@@ -84,7 +85,7 @@ def new_server(**env):
     base.update({k: str(v) for k, v in env.items()})
     for key in ("JOBO_TOOL_RESULT", "JOBO_TOOL_STATE"):
         Path(base[key]).unlink(missing_ok=True)
-    for guard in (tool_server.captcha_guard, tool_server.account_guard):
+    for guard in (captcha_guard, account_guard):
         guard.reset_state()
     return tool_server.ToolServer(base)
 
@@ -125,12 +126,15 @@ def test_tool_list():
     s = new_server()
     names = [t["name"] for t in rpc(s, "tools/list")["result"]["tools"]]
     expected = {"open_url", "view_page", "click", "type_text", "press_key", "scroll", "screenshot", "list_fields",
-                "set_field", "upload_file", "click_button", "solve_slider", "finish"}
-    check("the browser, helper and finish tools are offered", set(names) == expected, str(names))
-    check("get_email_code is off by default", "get_email_code" not in names)
+                "set_field", "upload_file", "click_button", "solve_slider", "finish", "get_email_code"}
+    check("the browser, helper, email-code and finish tools are offered", set(names) == expected, str(names))
+    check("get_email_code is offered by default (JOBO_MAIL_TOOLS unset)", "get_email_code" in names)
     check("reset_password is never offered", not any("reset" in n or "password" in n for n in names))
+    for off in ("0", "false", "off"):
+        names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS=off), "tools/list")["result"]["tools"]]
+        check(f"JOBO_MAIL_TOOLS={off} turns get_email_code off", "get_email_code" not in names and len(names) == len(expected) - 1)
     names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS="1"), "tools/list")["result"]["tools"]]
-    check("get_email_code is offered with JOBO_MAIL_TOOLS=1", "get_email_code" in names)
+    check("JOBO_MAIL_TOOLS=1 still offers it", "get_email_code" in names)
     tools = rpc(s, "tools/list")["result"]["tools"]
     check("every tool has an object input schema", all(t["inputSchema"]["type"] == "object" for t in tools))
     fin = next(t for t in tools if t["name"] == "finish")
@@ -283,7 +287,7 @@ def test_password_refusal_and_listing_helpers():
 
 def test_email_code_stub():
     print("\n[8] get_email_code at the otp_lookup seam (stub, never Gmail)")
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # JOBO_MAIL_TOOLS unset: on by default
     calls: list[dict] = []
 
     def fake(**kw):
@@ -298,15 +302,16 @@ def test_email_code_stub():
               calls[0]["sender"] == "acme-ats.com" and calls[0]["subject_hint"] == "Verify")
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
         check("the same code is never handed over twice", "same code" in text, text)
+        check("... and the code itself is not in that reply", "482913" not in text, text)
         err, text = call(s, "get_email_code", sender_domain="linkedin.com")
         check("a LinkedIn lookup is refused before the stub is asked",
               "OTP_REFUSED" in text and len(calls) == 2, text)
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
         check("after a refusal no further codes are given", err and "limit" in text.lower(), text)
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_MAIL_TOOLS="0", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
     err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
-    check("without JOBO_MAIL_TOOLS the tool does not exist", err and "Unknown tool" in text, text)
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    check("with JOBO_MAIL_TOOLS=0 the tool does not exist", err and "Unknown tool" in text, text)
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
     with patch.object(otp_lookup, "wait_for_code", return_value=otp_lookup.OtpResult(code=None, error="no mail")):
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
     check("no mail -> a plain 'could not be retrieved' reply", "No verification code could be retrieved" in text, text)
@@ -876,10 +881,166 @@ def test_live_labels_tabs_and_reconnect():
     check("a tool that talks to the page directly (scroll) recovers on the call after a drop", not second[0], f"{first} {second}")
 
 
+# --- section [8d]: emailed-code handoff rules (ported from the deleted test_otp_handoff) -------
+# Appended section. The rest of get_email_code is [8] above; these are the rules the old
+# handoff-loop suite covered that [8] does not: the lookup only accepts mail from this job's
+# own timeline (not_before), each later lookup starts after the previous code's mail, the
+# plain round cap, and nothing is looked up once the job is finished.
+
+
+def test_otp_handoff_rules():
+    print("\n[8d] get_email_code: not_before, clock advance, round cap, nothing after finish")
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+
+    def fresh(code, minutes):
+        return otp_lookup.OtpResult(code=code, sender="mail.acme-ats.com", message_id=f"id{code}",
+                                    received_at=(now + timedelta(minutes=minutes)).isoformat())
+
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    seen_kw: list[dict] = []
+    codes = [fresh("100001", 1), fresh("100002", 2), fresh("100003", 3), fresh("100004", 4)]
+
+    def fake(**kw):
+        seen_kw.append(kw)
+        return codes[len(seen_kw) - 1]
+
+    with patch.object(otp_lookup, "wait_for_code", side_effect=fake):
+        replies = [call(s, "get_email_code", sender_domain="acme-ats.com") for _ in range(agent_driver.MAX_OTP_ROUNDS + 1)]
+    first_nb = seen_kw[0]["not_before"]
+    check("the first lookup only accepts mail from this job's own timeline (not_before is set, and recent)",
+          first_nb is not None and 0 <= (datetime.now(timezone.utc) - first_nb).total_seconds() < 600, str(first_nb))
+    check("the lookup is not asked for older mail than the job's own start (clock slack only)",
+          (now - first_nb).total_seconds() <= agent_driver.OTP_CLOCK_SLACK_SEC + 5, str(first_nb))
+    nbs = [kw["not_before"] for kw in seen_kw]
+    check("each later lookup starts after the previous code's mail (a code is never handed over twice)",
+          len(nbs) >= 2 and all(b is not None and a is not None and b > a for a, b in zip(nbs, nbs[1:])), str(nbs))
+    check(f"{agent_driver.MAX_OTP_ROUNDS} lookups are made, each handing over its own code",
+          len(seen_kw) == agent_driver.MAX_OTP_ROUNDS
+          and all(f"VERIFICATION_CODE: 10000{i + 1}" in replies[i][1] for i in range(agent_driver.MAX_OTP_ROUNDS)),
+          str([r[1][:40] for r in replies]))
+    err, text = replies[-1]
+    check("the next request is refused with the limit message, without asking the mailbox",
+          err and "request limit reached" in text and len(seen_kw) == agent_driver.MAX_OTP_ROUNDS, text)
+
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    with patch.object(otp_lookup, "wait_for_code", return_value=fresh("200001", 1)) as stub:
+        call(s, "finish", status="stuck", detail="gave up")
+        err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
+    check("once finish was called, a code request is refused and no lookup is made (the verdict beats the request)",
+          err and "finished" in text.lower() and not stub.called, text)
+
+
+class FakeBrowser:
+    """Just enough of cdp_browser.Browser for click / view_page: one control, one page text."""
+
+    def __init__(self, label="Save and Continue", url="https://acme.wd1.myworkdayjobs.com/apply", text=""):
+        self.label, self.url, self.text = label, url, text
+        self.clicks = 0
+
+    def ref_info(self, ref):
+        return {"backend": 1, "role": "button", "name": self.label}
+
+    def live_label(self, ref):
+        return "button", self.label
+
+    def click(self, ref):
+        self.clicks += 1
+        return ""
+
+    def snapshot(self, *, full=False):
+        from module4 import cdp_browser
+        return cdp_browser.Snapshot(text=self.text or f'- button "{self.label}" [ref=e9]\n',
+                                    refs={9: {"backend": 1, "role": "button", "name": self.label}},
+                                    url=self.url, title="Apply")
+
+    def take_dialogs(self):
+        return []
+
+    def pages(self):
+        return [{}]
+
+
+def fake_server(browser: FakeBrowser, *, resume: bool = True):
+    resume_file = TMP / "resume_for_gate.pdf"
+    resume_file.write_bytes(b"%PDF-1.4 stub")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1", **({"JOBO_TOOL_RESUME": str(resume_file)} if resume else {}))
+    s.browser = browser
+    return s
+
+
+def test_workday_gate_through_server():
+    print("\n[8e] the Workday guard through the tool server's own guard chain (click -> _gate -> guards.pre_call)")
+    from module4.guards import workday_guard
+
+    page = {"workday": True, "url": "https://acme.wd1.myworkdayjobs.com/apply",
+            "footer": {"label": "Save and Continue", "disabled": False},
+            "missing": [{"label": "How Did You Hear About Us?", "why": "empty"}]}
+    answered = dict(page, missing=[])
+    state = {"now": page}
+    with patch.object(workday_guard, "inspect_pages", side_effect=lambda base: [state["now"]]):
+        browser = FakeBrowser()
+        s = fake_server(browser)
+        workday_guard._blocks.clear()
+        err, text = call(s, "click", ref="e9")
+        check("a click on Save and Continue with a required field empty is refused by the guard chain",
+              err and text.startswith("BLOCKED by jobo") and "How Did You Hear About Us?" in text and browser.clicks == 0, text[:200])
+        check("... and is not counted as an action (nothing was sent)", state_of()["actions"].get("click", 0) == 0, str(state_of()["actions"]))
+        err, text = call(s, "click", ref="e9")
+        check("a second try is refused too", err and text.startswith("BLOCKED by jobo") and browser.clicks == 0, text[:120])
+        err, text = call(s, "click", ref="e9")
+        check("the third try passes, so a misread cannot wall the form", not err and browser.clicks == 1, text[:160])
+        workday_guard._blocks.clear()
+        state["now"] = answered
+        err, text = call(s, "click", ref="e9")
+        check("once every required field is answered the click passes", not err and browser.clicks == 2, text[:160])
+        state["now"] = page
+        workday_guard._blocks.clear()
+        other = FakeBrowser(label="Back")
+        s2 = fake_server(other)
+        err, text = call(s2, "click", ref="e9")
+        check("a button that is not the page footer is not touched by the guard", not err and other.clicks == 1, text[:160])
+        s3 = fake_server(FakeBrowser(), resume=False)  # no resume file: not inside a jobo apply run
+        err, text = call(s3, "click", ref="e9")
+        check("outside an apply run (no resume) the Workday guard stays out of the way", not err, text[:160])
+    new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # clears JOBO_UPLOAD_RESUME_NAME again
+
+
+def test_view_page_filtering():
+    print("\n[8f] view_page: long pages are cut to form controls, full=true and short pages never are")
+    from module4.guards import snapshot_filter
+
+    prose = "\n".join(f'- paragraph "Long marketing sentence number {i} about the company and its benefits."' for i in range(60))
+    long_text = prose + '\n- textbox "Full name" [ref=e1]\n- button "Submit application" [ref=e2]\n'
+    short_prose = "\n".join(f'- paragraph "Short page sentence number {i} that the filter would drop."' for i in range(14))
+    short_text = short_prose + '\n- textbox "Full name" [ref=e1]\n'
+    check("setup: the long page is over the filter threshold, the short one under it",
+          len(long_text) >= snapshot_filter.MIN_FILTER_CHARS > len(short_text))
+    check("setup: the filter WOULD make the short page smaller, so only the threshold keeps it whole",
+          len(snapshot_filter.filter_snapshot(short_text)) < len(short_text))
+    s = fake_server(FakeBrowser(text=long_text), resume=False)
+    err, view = call(s, "view_page")
+    check("a long page is cut: the controls stay, the prose goes", 'textbox "Full name"' in view
+          and "Long marketing sentence number 5 " not in view, view[:300])
+    check("... and the cut view tells the agent how to get the whole text (view_page(full=true))",
+          "[jobo: form view" in view and "Call view_page(full=true)" in view and "view_page with full=true" not in view, view[:300])
+    err, full = call(s, "view_page", full=True)
+    check("full=true returns the page unfiltered, marked as a full view", full.startswith("[full view]")
+          and "Long marketing sentence number 5 " in full and "[jobo: form view" not in full, full[:200])
+    s = fake_server(FakeBrowser(text=short_text), resume=False)
+    err, view = call(s, "view_page")
+    check("a short page is never filtered", "Short page sentence number 5 " in view and "[jobo: form view" not in view, view)
+    # the marker the filter writes is the only text: nothing else rewrites it
+    check("the filter's own marker is what the agent sees", snapshot_filter.MARKER in call(
+        fake_server(FakeBrowser(text=long_text), resume=False), "view_page")[1])
+
+
 def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
-               test_action_counting, test_hardening):
+               test_action_counting, test_hardening, test_otp_handoff_rules, test_workday_gate_through_server,
+               test_view_page_filtering):
         fn()
     global SKIP
     try:

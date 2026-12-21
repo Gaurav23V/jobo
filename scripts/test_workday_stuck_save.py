@@ -20,16 +20,18 @@ Covers, against scripts/workday_stuck_save_probe.html served as a
   [4] a search prompt whose lone result Workday picks itself is reported set
   [5] disabled with nothing unanswered and nothing flagged: one re-check,
       then report, never re-select; a page drawing no frames is named
-  [6] the Hermes plugin veto: blocks browser_click on the footer button while
+  [6] the Workday guard veto (module4/guards): blocks browser_click on the footer button while
       a field is unanswered, lets it through after two blocks or once filled
   [7] a value picked from the options our own failure offered is not
       abandoned by the 3-strike rule
   [8] frame keeper: every page target, also one opened later, is held with
       focus emulation
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import functools
 import http.server
-import importlib.util
 import json
 import os
 import subprocess
@@ -46,13 +48,10 @@ sys.path.insert(0, str(REPO))
 os.environ.setdefault("JOBO_PERSONAL_DIR", str(REPO / "personal.example"))
 
 from module4 import agent_driver, clicker, form_filler as f, frame_keeper  # noqa: E402
+from module4.guards import workday_guard as wd_guard  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 HOST = "wd.contoso.myworkdayjobs.com"
-_spec = importlib.util.spec_from_file_location(
-    "wd_guard_test", REPO / "hermes_plugin" / "jobo-browser" / "workday_guard.py")
-wd_guard = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(wd_guard)
 
 results: list[bool] = []
 
@@ -74,7 +73,7 @@ def browser_checks(port: int) -> None:
     url = f"http://{HOST}:{port}/workday_stuck_save_probe.html"
     with tempfile.TemporaryDirectory(prefix="jobo-wd-stuck-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile,
              f"--host-resolver-rules=MAP {HOST} 127.0.0.1",
              # Workday is https; the setter needs a secure context (crypto.randomUUID).
@@ -175,7 +174,7 @@ def browser_checks(port: int) -> None:
                     filled = wd_guard.check_tool_call("browser_click", {"ref": "@e9"}, name)
                 with patch.dict(os.environ, {"BROWSER_CDP_URL": cdp, "JOBO_UPLOAD_RESUME_NAME": ""}):
                     off = wd_guard.check_tool_call("browser_click", {"ref": "@e9"}, name)
-                check("[6] plugin blocks the footer click while unanswered",
+                check("[6] guard blocks the footer click while unanswered",
                       bool(first) and first.startswith("BLOCKED by jobo") and bool(second), str(first)[:200])
                 check("[6] other buttons pass", other is None)
                 check("[6] third try passes (a misread cannot wall the form)", third is None)

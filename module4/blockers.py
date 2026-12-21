@@ -169,7 +169,7 @@ _UNDELIVERABLE_CODE = re.compile(
 
 # "mandatory X ... not present in candidate facts": the form wants data the user has
 # not supplied (10th/12th percentages, current company). Adding the fact to
-# module4/prompts.py CANDIDATE_FACTS and re-queueing with
+# personal/candidate_facts.md and re-queueing with
 # scripts/reset_attempts.py is the fix, not another attempt.
 _MISSING_FACT = re.compile(
     r"(?:requir|mandat|compulsory).{0,200}?not (?:present |available )?in (?:the )?candidate facts",

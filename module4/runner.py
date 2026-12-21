@@ -2,8 +2,8 @@
 
 Browser lifecycle: one persistent, CDP-attached Chromium instance serves the
 whole run (module4.browser_session), started once before the loop and left
-running for the next `hermes chat` subprocess call to attach to via
-BROWSER_CDP_URL. Tabs are swept between jobs so a long run doesn't accumulate
+running for each job's tool server (module4/tool_server.py) to attach to by its
+CDP port. Tabs are swept between jobs so a long run doesn't accumulate
 dozens of open tabs.
 
 Circuit breaker: domains that have hit a hard-failure signature (403, broken
@@ -43,9 +43,9 @@ from module4 import (
     linkedin_session,
     needs_you,
     persist,
-    preflight,
     opencode_driver,
-    prompts,
+    preflight,
+    prompts_tools,
     query,
     routing,
     sent_park,
@@ -130,7 +130,7 @@ _INFRA_FAILURE_MARKERS = (
     "you may be offline",
     "agent produced no verdict",
     "agent produced no output",
-    # Hermes's wording when a provider fails every retry (2026-09-26).
+    # Wording from an earlier agent runtime when a provider failed every retry (2026-09-26); old DB rows carry it.
     "didn't answer after",
 )
 
@@ -161,8 +161,8 @@ MAX_CONSECUTIVE_INFRA_FAILURES = 3
 
 # Agents in a row that report a LinkedIn sign-in wall while our own probe of
 # the same browser says it is signed in. One is a misread page; several mean
-# the agent is not driving this browser at all. On 15 Oct 2026 (GHO-13) a
-# Hermes update had every agent in a blank local browser, and 24 such
+# the agent is not driving this browser at all. On 15 Oct 2026 (GHO-13) an
+# agent-runtime update had every agent in a blank local browser, and 24 such
 # verdicts went by, each ~20s, before a person stopped the run.
 MAX_CONSECUTIVE_SIGN_IN_MISREADS = 3
 
@@ -341,10 +341,10 @@ class Module4Result:
     # and why the stage stopped on it when the reset fell past the deadline.
     session_pauses: int = 0
     session_limit_stop: str = ""
-    # The Hermes the agent would run executes turns in its shared gateway,
-    # which cannot see the agent's CDP browser (agent_driver.hermes_gateway_only);
+    # The apply agent cannot run (JOBO_APPLY_RUNNER names a removed runner, opencode is
+    # missing, not signed in, or does not offer the model: opencode_driver.preflight_problem);
     # the stage did not start, nothing was charged.
-    hermes_unusable: str = ""
+    apply_unusable: str = ""
     # Several agents in a row looked like they drive some other browser
     # (MAX_ATTACH_MISMATCHES, which puts the streak's jobs back as they were;
     # MAX_CONSECUTIVE_SIGN_IN_MISREADS as a backstop); the stage stopped.
@@ -354,9 +354,6 @@ class Module4Result:
     routed_form: int = 0
     routed_linkedin: int = 0
     rerouted: int = 0
-    # The attach canary (agent_driver.attach_canary) showed the agent's
-    # browser tools are not on this worker's browser: nothing was claimed.
-    attach_failed: str = ""
     details: list[str] = field(default_factory=list)
 
     @property
@@ -435,75 +432,39 @@ def health_verdict(result: "Module4Result") -> HealthVerdict:
             "`.venv/bin/python scripts/linkedin_session_check.py`) before the next run"
             + (f" ({result.linkedin_signed_out_reason})" if result.linkedin_signed_out_reason else "")
         )
-    if result.hermes_unusable:
-        reasons.append(result.hermes_unusable)
+    if result.apply_unusable:
+        reasons.append(result.apply_unusable)
     if result.agent_browser_mismatch:
         reasons.append(result.agent_browser_mismatch)
     if result.session_limit_stop:
         reasons.append(f"stopped on the Claude 5-hour session limit: {result.session_limit_stop}")
 
-    if result.attach_failed:
+    if result.apply_unusable:
         # Not a degraded run: no apply agent could have worked at all.
-        return HealthVerdict(False, "FAILED", [result.attach_failed, *reasons])
+        return HealthVerdict(False, "FAILED", reasons)
 
     if not reasons:
         return HealthVerdict(True, "OK", [])
     return HealthVerdict(False, "DEGRADED", reasons)
 
 
-def hermes_preflight(result: "Module4Result") -> bool:
-    """Refuse to start when the agent's Hermes runs turns in its shared gateway.
+def apply_preflight(result: "Module4Result") -> bool:
+    """Refuse to start when the apply agent cannot run: JOBO_APPLY_RUNNER names a removed runner,
+    the opencode binary is missing, opencode is not signed in for the model's provider, or the
+    model is not one it offers (opencode_driver.preflight_problem; all local CLI queries, no
+    model call). Returns False and records why; no job is charged.
 
-    Such a Hermes drives a fresh local browser, never the CDP browser we hand
-    it, so every job would fail (and be charged) without a form ever being
-    seen (GHO-13, 15 Oct 2026). Returns False and records why when unusable.
-
-    JOBO_APPLY_RUNNER=opencode has no Hermes: the only thing to check is that the
-    opencode binary exists (the tool server is attached to the worker's browser by
-    its CDP port, so there is no gateway to miss it).
+    There is no per-worker attach check: the tool server is attached to the worker's browser
+    by its CDP port, so the agent cannot end up driving another browser.
     """
-    if opencode_driver.enabled():
-        if opencode_driver.opencode_binary():
-            return True
-        unusable = ("JOBO_APPLY_RUNNER=opencode but the opencode binary was not found (install it, or "
-                    "set JOBO_OPENCODE_BIN). The apply stage did not start and no job was charged")
-        logger.error("Apply stage not started: %s", unusable)
-        result.hermes_unusable = unusable
-        result.details.append(f"ABORTED: {unusable[:200]}")
-        return False
-    try:
-        binary = agent_driver._hermes_bin()
-    except RuntimeError as e:
-        binary, unusable = "", str(e)
-    else:
-        unusable = "" if not agent_driver.hermes_gateway_only(binary) else (
-            f"Hermes at {binary} runs every agent turn in its shared gateway, which never sees "
-            "the agent's BROWSER_CDP_URL - agents would drive a blank local browser. The apply "
-            "stage did not start and no job was charged. Pin a working Hermes with "
-            "scripts/pin_hermes.sh (GHO-13)"
-        )
+    unusable = opencode_driver.preflight_problem()
     if not unusable:
         return True
+    unusable = unusable.rstrip(". ") + ". The apply stage did not start and no job was charged"
     logger.error("Apply stage not started: %s", unusable)
-    result.hermes_unusable = unusable
+    result.apply_unusable = unusable
     result.details.append(f"ABORTED: {unusable[:200]}")
     return False
-
-
-def _attach_canary_check(attach_check, cdp: str, worker) -> agent_driver.AttachCheck | None:
-    """Run the attach canary for this worker; None when it is switched off."""
-    if attach_check is None:
-        # The OpenCode runner's tool server connects to this worker's CDP port by
-        # construction; the canary exists for Hermes's shared gateway (GHO-17).
-        if not agent_driver.canary_enabled() or opencode_driver.enabled():
-            return None
-        attach_check = agent_driver.attach_canary
-    name = worker.name if worker is not None else "main"
-    logger.info("Attach canary (%s): checking the apply agent drives %s ...", name, cdp)
-    try:
-        return attach_check(cdp, name)
-    except Exception as e:
-        return agent_driver.AttachCheck(False, f"attach canary raised: {e}")
 
 
 def _attach_mismatch_reason(outcome, signout_confirmed) -> str:
@@ -554,7 +515,7 @@ def _trip_attach_breaker(session, result, streak, reasons, worker, *, dry_run) -
     )
     logger.error("ATTACH MISMATCH: %s", result.agent_browser_mismatch)
     result.details.append(f"ABORTED: {result.agent_browser_mismatch}")
-    # Every worker's agent runs the same Hermes, so the others are no better off.
+    # Every worker runs the same tool server, so the others are no better off.
     if worker is not None:
         worker.stop_all("agents do not see the worker's browser")
 
@@ -797,8 +758,6 @@ def run_module4(
     job_id: int | None = None,
     budget_check: Callable[[], budget_guard.BudgetCheck] | None = None,
     worker=None,
-    attach_check: Callable[[str, str], agent_driver.AttachCheck] | None = None,
-    canary_only: bool = False,
 ) -> Module4Result:
     """`budget_check` defaults to the real weekly-usage read (module4/budget_guard.py).
 
@@ -811,9 +770,6 @@ def run_module4(
     run: jobs are claimed one at a time from the run's shared queue instead
     of listed up front, and the LinkedIn worker routes listings to form
     workers. None is the single-worker runner, unchanged.
-
-    `attach_check(cdp_url, worker_name)` defaults to agent_driver.attach_canary
-    (off when JOBO_ATTACH_CANARY=0); `canary_only` stops right after it.
     """
     budget_check = budget_check or (
         lambda: budget_guard.check_budget_in_run(
@@ -822,9 +778,9 @@ def run_module4(
         )
     )
     result = Module4Result()
-    if not dry_run and not hermes_preflight(result):
+    if not dry_run and not apply_preflight(result):
         if worker is not None:
-            worker.stop_all("apply agent's Hermes is gateway-only")
+            worker.stop_all("apply agent unusable")
         return result
     if worker is not None:
         jobs = worker.jobs(session)
@@ -835,11 +791,11 @@ def run_module4(
         logger.info("Module 4 worker %s (%s): claiming jobs from the run queue.", worker.name, worker.role)
     else:
         jobs = query.list_jobs_to_apply(session, limit=limit, force=force, job_id=job_id,
-                                        retire_blocked=not (dry_run or canary_only))
+                                        retire_blocked=not dry_run)
         cap = constants.max_jobs_per_run()
         if cap and not limit:
             jobs = jobs[:cap]
-        if not jobs and not canary_only:
+        if not jobs:
             logger.info("No jobs eligible for submission.")
             return result
 
@@ -852,8 +808,7 @@ def run_module4(
     named_ids = frozenset(([job_id] if job_id is not None else []) + (list(worker.named_ids) if worker else []))
     try:
         _apply_loop(session, jobs, result, left, dry_run=dry_run, force=force,
-                    budget_check=budget_check, worker=worker,
-                    attach_check=attach_check, canary_only=canary_only, kept=kept,
+                    budget_check=budget_check, worker=worker, kept=kept,
                     named_ids=named_ids)
     finally:
         for url in kept:
@@ -864,7 +819,7 @@ def run_module4(
 
 
 def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, worker,
-                attach_check=None, canary_only=False, kept=None, named_ids=frozenset()) -> None:
+                kept=None, named_ids=frozenset()) -> None:
     kept = [] if kept is None else kept
     try:
         cdp = browser_session.ensure_browser_running(constants.browser_profile_dir())
@@ -876,24 +831,6 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
     # Save and Continue from an animation frame (GHO-72, module4/frame_keeper.py).
     if frame_keeper.ensure(cdp):
         kept.append(cdp)
-
-    # Before the first claim: prove the agent drives this worker's browser.
-    canary = _attach_canary_check(attach_check, cdp, worker)
-    if canary is not None and not canary.ok:
-        name = worker.name if worker is not None else "main"
-        result.attach_failed = (
-            f"attach canary FAILED on worker {name} (CDP {cdp}): {canary.detail[:300]}. "
-            "The apply stage stopped before claiming any job; nothing was charged (GHO-17)"
-        )
-        logger.error("ATTACH CANARY FAILED: %s", result.attach_failed)
-        result.details.append(f"ABORTED: {result.attach_failed}")
-        if worker is not None:
-            worker.stop_all("attach canary failed")
-        return
-    if canary is not None:
-        logger.info("Attach canary PASSED on CDP port %s: %s", cdp.rsplit(":", 1)[-1], canary.detail)
-    if canary_only:
-        return
 
     # Jobs in a row that look like an agent on another browser (GHO-17):
     # (job, its DB state before the agent ran, what it added to the
@@ -1275,10 +1212,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         if wait > 0:
             logger.info("Sleeping %ss (post-submission pacing, %s)...", round(wait), _pace_host(pace_url))
             time.sleep(wait)
-        prompt_module = prompts
-        if opencode_driver.enabled():
-            from module4 import prompts_tools as prompt_module  # tool wording, built per call
-        user_prompt = prompt_module.user_prompt(
+        user_prompt = prompts_tools.user_prompt(
             job_id=jid,
             company=job.company_name or "",
             title=job.job_title or "",
@@ -1303,9 +1237,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             worker.agent_started(jid)
         before_job = {k: getattr(job, k) for k in _JOB_STATE_FIELDS}
         try:
-            outcome = (opencode_driver if opencode_driver.enabled() else agent_driver).run_apply_agent(
-                system_prompt=(prompt_module.system_prompt() if opencode_driver.enabled()
-                               else prompts.SYSTEM_PROMPT),
+            outcome = opencode_driver.run_apply_agent(
+                system_prompt=prompts_tools.system_prompt(),
                 user_prompt=user_prompt,
                 cdp_url=cdp,
                 job_id=jid,
@@ -1444,24 +1377,10 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 f"{outcome.detail[:100]}"
             )
             if _is_usage_limit(outcome.detail):
-                # The 5-hour window ran out under this agent: wait for it to
-                # reset and go on with the queue, as long as that fits before
-                # the deadline. This job is not retried this run (its agent
-                # started; the next run picks it up, uncharged).
+                # The model account ran out of usage under this agent. This job is not
+                # retried this run (the next run picks it up, uncharged).
                 # OpenCode's own model fallback already ran (module4/opencode_driver.py):
-                # both models are out, so there is no 5-hour window to wait for.
-                fresh = None if opencode_driver.enabled() else budget_check()
-                if fresh is not None:
-                    logger.info("Claude usage after the limit hit: %s", budget_guard.usage_summary(fresh))
-                session_hit = fresh is not None and ("session limit" in outcome.detail.lower() or fresh.session_limited)
-                if session_hit and not fresh.should_stop and _pause_for_session_reset(
-                    fresh.session_resets_at,
-                    f"Claude session limit hit (job {jid} cut off mid-agent)",
-                    deadline, result, worker, left,
-                ):
-                    consecutive_infra = 0
-                    browser_session.close_extra_tabs()
-                    continue
+                # both models are out, so there is no 5-hour window to wait for; stop now.
                 logger.error(
                     "Model usage limit reached; stopping the apply stage with %d job(s) "
                     "untouched so they keep their attempts.",

@@ -36,7 +36,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
 from module4 import (  # noqa: E402
-    agent_driver, blockers, budget_guard, identity_walls, prompts, run_report, runner,
+    agent_driver, blockers, budget_guard, identity_walls, prompts_tools, run_report, runner,
 )
 
 APPLE = "jobs.apple.com"
@@ -87,16 +87,15 @@ def _run(s, outcome, **kw):
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=SimpleNamespace(should_skip=False)))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        # Never the real attach canary: it would start a Hermes agent.
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0),
-                                 attach_check=lambda *a: agent_driver.AttachCheck(True, "test"), **kw)
+        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
     return res, spawned
 
 
@@ -174,18 +173,18 @@ def test_router_drop():
 
 def test_prompt():
     print("\n[4] the prompt: no made-up personal data on any form, and stop on Apple's wall")
-    p = prompts.SYSTEM_PROMPT
+    p = " ".join(prompts_tools.system_prompt().split())  # line breaks in the prompt are not part of the rule
     rule = p[p.index("NEVER type personal data"):][:700]
     check("names date of birth", "date of" in rule and "birth" in rule, rule[:200])
     check("covers account and registration forms", "account and" in rule and "registration forms" in rule, rule[:400])
     check("forbids a placeholder value", "placeholder" in rule)
-    check("says to stop with a stuck verdict", "STATUS: stuck" in rule)
+    check("says to stop with a stuck verdict", "finish(status='stuck'" in rule)
     dob = "DETAIL: jobs.apple.com account signup requires date of birth, which is not in the candidate facts"
     check("that verdict is dropped as missing personal data",
           blockers.permanent_reason("stuck", dob) == "form requires personal data that is not in the candidate facts")
     check("and filed under personal:id_or_dob", run_report.signature_for(f"stuck:{dob}") == "personal:id_or_dob")
 
-    check("the Apple stop names jobs.apple.com", f"**{APPLE}** shows no" in p.replace("\n", " "))
+    check("the Apple stop names jobs.apple.com", f"**{APPLE}** shows no" in p)
     section = p[p.index("Apple Account walls"):][:800]
     check("tells the agent not to create an Apple Account", "do not" in section and "create an Apple Account" in section)
     apple = "jobs.apple.com requires an Apple ID sign-in (trusted device); not attempted"

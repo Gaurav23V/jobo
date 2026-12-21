@@ -4,15 +4,17 @@
 FedEx 2244 (Paradox chat, 2026-10-25) spent most of its 80 steps on the chat
 intake, asked for the emailed code, got it, and ran out at 80/80 two digits
 into typing it, before the application form behind the verification wall.
-Sign-in clicks and password resets already added ACCOUNT_SETUP_STEPS once; an
-emailed code did not.
+Sign-in clicks already added ACCOUNT_SETUP_STEPS once; an emailed code did not.
 
-Covers:
+Covers (get_email_code on the tool server, the mailbox stubbed at the
+otp_lookup seam; state extra_steps / extra_sec are what the OpenCode driver
+adds to its budget):
   * a delivered code adds ACCOUNT_SETUP_STEPS and ACCOUNT_SETUP_SEC once, and
-    the agent is told its new total in the same prompt as the code
-  * a lookup that finds nothing, or a code already given, adds nothing
-  * a reset followed by a code still adds the allowance only once, so the
-    total stays bounded
+    the agent is told its allowance in the same reply as the code
+  * a lookup that finds nothing, a refused lookup, or a code already given,
+    adds nothing
+  * a sign-in click followed by a code still adds the allowance only once, so
+    the total stays bounded
   * the out-of-budget detail keeps the BASE budget number
 
 Offline: no browser, no Gmail, no model calls, no subprocesses.
@@ -20,16 +22,19 @@ Offline: no browser, no Gmail, no model calls, no subprocesses.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
-from contextlib import ExitStack
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+os.environ.setdefault("JOBO_PERSONAL_DIR", str(REPO / "personal.example"))
 
-from module4 import agent_driver, runner  # noqa: E402
+from module4 import agent_driver, opencode_driver, otp_lookup, runner, tool_server  # noqa: E402
 
+TMP = Path(tempfile.mkdtemp(prefix="jobo_otp_budget_"))
 PASS = 0
 FAIL = 0
 
@@ -44,97 +49,110 @@ def check(label: str, cond: bool, extra: str = "") -> None:
         print(f"  FAIL {label} {extra}")
 
 
-def drive(outputs: list[str], counts: list[int], codes: list[tuple[str | None, str]]):
-    """Run the driver against scripted agent rounds; return (outcome, calls)."""
-    calls = []
-    outs = iter(outputs)
-    steps = iter(counts)
-    otp = iter(codes)
+def new_server(job_id: int = 2244) -> tool_server.ToolServer:
+    return tool_server.ToolServer({
+        "JOBO_TOOL_JOB_ID": str(job_id), "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1", "JOBO_MAIL_TOOLS": "1",
+        "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
 
-    def fake_run(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append({"max_turns": int(max_turns), "timeout": timeout_sec, "prompt": prompt})
-        return next(outs) + "\n\nsession_id: s1\n", False
 
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", side_effect=lambda sid, p: next(steps)))
-        st.enter_context(patch.object(agent_driver, "_resolve_otp", side_effect=lambda *a, **k: next(otp)))
-        st.enter_context(patch.object(agent_driver, "_resolve_password_reset", return_value="PASSWORD_RESET_LINK: x"))
-        st.enter_context(patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: #1"))
-        st.enter_context(patch.object(agent_driver, "_seen_workday", return_value=False))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}))
-        out = agent_driver.run_apply_agent(
-            system_prompt="S", user_prompt="U", cdp_url="http://x", job_id=2244,
-            resume_path="/r.pdf",
-        )
-    return out, calls
+def text_of(res: dict) -> str:
+    return "\n".join(c.get("text", "") for c in res["content"])
+
+
+def code_result(code: str | None, sender: str = "fedex.paradox.ai", minute: int = 0, error: str = "no mail"):
+    if code is None:
+        return otp_lookup.OtpResult(code=None, error=error)
+    return otp_lookup.OtpResult(code=code, sender=sender, message_id=f"m{code}",
+                                received_at=f"2026-12-20T10:{minute:02d}:00+00:00")
+
+
+def ask(server, results: list, sender: str = "fedex.paradox.ai") -> list[str]:
+    """One get_email_code call per stubbed lookup result; returns the reply texts."""
+    out = []
+    with patch.object(otp_lookup, "wait_for_code", side_effect=results):
+        for _ in results:
+            out.append(text_of(server.call_tool("get_email_code", {"sender_domain": sender})))
+    return out
+
+
+def click(server, label: str) -> str:
+    with patch.object(agent_driver, "_resolve_click", return_value="CLICK_DONE: page changed"):
+        return text_of(server.call_tool("click_button", {"label": label}))
 
 
 def test_code_after_long_chat_grants_once():
     print("\n[1] 2244's shape: code arrives late, budget grows once")
     base = agent_driver.AGENT_STEPS_FIRST
     extra = agent_driver.ACCOUNT_SETUP_STEPS
-    out, calls = drive(
-        ["NEED_OTP: fedex.paradox.ai", "NEED_OTP: fedex.paradox.ai", "NEED_FIELD: #3 = x"],
-        [74, 79, base + extra],
-        [("85251", "from Olivia"), ("40711", "from Olivia")],
-    )
-    check("the code is handed over", "VERIFICATION_CODE: 85251" in calls[1]["prompt"], calls[1]["prompt"])
-    check("the round after the code gets the allowance",
-          calls[1]["max_turns"] == base + extra - 74, str(calls[1]["max_turns"]))
-    check("the agent is told its new step budget", f"now {base + extra}" in calls[1]["prompt"],
-          calls[1]["prompt"])
-    check("time is extended too",
-          calls[1]["timeout"] > agent_driver.AGENT_TIMEOUT_FIRST_SEC, str(calls[1]["timeout"]))
-    check("a second code adds nothing more",
-          calls[2]["max_turns"] == base + extra - 79, str(calls[2]["max_turns"]))
-    check("only the first grant is announced", "Account setup" not in calls[2]["prompt"], calls[2]["prompt"])
-    check("detail keeps the base budget number", f"({base} model steps)" in out.detail, out.detail)
-    check("detail names the account allowance", f"plus {extra} for account setup" in out.detail, out.detail)
-    check("runner still reads it as budget exhaustion", runner._is_budget_exhaustion(f"stuck:{out.detail}"))
+    s = new_server()
+    first, second = ask(s, [code_result("85251"), code_result("40711", minute=1)])
+    st = s.snapshot_state()
+    check("the code is handed over", "VERIFICATION_CODE: 85251" in first, first)
+    check("the first code adds the step allowance, once", st["extra_steps"] == extra, str(st))
+    check("total budget is the base budget plus the allowance",
+          agent_driver.step_budget(is_retry=False, budget_boost=False) + st["extra_steps"] == base + extra)
+    check("time is extended too", st["extra_sec"] == agent_driver.ACCOUNT_SETUP_SEC, str(st))
+    check("the agent is told its allowance in the same reply as the code", f"{extra} model steps were added" in first, first)
+    check("a second code is handed over", "VERIFICATION_CODE: 40711" in second, second)
+    check("...and adds nothing more", st["extra_steps"] == extra)
+    check("only the first grant is announced", "model steps were added" not in second, second)
+    detail = opencode_driver._budget_detail(base, st)
+    check("detail keeps the base budget number", f"({base} model steps)" in detail, detail)
+    check("detail names the account allowance", f"plus {extra} granted for account setup" in detail, detail)
+    check("runner still reads it as budget exhaustion", runner._is_budget_exhaustion(f"stuck:{detail}"))
 
 
 def test_no_code_grants_nothing():
-    print("\n[2] no code found, or the same code again: nothing added")
-    base = agent_driver.AGENT_STEPS_FIRST
-    out, calls = drive(
-        ["NEED_OTP: example.paradox.ai", "NEED_OTP: example.paradox.ai", "NEED_FIELD: #1 = x"],
-        [40, 50, base],
-        [(None, "no matching mail in the last 10 minutes"), (None, "no matching mail")],
-    )
-    check("budget unchanged after a miss", calls[1]["max_turns"] == base - 40, str(calls[1]["max_turns"]))
-    check("budget unchanged after a second miss", calls[2]["max_turns"] == base - 50, str(calls[2]["max_turns"]))
-    check("no allowance note", not any("Account setup" in c["prompt"] for c in calls))
-    check("detail has no allowance suffix", "account setup" not in out.detail, out.detail)
+    print("\n[2] no code found, a refused lookup, or the same code again: nothing added")
+    s = new_server()
+    replies = ask(s, [code_result(None, error="no matching mail in the last 10 minutes"),
+                      code_result(None, error="no matching mail")], sender="example.paradox.ai")
+    st = s.snapshot_state()
+    check("a miss hands over nothing", all("VERIFICATION_CODE" not in r for r in replies), str(replies))
+    check("budget unchanged after two misses", st["extra_steps"] == 0 and st["extra_sec"] == 0, str(st))
+    check("no allowance note", not any("model steps were added" in r for r in replies), str(replies))
+    detail = opencode_driver._budget_detail(agent_driver.AGENT_STEPS_FIRST, st)
+    check("detail has no allowance suffix", "account setup" not in detail and "plus" not in detail, detail)
 
-    out, calls = drive(
-        ["NEED_OTP: example.paradox.ai", "NEED_OTP: example.paradox.ai", "NEED_FIELD: #1 = x"],
-        [40, 50, base + agent_driver.ACCOUNT_SETUP_STEPS],
-        [("111222", "ok"), ("111222", "ok")],
-    )
-    check("a repeated code is not handed over again", "VERIFICATION_CODE" not in calls[2]["prompt"],
-          calls[2]["prompt"])
+    s = new_server()
+    with patch.object(otp_lookup, "wait_for_code") as stub:
+        refused = text_of(s.call_tool("get_email_code", {"sender_domain": "linkedin.com"}))
+    check("a LinkedIn lookup is refused before the mailbox is asked", "OTP_REFUSED" in refused and not stub.called, refused)
+    check("a refused lookup adds nothing", s.snapshot_state()["extra_steps"] == 0)
+
+    s = new_server()
+    first, again = ask(s, [code_result("111222"), code_result("111222", minute=1)], sender="example.paradox.ai")
+    check("a repeated code is not handed over again", "VERIFICATION_CODE" not in again and "same code" in again, again)
+    check("...and adds nothing beyond the first grant",
+          s.snapshot_state()["extra_steps"] == agent_driver.ACCOUNT_SETUP_STEPS and "model steps were added" not in again)
 
 
-def test_reset_then_code_bounded():
-    print("\n[3] reset then code: still one allowance")
-    base = agent_driver.AGENT_STEPS_FIRST
+def test_signin_then_code_bounded():
+    print("\n[3] sign-in click then code: still one allowance")
     extra = agent_driver.ACCOUNT_SETUP_STEPS
-    _, calls = drive(
-        ["NEED_PASSWORD_RESET: example.myportal.com", "NEED_OTP: example.myportal.com", "NEED_FIELD: #1 = x"],
-        [20, 30, base + extra],
-        [("909090", "ok")],
-    )
-    check("reset grants the allowance", calls[1]["max_turns"] == base + extra - 20, str(calls[1]["max_turns"]))
-    check("the code after it adds nothing", calls[2]["max_turns"] == base + extra - 30, str(calls[2]["max_turns"]))
+    s = new_server()
+    click(s, "Create Account")
+    check("the sign-in click grants the allowance", s.snapshot_state()["extra_steps"] == extra)
+    (reply,) = ask(s, [code_result("909090")], sender="example.myportal.com")
+    st = s.snapshot_state()
+    check("the code is handed over", "VERIFICATION_CODE: 909090" in reply, reply)
+    check("the code after it adds nothing", st["extra_steps"] == extra and st["extra_sec"] == agent_driver.ACCOUNT_SETUP_SEC, str(st))
+    check("...and is not announced as a grant", "model steps were added" not in reply, reply)
+
+    s = new_server()
+    (reply,) = ask(s, [code_result("909091")], sender="example.myportal.com")
+    click(s, "Sign in")
+    check("a code first, then a sign-in click: still one allowance", s.snapshot_state()["extra_steps"] == extra)
 
 
 def main() -> int:
-    test_code_after_long_chat_grants_once()
-    test_no_code_grants_nothing()
-    test_reset_then_code_bounded()
+    try:
+        test_code_after_long_chat_grants_once()
+        test_no_code_grants_nothing()
+        test_signin_then_code_bounded()
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(TMP, ignore_errors=True)
     print(f"\n{PASS}/{PASS + FAIL} passed")
     return 1 if FAIL else 0
 

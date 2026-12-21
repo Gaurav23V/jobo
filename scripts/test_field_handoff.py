@@ -2,9 +2,10 @@
 """Test the agent_driver handoff logic for fields (offline, no browser).
 
 Covers the driver-side half of the 2026-09-04 fixes:
-  * NEED_FIELDS (listing) vs NEED_FIELD (set) are told apart correctly - both
+  * NEED_FIELDS (listing) is never parsed as a NEED_FIELD (set) request - both
     start with the same prefix, and getting this wrong would break every
-    field set.
+    field set. (Listing has its own tool now; form_filler.parse_request is the
+    one parser left.)
   * The per-field 3-strike cap fires, and counts PER FIELD rather than
     globally, so one stubborn control cannot eat a whole turn budget.
   * A success resets that field's strike count.
@@ -32,25 +33,18 @@ def check(label: str, ok: bool, note: str = "") -> None:
 def main() -> int:
     print("1. NEED_FIELDS vs NEED_FIELD must be told apart")
     cases = [
-        ("NEED_FIELDS", False, True),
-        ("NEED_FIELDS please", False, True),
-        ("NEED_FIELD: #2 = LIIT Springfield", True, False),
-        ("NEED_FIELD: College Name = LIIT Springfield", True, False),
+        ("NEED_FIELDS", None),
+        ("NEED_FIELDS please", None),
+        ("NEED_FIELD: #2 = LIIT Springfield", ("#2", "LIIT Springfield", 2)),
+        ("NEED_FIELD: College Name = LIIT Springfield", ("College Name", "LIIT Springfield", None)),
     ]
-    for line, want_set, want_list in cases:
-        got_set = bool(agent_driver.FIELD_REQUEST_RE.search(line))
-        got_list = bool(agent_driver.FIELDS_LIST_RE.search(line))
-        check(
-            f"{line[:34]!r}",
-            got_set == want_set and got_list == want_list,
-            f"set={got_set} list={got_list}",
-        )
-    # The loop checks FIELD_REQUEST before FIELDS_LIST, so a directive wins.
-    line = "NEED_FIELD: #2 = LIIT Springfield"
+    for line, want in cases:
+        got = form_filler.parse_request(line)
+        check(f"{line[:34]!r}", got == want, f"parsed={got}")
+    # A directive is handled as a SET, never as a listing.
     check(
-        "a NEED_FIELD directive is handled as a SET, not a listing",
-        bool(agent_driver.FIELD_REQUEST_RE.search(line)),
-        "(loop order: field_req checked first)",
+        "a NEED_FIELD directive is parsed as a SET request",
+        form_filler.parse_request("NEED_FIELD: #2 = LIIT Springfield") is not None,
     )
 
     print("\n2. Per-field 3-strike cap")

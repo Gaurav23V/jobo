@@ -29,7 +29,8 @@ from scripts.reset_attempts import classify  # noqa: E402
 PASS = 0
 FAIL = 0
 
-# Verbatim tail of data/logs/apply_debug/job722_20260915_032223.txt (Google).
+# Verbatim tail of data/logs/apply_debug/job722_20260915_032223.txt (Google). The wording is from the
+# retired Hermes runner; stored module4_last_status rows and old run logs still carry it, so it stays pinned.
 REAL_OUTAGE_OUTPUT = (
     "API call failed after 3 retries: Hermes can't reach the model provider. "
     "You may be offline. Check your internet connection and try again.\n\n\n"

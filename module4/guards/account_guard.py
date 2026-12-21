@@ -13,7 +13,7 @@ What happened (2026-10-03, run_20261003_0637):
 
 The prompt alone cannot be the guard: the agent picked the cookie wipe as a
 "genuinely different angle" after a retry notice told it not to repeat itself.
-This module is a `pre_tool_call` veto (Hermes turns the message into the tool
+This module is a pre-call veto (the tool server turns the message into the tool
 result), so the destructive call never reaches the browser:
 
   * browser_cdp: no cookie/storage wipes of the shared profile, no cookie
@@ -49,9 +49,8 @@ def _load_secrets() -> dict:
 
     Same lookup as policy/personal.py (asserted equal by
     scripts/test_linkedin_session.py): JOBO_PERSONAL_DIR or <repo>/personal/.
-    The plugin runs inside the Hermes process, which cannot import the jobo
-    package, so the repo is found from this file's real (symlink-resolved)
-    location.
+    Stdlib only, and the repo is found from this file's real (symlink-resolved)
+    location, so the lookup does not depend on how the package was imported.
     """
     repo = Path(__file__).resolve().parents[2]
     raw = os.environ.get("JOBO_PERSONAL_DIR", "").strip()
@@ -242,9 +241,9 @@ def expected_password() -> str:
 
 
 def _known_password(text: str) -> bool:
-    """`text` is the password this page expects. Each handoff turn is a fresh
-    Hermes process, so before its first navigate/snapshot the host is unknown
-    and any recorded site password counts as known too."""
+    """`text` is the password this page expects. Before the first
+    navigate/snapshot of a job the host is unknown, and any recorded site
+    password counts as known too."""
     if not text:
         return False
     if text == expected_password():
@@ -314,7 +313,7 @@ def check_tool_call(tool_name: str, args: dict | None) -> str | None:
     if name == "browser_type":
         text = str(a.get("text") or "")
         if text == STANDARD_PASSWORD or _known_password(text) or is_password_ref(a.get("ref")):
-            return None  # a known password field is rewritten by password_rewrite()
+            return None  # a known password: never blocked (typing it is the caller's job)
         if _looks_invented_password(text):
             return _msg_password()
     return None
@@ -365,17 +364,6 @@ def _looks_invented_password(text: str) -> bool:
     )
 
 
-def password_rewrite(tool_name: str, args: dict | None) -> dict | None:
-    """Args override that puts the standard password into a password field."""
-    a = args if isinstance(args, dict) else {}
-    if tool_name != "browser_type" or not is_password_ref(a.get("ref")):
-        return None
-    want = expected_password()
-    if not want or _known_password(str(a.get("text") or "")):
-        return None
-    return {"text": want}
-
-
 def _result_url(data: dict) -> str:
     url = data.get("url")
     if isinstance(url, str) and url:
@@ -389,7 +377,7 @@ def observe_result(tool_name: str, result) -> str | None:
     """Track whether the agent is looking at a signed-out LinkedIn page.
 
     Returns a notice to prepend to the snapshot when it just became signed
-    out, else None. Called from transform_tool_result.
+    out, else None. Called with every page view the tool server returns.
     """
     if tool_name not in ("browser_navigate", "browser_snapshot") or not isinstance(result, str):
         return None
@@ -425,17 +413,3 @@ def observe_result(tool_name: str, result) -> str | None:
         _state["linkedin_signed_out"] = False
         _state["where"] = ""
     return None
-
-
-def annotate(tool_name: str, result):
-    """transform_tool_result helper: prepend the signed-out notice, or None."""
-    notice = observe_result(tool_name, result)
-    if not notice:
-        return None
-    try:
-        data = json.loads(result)
-        data["snapshot"] = notice + "\n" + str(data.get("snapshot") or "")
-        data["jobo_linkedin_signed_out"] = True
-        return json.dumps(data, ensure_ascii=False)
-    except Exception:
-        return None

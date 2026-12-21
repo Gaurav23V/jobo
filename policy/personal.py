@@ -148,7 +148,7 @@ def save_answer(label: str, answer: str) -> Path:
     """Record an answer the person gave, as a line of the private candidate facts.
 
     The apply agent reads candidate_facts.md as ground truth (module4/prompts*.py), and the
-    code-side guards (policy/made_up_values.py, the hermes_plugin fact guard) read the same
+    code-side guards (policy/made_up_values.py, module4/guards/fact_guard.py) read the same
     text, so a value saved here is both usable and allowed on every later form. The line goes
     under ANSWERS_HEADER as '- <label>: <answer>' (extra lines of a multi-line answer are
     indented two spaces, like the rest of the file); the same label (ignoring case and

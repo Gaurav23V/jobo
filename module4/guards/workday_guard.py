@@ -30,12 +30,12 @@ Real markup, saved read-only from the live Reputation form on 2026-10-22:
 INSPECT_JS reads that: the footer button, Workday's own error list and
 aria-invalid fields, and the required fields that are really unanswered
 (REQUIRED_JS, also used by module4/clicker.py on any site).
-check_tool_call() is the Hermes pre_tool_call veto: a browser_click on
+check_tool_call() is the pre-call veto (the tool server's gate): a browser_click on
 Workday's Save and Continue / Next / Submit while a required field is
 unanswered is BLOCKED (twice at most for the same page and fields, so a
 reading we get wrong cannot wall the form off).
-module4/clicker.py and module4/form_filler.py load this file by path, so the
-driver's messages and the plugin agree. Reading the page fails OPEN.
+module4/clicker.py and module4/form_filler.py import this module, so the
+driver's messages and the veto agree. Reading the page fails OPEN.
 """
 
 from __future__ import annotations
@@ -219,7 +219,7 @@ def _ws_eval(ws_url: str, expression: str, timeout: float = 4.0):
     msg = json.dumps({"id": 1, "method": "Runtime.evaluate",
                       "params": {"expression": expression, "returnByValue": True}})
     try:
-        from websockets.sync.client import connect  # Hermes venv has websockets
+        from websockets.sync.client import connect
     except ImportError:  # pragma: no cover - repo venv path
         connect = None
     if connect is not None:
@@ -260,10 +260,14 @@ def inspect_pages(base: str) -> list[dict]:
     return out
 
 
-# --- the pre_tool_call veto ---------------------------------------------------------
+# --- the pre-call veto ---------------------------------------------------------
 
 MAX_BLOCKS = 2
 _blocks: dict[tuple, int] = {}
+
+
+def reset_state() -> None:
+    _blocks.clear()
 
 
 def check_tool_call(tool_name: str, args: dict | None, ref_name=None) -> str | None:

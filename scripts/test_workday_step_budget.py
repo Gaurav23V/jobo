@@ -16,24 +16,28 @@ Covers:
   [2] the bare acronym never picks a same-acronym different school
   [3] a listed school under another true spelling is preferred over Other
   [4] answer_book: no containment match for schools; search query plan
-  [5] a Workday tab (seen by a handoff helper) grants the account-setup
-      allowance once, with no account handoff; other sites get nothing
+  [5] a Workday tab (seen by a helper behind a tool call) grants the
+      account-setup allowance once, with no account step; other sites get
+      nothing (tool server state extra_steps / extra_sec)
 
 [1]-[3] run against scripts/workday_school_probe.html in an own headless
 Chromium on a random port (never 9333). [4]-[5] are offline.
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import os
 import subprocess
 import sys
+import shutil
 import tempfile
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("JOBO_PERSONAL_DIR", str(Path(__file__).resolve().parents[1] / "personal.example"))
-from module4 import agent_driver, answer_book as ab, browser_session, form_filler as f  # noqa: E402
+from module4 import agent_driver, answer_book as ab, browser_session, form_filler as f, opencode_driver, tool_server  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 PROBE = Path(__file__).with_name("workday_school_probe.html")
@@ -49,7 +53,7 @@ def check(name, ok, detail=""):
 def browser_checks() -> None:
     with tempfile.TemporaryDirectory(prefix="jobo-wd-school-", ignore_cleanup_errors=True) as profile:
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + profile, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -129,58 +133,53 @@ def answer_book_checks() -> None:
     check("free text gets no searches", ab.search_queries_for("24 LPA") == [])
 
 
-def drive(outputs, counts, urls):
-    """Run the driver on scripted rounds. Each NEED_FIELD handoff "lists" the
-    worker's tabs the way the real helpers do (browser_session.note_tabs)."""
-    calls = []
-    requests = []
-    outs, steps = iter(outputs), iter(counts)
-    cdp = "http://127.0.0.1:9"
+TMP = Path(tempfile.mkdtemp(prefix="jobo_wd_budget_"))
+CDP = "http://127.0.0.1:9"
 
-    def fake_run(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-        calls.append({"max_turns": int(max_turns), "prompt": prompt})
-        return next(outs) + "\n\nsession_id: s1\n", False
 
-    def fake_field(line, *, cdp_url, job_id, failures):
+def drive(urls, n_calls=3):
+    """Make n_calls list_fields calls on a tool server. The listing helper \"lists\" the
+    worker's tabs the way the real ones do (browser_session.note_tabs). Returns the
+    server, the state after each call, and every browser request made meanwhile."""
+    requests, states = [], []
+
+    def fake_listing(*, cdp_url, job_id, start=1):
         browser_session.note_tabs(cdp_url, [{"type": "page", "url": u} for u in urls])
-        return "FIELD_SET: #1"
+        return "FIELDS_LISTED: 3 control(s) on the active page:\n  #1 First name"
 
-    browser_session.note_tabs(cdp, [{"type": "page", "url": "https://jj.wd5.myworkdayjobs.com/old-job"}])
-    with ExitStack() as st:
-        st.enter_context(patch.object(agent_driver, "_run_hermes", side_effect=fake_run))
-        st.enter_context(patch.object(agent_driver, "session_api_calls", side_effect=lambda sid, p: next(steps)))
-        st.enter_context(patch.object(agent_driver, "_resolve_field", side_effect=fake_field))
-        st.enter_context(patch.object(agent_driver.urllib.request, "urlopen",
-                                      side_effect=lambda *a, **k: requests.append(a) or (_ for _ in ()).throw(OSError())))
-        st.enter_context(patch.object(agent_driver, "_dump_debug_transcript"))
-        st.enter_context(patch.object(agent_driver, "hermes_profile", return_value="jobo"))
-        st.enter_context(patch.dict(os.environ, {"JOBO_APPLY_MAX_TURNS": ""}))
-        out = agent_driver.run_apply_agent(
-            system_prompt="S", user_prompt="U", cdp_url=cdp, job_id=1885,
-            resume_path="/r.pdf", is_retry=False, budget_boost=False,
-        )
-    return out, calls, requests
+    # A previous job's Workday tab is on record; the new server starts clean.
+    browser_session.note_tabs(CDP, [{"type": "page", "url": "https://jj.wd5.myworkdayjobs.com/old-job"}])
+    server = tool_server.ToolServer({
+        "JOBO_TOOL_JOB_ID": "1885", "JOBO_TOOL_CDP_URL": CDP,
+        "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
+    with patch.object(agent_driver, "_resolve_fields_listing", side_effect=fake_listing), \
+            patch.object(agent_driver.urllib.request, "urlopen",
+                         side_effect=lambda *a, **k: requests.append(a) or (_ for _ in ()).throw(OSError())):
+        for _ in range(n_calls):
+            server.call_tool("list_fields", {})
+            states.append(server.snapshot_state())
+    return server, states, requests
 
 
 def driver_checks() -> None:
-    print("\n[5] Workday account allowance without an account handoff")
+    print("\n[5] Workday account allowance without an account step")
     base, extra = agent_driver.AGENT_STEPS_FIRST, agent_driver.ACCOUNT_SETUP_STEPS
-    # 1885's shape: account created by typing, first handoff at step 27.
-    out, calls, requests = drive(["NEED_FIELD: #10 = x", "NEED_FIELD: #11 = y", "NEED_FIELD: #12 = z"],
-                                 [27, 79, base + extra],
-                                 ["https://jj.wd5.myworkdayjobs.com/en-US/JJ/job/x/apply"])
-    check("round 2 runs with the allowance", calls[1]["max_turns"] == base + extra - 27, str(calls[1]["max_turns"]))
-    check("the agent is told its new total", f"now {base + extra}" in calls[1]["prompt"], calls[1]["prompt"])
-    check("granted once only", f"now {base + extra}" not in calls[2]["prompt"])
-    check("the job runs past the old 80-step cap", len(calls) == 3, f"{len(calls)} rounds")
-    check("detail names the allowance", f"plus {extra} for account setup" in out.detail, out.detail)
-    # The suite's guards forbid browser contact from the loop itself (offline
-    # tests drive it with the production CDP URL).
-    check("the driver loop makes no browser request of its own", requests == [], str(requests))
-    _, calls, _ = drive(["NEED_FIELD: #1 = x", "NEED_FIELD: #2 = y"], [27, base],
-                        ["https://boards.greenhouse.io/acme/jobs/1", "https://www.linkedin.com/jobs/view/1"])
+    # 1885's shape: account created by typing, the first helper call lists the Workday tab.
+    server, states, requests = drive(["https://jj.wd5.myworkdayjobs.com/en-US/JJ/job/x/apply"])
+    check("the first helper call that sees the tab grants the allowance",
+          states[0]["extra_steps"] == extra and states[0]["extra_sec"] == agent_driver.ACCOUNT_SETUP_SEC, str(states[0]))
+    check("total budget is the base budget plus the allowance",
+          agent_driver.step_budget(is_retry=False, budget_boost=False) + states[0]["extra_steps"] == base + extra)
+    check("granted once only", states[1]["extra_steps"] == extra and states[2]["extra_steps"] == extra, str(states))
+    check("the account_extra flag is set", server.account_extra is True)
+    detail = opencode_driver._budget_detail(base, states[-1])
+    check("detail names the allowance", f"plus {extra} granted for account setup" in detail, detail)
+    # The suite's guards forbid browser contact from the budget rule itself (offline
+    # tests use a dead CDP URL).
+    check("the budget rule makes no browser request of its own", requests == [], str(requests))
+    _, states, _ = drive(["https://boards.greenhouse.io/acme/jobs/1", "https://www.linkedin.com/jobs/view/1"], 2)
     check("non-Workday sites get no allowance (a previous job's Workday tab is forgotten)",
-          calls[1]["max_turns"] == base - 27, str(calls[1]["max_turns"]))
+          all(st["extra_steps"] == 0 and st["extra_sec"] == 0 for st in states), str(states))
     check("lookalike host is not Workday", not agent_driver._WORKDAY_HOST.search("myworkdayjobs.com.evil.test"))
     check("myworkdaysite tenant is Workday", bool(agent_driver._WORKDAY_HOST.search("wd3.myworkdaysite.com")))
 
@@ -202,9 +201,13 @@ def driver_checks() -> None:
 
 
 def main() -> int:
-    answer_book_checks()
-    driver_checks()
-    browser_checks()
+    try:
+        answer_book_checks()
+        driver_checks()
+        browser_checks()
+    finally:
+        agent_driver._JOB = agent_driver._JobContext()
+        shutil.rmtree(TMP, ignore_errors=True)
     print(f"\n{sum(results)}/{len(results)} passed", flush=True)
     return 0 if all(results) else 1
 

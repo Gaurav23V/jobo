@@ -37,6 +37,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -167,47 +168,39 @@ def _checks(base: str, resume: Path, cover: Path) -> int:
 
 def _driver_checks() -> None:
     """Offline: 'already attached' answers must not use up MAX_UPLOAD_ROUNDS."""
-    from module4 import agent_driver
+    from module4 import agent_driver, tool_server
 
-    print("\n  -- driver: repeat requests for an attached file are not charged --")
+    print("\n  -- tool server: repeat requests for an attached file are not charged --")
 
-    def run(rounds: list[str], answers: list[str]) -> tuple[list[str], list[str]]:
+    def run(kinds: list[str], answers: list[str]) -> tuple[list[str], list[str]]:
+        """upload_file once per entry of `kinds`, the uploader stubbed to `answers`."""
         asked: list[str] = []
-        prompts: list[str] = []
-
-        def fake_hermes(*, prompt, cdp_url, timeout_sec, max_turns, resume_session=None, source_url=""):
-            prompts.append(prompt)
-            i = len(prompts) - 1
-            out = rounds[i] if i < len(rounds) else "STATUS: stuck\nDETAIL: x\nFIELDS_FILLED_JSON: {}\n"
-            return ("session_id: s_up\n" if i == 0 else "") + out, False
+        replies: list[str] = []
 
         def fake_upload(line, *, cdp_url, resume_path, cover_path, job_id):
             asked.append(line)
             return answers[min(len(asked), len(answers)) - 1]
 
-        saved = (agent_driver._run_hermes, agent_driver._resolve_upload, agent_driver._dump_debug_transcript)
-        agent_driver._run_hermes, agent_driver._resolve_upload = fake_hermes, fake_upload
-        agent_driver._dump_debug_transcript = lambda *a, **k: None
-        try:
-            agent_driver.run_apply_agent(system_prompt="SYS", user_prompt="TASK", cdp_url="http://127.0.0.1:1",
-                                         job_id=998, is_retry=False, resume_path="/tmp/r.pdf",
-                                         cover_path="/tmp/c.pdf", budget_boost=False)
-        finally:
-            agent_driver._run_hermes, agent_driver._resolve_upload, agent_driver._dump_debug_transcript = saved
-        return asked, prompts
+        with patch.object(agent_driver, "_resolve_upload", fake_upload):
+            server = tool_server.ToolServer({"JOBO_TOOL_JOB_ID": "998", "JOBO_TOOL_RESUME": "/tmp/r.pdf",
+                                             "JOBO_TOOL_COVER": "/tmp/c.pdf"})
+            for kind in kinds:
+                res = server.call_tool("upload_file", {"kind": kind})
+                replies.append("\n".join(c.get("text", "") for c in res["content"]))
+        return asked, replies
 
     done = "UPLOAD_DONE: resume.pdf attached to id=\"resume\""
     already = "UPLOAD_DONE: ALREADY_ATTACHED resume.pdf: the site already shows it in 'Resume/CV resume.pdf'."
     # Job 1266's shape: one real upload, three "is it still there?" repeats, then the cover.
-    asked, prompts = run(["NEED_UPLOAD: resume\n"] * 4 + ["NEED_UPLOAD: cover\n"], [done, already, already, already, done])
+    asked, replies = run(["resume"] * 4 + ["cover"], [done, already, already, already, done])
     check("cover still allowed after 1 upload + 3 already-attached repeats",
-          len(asked) == 5 and "cover" in asked[-1] and not any("request limit reached" in p for p in prompts),
+          len(asked) == 5 and "cover" in asked[-1] and not any("request limit reached" in r for r in replies),
           f"performed={len(asked)}")
     # A looping agent is still cut off.
-    asked, prompts = run(["NEED_UPLOAD: resume\n"] * 12, [done] + [already] * 20)
+    asked, replies = run(["resume"] * 12, [done] + [already] * 20)
     cap = agent_driver.MAX_UPLOAD_ROUNDS + getattr(agent_driver, "MAX_ALREADY_REFUNDS", 0)
     check("a looping agent is still refused eventually",
-          len(asked) <= cap and any("request limit reached" in p for p in prompts), f"performed={len(asked)} cap={cap}")
+          len(asked) <= cap and any("request limit reached" in r for r in replies), f"performed={len(asked)} cap={cap}")
 
 
 def main() -> int:

@@ -1,32 +1,30 @@
 #!/usr/bin/env python
-"""Fail fast when apply agents are not on their worker's browser (GHO-17).
+"""Mismatch breaker + safe LinkedIn probe (GHO-17).
 
-What happened (15 Oct 2026, data/logs/run_20261015_1240.log): after the
-morning Hermes auto-update every apply agent drove a scratch headless browser
+What happened (15 Oct 2026, data/logs/run_20261015_1240.log): after an
+agent-runtime update every apply agent drove a scratch headless browser
 instead of its worker's CDP browser. Agents "saw" LinkedIn signed out (21 in a
 row, each forgiven because the feed probe said signed in) and uploads found no
 file input; 0 submitted in 19 min, one job dropped. Each feed probe also
 killed the LinkedIn browser on CDP 9333 (20 relaunches).
 
+The tool server attaches by CDP port by construction, so the per-worker canary
+is gone; the breaker that reads the same symptoms off the outcomes stays.
+
 Covers:
-  [1] attach_canary: marker found in this browser = pass; elsewhere = fail
-      after its retry
-  [2] a failed canary stops the stage FAILED before any claim, nothing charged;
-      --canary-only claims nothing either
-  [3] mismatch breaker: 3 signed-out-but-probe-fine jobs in a row trip it; the
+  [1] mismatch breaker: 3 signed-out-but-probe-fine jobs in a row trip it; the
       jobs stay not_attempted with attempts unchanged (even one at 3/3)
-  [4] the upload signal trips it too; a normal job in between resets the
+  [2] the upload signal trips it too; a normal job in between resets the
       streak; counts from other jobs inside the streak survive
-  [5] probe_feed never leaves the browser without a page (fake CDP with
+  [3] probe_feed never leaves the browser without a page (fake CDP with
       asynchronous closes, which exits like Chromium at zero pages)
 
 Offline: no model, no real browser. Run via
-    bash scripts/run_regression_tests.sh test_attach_canary
+    bash scripts/run_regression_tests.sh test_agent_breaker
 """
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -47,11 +45,9 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import Base, JobModel  # noqa: E402
 from module4 import (  # noqa: E402
     agent_driver,
-    apply_queue,
     browser_session,
     budget_guard,
     linkedin_session as ls,
-    parallel,
     preflight,
     runner,
 )
@@ -75,54 +71,6 @@ def check(label: str, cond: bool, extra: str = "") -> None:
     else:
         FAIL += 1
         print(f"  FAIL {label} {extra}")
-
-
-# --- [1] the canary itself -----------------------------------------------------
-
-
-def test_canary_unit():
-    print("\n[1] attach_canary")
-    prompts: list[str] = []
-
-    def hermes_drives(where: dict):
-        def run(*, prompt, cdp_url, **kw):
-            prompts.append(prompt)
-            marker = prompt.split("with the url ", 1)[1].split()[0]
-            where.setdefault(cdp_url, []).append(marker)
-            return "CANARY: done", False
-        return run
-
-    # Attached: the marker lands in this worker's own browser.
-    tabs: dict = {}
-    res = agent_driver.attach_canary("http://127.0.0.1:9342", "f1", run_hermes=hermes_drives(tabs),
-                                     page_urls=lambda cdp: tuple(tabs.get(cdp, ())))
-    check("marker in this browser passes", res.ok, res.detail)
-    check("marker is a public URL with a jobo fragment naming the worker",
-          prompts and "https://example.com/#jobo-canary-f1-" in prompts[0])
-
-    # The 15 Oct shape: the agent drives some other browser.
-    prompts.clear()
-    elsewhere: dict = {}
-
-    def scratch(*, prompt, cdp_url, **kw):
-        return hermes_drives(elsewhere)(prompt=prompt, cdp_url="http://127.0.0.1:41234")
-
-    res = agent_driver.attach_canary("http://127.0.0.1:9342", "f1", run_hermes=scratch,
-                                     page_urls=lambda cdp: ("chrome://newtab/",))
-    check("marker elsewhere fails", not res.ok)
-    check("failure retried once with a fresh marker", len(prompts) == 2 and prompts[0] != prompts[1])
-    check("failure names this browser and what it shows",
-          "http://127.0.0.1:9342" in res.detail and "chrome://newtab" in res.detail, res.detail)
-
-    # A dead model is a failure too (no apply agent would work).
-    res = agent_driver.attach_canary("http://127.0.0.1:9342", "li",
-                                     run_hermes=lambda **kw: ("", True), page_urls=lambda cdp: ())
-    check("agent timeout fails", not res.ok and "timed out" in res.detail, res.detail)
-
-    with patch.dict(os.environ, {"JOBO_ATTACH_CANARY": "0"}):
-        check("JOBO_ATTACH_CANARY=0 switches it off", not agent_driver.canary_enabled())
-    with patch.dict(os.environ, {"JOBO_ATTACH_CANARY": "1"}):
-        check("on by default", agent_driver.canary_enabled())
 
 
 # --- DB / runner helpers -------------------------------------------------------
@@ -158,6 +106,7 @@ def stubs(st: ExitStack, outcomes: dict, spawned: list, *, closed_ids=()):
             return preflight.PreflightResult(closed=True, reason="no longer accepting", checked=True)
         return preflight.PreflightResult(closed=False, reason="open", checked=True)
 
+    st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
     st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://cdp"))
     st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://cdp"))
     st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
@@ -169,67 +118,21 @@ def stubs(st: ExitStack, outcomes: dict, spawned: list, *, closed_ids=()):
     st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
     st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
     st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
-    st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+    st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
     st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
     st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
     st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
 
 
-def passing_canary(cdp, name):
-    return agent_driver.AttachCheck(True, f"agent drives {cdp}")
-
-
-def run(session, outcomes, *, closed_ids=(), attach_check=passing_canary, **kw):
+def run(session, outcomes, *, closed_ids=(), **kw):
     spawned: list = []
     with ExitStack() as st:
         stubs(st, outcomes, spawned, closed_ids=closed_ids)
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0),
-                                    attach_check=attach_check, **kw)
+        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
     return result, spawned
 
 
-# --- [2] canary in the stage ---------------------------------------------------
-
-
-def test_canary_gate():
-    print("\n[2] a failed canary stops the stage before any claim")
-    session = make_session("gate")
-    for jid in (1, 2, 3):
-        add_job(session, jid)
-    q = apply_queue.ApplyQueue("gho17_gate", path=TMP / "queue_gate.sqlite")
-    q.create_run([(j, f"Co{j}") for j in (1, 2, 3)])
-    worker = parallel.Worker("li", parallel.ROLE_LINKEDIN, q, form_workers=0, poll_sec=0.01)
-    q.register_worker("li", parallel.ROLE_LINKEDIN, 9333, None)
-    seen = []
-
-    def mismatch(cdp, name):
-        seen.append((cdp, name))
-        return agent_driver.AttachCheck(False, "the agent's browser_navigate never reached it")
-
-    result, spawned = run(session, {}, attach_check=mismatch, worker=worker)
-    check("canary ran for this worker", seen == [("http://cdp", "li")], str(seen))
-    check("no agent spawned", spawned == [])
-    check("no job claimed", all(r["state"] == "pending" for r in q.rows()), str(q.counts()))
-    check("run stop flag set for the other workers", bool(q.stop_reason()))
-    rows = {j.id: j for j in session.query(JobModel)}
-    check("no job touched", all(r.module4_attempts == 0 and r.module4_last_status is None for r in rows.values()))
-    verdict = runner.health_verdict(result)
-    check("health is FAILED", verdict.label == "FAILED" and not verdict.healthy, verdict.label)
-    check("verdict line names the canary and the worker",
-          "attach canary FAILED on worker li" in (verdict.reasons or [""])[0], str(verdict.reasons))
-    check("nothing counted", result.attempted == 0 and result.failed == 0)
-    merged = parallel._merge({"li": parallel.result_to_json(result), "f1": parallel.result_to_json(runner.Module4Result())})
-    check("parallel merge keeps the canary failure", runner.health_verdict(merged).label == "FAILED")
-
-    # Single-worker runner, and --canary-only with a passing canary.
-    result, spawned = run(session, {}, attach_check=mismatch)
-    check("single-worker runner: FAILED, no agent", spawned == [] and runner.health_verdict(result).label == "FAILED")
-    result, spawned = run(session, {}, canary_only=True)
-    check("--canary-only: canary passes, nothing applied", spawned == [] and runner.health_verdict(result).healthy)
-    session.close()
-
-
-# --- [3]/[4] mismatch breaker --------------------------------------------------
+# --- [1]/[2] mismatch breaker --------------------------------------------------
 
 
 def snapshot(session):
@@ -239,7 +142,7 @@ def snapshot(session):
 
 
 def test_breaker_signout():
-    print("\n[3] 3 signed-out-but-probe-fine jobs in a row trip the breaker")
+    print("\n[1] 3 signed-out-but-probe-fine jobs in a row trip the breaker")
     FAKE_PDF.write_bytes(b"%PDF-fake")
     session = make_session("signout")
     add_job(session, 1629, attempts=2, last_status="stuck:previous failure")  # its 3rd and last attempt
@@ -267,7 +170,7 @@ def test_breaker_signout():
 
 
 def test_breaker_upload_and_reset():
-    print("\n[4] upload signal, streak reset, other counts kept")
+    print("\n[2] upload signal, streak reset, other counts kept")
     session = make_session("upload")
     for jid in (1, 2, 3, 4):
         add_job(session, jid)
@@ -313,7 +216,7 @@ def test_breaker_upload_and_reset():
     check("streak jobs restored", all(rows[j][0] == 0 and rows[j][1] is None for j in (1, 3, 4)))
 
 
-# --- [5] probe_feed against a fake CDP -----------------------------------------
+# --- [3] probe_feed against a fake CDP -----------------------------------------
 
 
 class FakeCDP:
@@ -391,7 +294,7 @@ class FakeCDP:
 
 
 def test_probe_keeps_a_page():
-    print("\n[5] probe_feed never closes the last page")
+    print("\n[3] probe_feed never closes the last page")
     # The runner's sequence on 15 Oct: probe, then close_extra_tabs right away.
     fake = FakeCDP(["about:blank"])
     try:
@@ -432,10 +335,8 @@ def test_probe_keeps_a_page():
 
 def main() -> int:
     """Entrypoint. The isolated regression runner imports this module and calls main()."""
-    print("Attach canary + mismatch breaker + safe LinkedIn probe (GHO-17)")
+    print("Mismatch breaker + safe LinkedIn probe (GHO-17)")
     FAKE_PDF.write_bytes(b"%PDF-fake")
-    test_canary_unit()
-    test_canary_gate()
     test_breaker_signout()
     test_breaker_upload_and_reset()
     test_probe_keeps_a_page()

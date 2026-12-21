@@ -95,16 +95,15 @@ def _run(s, outcome, **kw):
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=SimpleNamespace(should_skip=False)))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        # Never the real attach canary: it would start a Hermes agent.
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0),
-                                 attach_check=lambda *a: agent_driver.AttachCheck(True, "test"), **kw)
+        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
     return res, spawned, prompts
 
 

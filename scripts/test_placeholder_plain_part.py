@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from module4 import agent_driver, otp_lookup, password_reset, prompts  # noqa: E402
+from module4 import agent_driver, otp_lookup, password_reset, prompts_tools  # noqa: E402
 from test_otp_html_link_and_portal import FakeGmail, _multi, _part  # noqa: E402
 
 # --- fixtures -----------------------------------------------------------------
@@ -179,7 +179,8 @@ def reset_policy_cases() -> list[tuple[str, object, object]]:
         (
             "prompt_says_otp_not_reset_for_hirist",
             True,
-            "hirist.tech" in prompts.SYSTEM_PROMPT.split("## Locked-out accounts")[1].split("When you hit")[0],
+            "hirist.tech" in prompts_tools.system_prompt().split("## Emailed verification codes")[1].split("\n## ")[0]
+            and 'Never use "Forgot password" there' in prompts_tools.system_prompt(),
         ),
     ]
 
@@ -199,20 +200,20 @@ def retry_notice_cases() -> list[tuple[str, object, object]]:
     )
 
     def retry(previous: str | None) -> str:
-        return prompts.user_prompt(
+        return prompts_tools.user_prompt(
             job_id=2330, company="Acme", title="Dev", url="https://www.hirist.tech/j/1",
             resume_path="/tmp/r.pdf", cover_path=None, previous_failure=previous,
         )
 
     return [
-        ("missed_otp_retry_asks_for_code_again", True, "end\nyour turn with NEED_OTP: <that site>" in retry(missed)),
-        ("missed_otp_second_retry_too", True, "NEED_OTP: <that site>" in retry(missed_again)),
+        ("missed_otp_retry_asks_for_code_again", True, "get_email_code for that site" in retry(missed)),
+        ("missed_otp_second_retry_too", True, "get_email_code for that site" in retry(missed_again)),
         ("missed_otp_not_called_unsolvable", False, "unsolvable" in retry(missed_again)),
         ("missed_otp_old_failure_not_quoted", False, "exhausted" in retry(missed_again)),
         ("other_failure_still_quoted", True, "no file input" in retry("resume upload failed: no file input")),
-        ("missed_code_not_found_too", True, "NEED_OTP" in retry("verification code not found in the inbox")),
-        ("upload_failure_no_otp_note", False, "NEED_OTP" in retry("resume upload failed: no file input")),
-        ("captcha_failure_no_otp_note", False, "NEED_OTP" in retry("captcha wall on apply page")),
+        ("missed_code_not_found_too", True, "get_email_code" in retry("verification code not found in the inbox")),
+        ("upload_failure_no_otp_note", False, "get_email_code" in retry("resume upload failed: no file input")),
+        ("captcha_failure_no_otp_note", False, "get_email_code" in retry("captcha wall on apply page")),
         ("first_attempt_no_otp_note", False, "NEED_OTP" in retry(None)),
     ]
 

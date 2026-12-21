@@ -35,5 +35,5 @@ fi
 
 echo "== Python dependencies (uv sync) =="
 uv sync
-# A PYTHONPATH from another tool (e.g. a Hermes terminal) would shadow .venv.
+# A PYTHONPATH from another tool (e.g. an agent terminal) would shadow .venv.
 exec env -u PYTHONPATH uv run --no-sync python -m jobo_setup.wizard "$@"

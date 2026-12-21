@@ -26,7 +26,6 @@ Offline: temporary SQLite DB, no browser, no model calls.
 from __future__ import annotations
 
 import datetime
-import importlib.util
 import json
 import sys
 import tempfile
@@ -42,10 +41,12 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, captcha_walls, needs_you, query, run_report, runner  # noqa: E402
+from module4 import (  # noqa: E402
+    agent_driver, blockers, budget_guard, captcha_walls, cdp_browser, needs_you, query, run_report, runner,
+    tool_server)
+from module4.guards import captcha_guard  # noqa: E402
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hcaptcha"
-PLUGIN_DIR = REPO / "hermes_plugin" / "jobo-browser"
 ORACLE = "contoso.fa.oraclecloud.com"
 ICIMS = "careers-fabrikam.icims.com"
 PAYCOM = "www.paycomonline.net"
@@ -67,11 +68,28 @@ def check(label: str, cond: bool, extra: str = "") -> None:
         print(f"  FAIL {label} {extra}")
 
 
-def _load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+class _FakeBrowser:
+    """Just enough of cdp_browser.Browser for ToolServer.page_view."""
+
+    def __init__(self, data: dict):
+        url = data.get("url") or ((data.get("frame_tree") or {}).get("top") or {}).get("url") or ""
+        self.snap = cdp_browser.Snapshot(data.get("snapshot", ""), {}, url, data.get("title", ""))
+
+    def snapshot(self, *, full=False):
+        return self.snap
+
+    def take_dialogs(self):
+        return []
+
+    def pages(self):
+        return [{"id": "A", "url": self.snap.url}]
+
+
+def _page_view(data: dict):
+    """What the tool server shows the agent for this page view, and the server."""
+    captcha_guard.reset_state()
+    srv = tool_server.ToolServer({"JOBO_TOOL_JOB_ID": "1"}, browser=_FakeBrowser(data))
+    return srv.page_view(), srv
 
 
 def _fixture(name: str) -> dict:
@@ -80,7 +98,7 @@ def _fixture(name: str) -> dict:
 
 def test_guard():
     print("\n[1] captcha_guard on the real snapshots")
-    g = _load("jobo_hcaptcha_guard_test", PLUGIN_DIR / "captcha_guard.py")
+    g = captcha_guard
     g.reset_state()
     oracle = _fixture("oracle_email_gate_challenge")
     seen = g.observe("browser_snapshot", json.dumps(oracle))
@@ -110,18 +128,20 @@ def test_guard():
     check("same challenge on a non-gate form: stop now, but as captcha_failed",
           bool(seen) and "STATUS: captcha_failed" in seen[1] and "captcha_wall" not in seen[1], seen and seen[1])
 
-    check("plugin and module4 agree on the gate hosts",
+    check("guard and module4 agree on the gate hosts",
           tuple(g.GATE_HOST_SUFFIXES) == tuple(captcha_walls.GATE_HOST_SUFFIXES))
-    check("plugin and module4 agree on the site-wall hosts",
+    check("guard and module4 agree on the site-wall hosts",
           tuple(g.SITE_WALL_HOST_SUFFIXES) == tuple(captcha_walls.SITE_WALL_HOST_SUFFIXES))
 
-    print("\n[2] plugin: the notice survives the snapshot filter")
-    plugin = _load("jobo_hcaptcha_plugin_test", PLUGIN_DIR / "__init__.py")
-    plugin.captcha_guard.reset_state()
-    out = json.loads(plugin._transform_tool_result("browser_snapshot", {}, json.dumps(oracle)))
-    check("notice at the top of the filtered snapshot",
-          str(out.get("snapshot", "")).startswith("[jobo: an hCaptcha image challenge"), str(out)[:200])
-    check("result tagged with the wall kind", out.get("jobo_captcha_wall") == "hcaptcha")
+    print("\n[2] tool server: the notice survives the snapshot filter")
+    view, srv = _page_view(oracle)
+    notice_at = view.find("[jobo: an hCaptcha image challenge")
+    check("fixture is long enough for the snapshot filter to apply",
+          len(oracle["snapshot"]) >= tool_server.snapshot_filter.MIN_FILTER_CHARS, str(len(oracle["snapshot"])))
+    check("notice shown in the filtered page view, before the page text",
+          notice_at >= 0 and "form view" in view and notice_at < view.index("form view"), view[:300])
+    check("server flags the wall kind (input tools refused until the page changes)",
+          srv.captcha["active"] and srv.captcha["kind"] == "hcaptcha", str(srv.captcha))
 
 
 def test_verdict_and_rules():
@@ -179,16 +199,15 @@ def _run(s, outcome, **kw):
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=SimpleNamespace(should_skip=False)))
-        st.enter_context(patch.object(runner.agent_driver, "run_apply_agent", side_effect=fake_agent))
+        st.enter_context(patch.object(runner.opencode_driver, "preflight_problem", return_value=None))
+        st.enter_context(patch.object(runner.opencode_driver, "run_apply_agent", side_effect=fake_agent))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=None))
         st.enter_context(patch.object(runner.circuit_breaker, "record_failure"))
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        # Never the real attach canary: it would start a Hermes agent.
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0),
-                                 attach_check=lambda *a: agent_driver.AttachCheck(True, "test"), **kw)
+        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
     return res, spawned
 
 
@@ -248,7 +267,7 @@ def test_runner():
 
 def test_site_wall_guard():
     print("\n[8] GHO-73: Paycom and Lever end the run on arrival (their challenge never shows in a snapshot)")
-    g = _load("jobo_hcaptcha_site_guard_test", PLUGIN_DIR / "captcha_guard.py")
+    g = captcha_guard
     g.reset_state()
     paycom = _fixture("paycom_guest_dialog")
     check("2197's Paycom page: the snapshot holds no hCaptcha line at all",
@@ -281,11 +300,11 @@ def test_site_wall_guard():
     check("Lever hosts only, not look-alikes",
           not g.is_site_wall_host("cleverco.example.com") and not captcha_walls.is_site_wall_host("notlever.co.example"))
 
-    plugin = _load("jobo_hcaptcha_site_plugin_test", PLUGIN_DIR / "__init__.py")
-    plugin.captcha_guard.reset_state()
-    out = json.loads(plugin._transform_tool_result("browser_navigate", {}, json.dumps(lever)))
+    view, srv = _page_view(lever)
     check("notice survives the snapshot filter",
-          str(out.get("snapshot", "")).startswith(f"[jobo: {LEVER} puts an hCaptcha"), str(out)[:200])
+          f"[jobo: {LEVER} puts an hCaptcha" in view, view[:300])
+    check("the tool server flags the site wall", srv.captcha["active"] and srv.captcha["kind"] == "hcaptcha_site",
+          str(srv.captcha))
 
 
 def test_site_wall_runner():
@@ -359,7 +378,7 @@ def test_cutshort_turnstile():
     from module4 import apply_queue, linkedin_router, parallel
 
     job_page = f"https://{CUTSHORT}/job/Software-Engineer-Backend-Remote-Contoso-AbC123?utm_source=linkedin-feed"
-    g = _load("jobo_turnstile_site_guard_test", PLUGIN_DIR / "captcha_guard.py")
+    g = captcha_guard
     g.reset_state()
     page = {"url": job_page, "snapshot": '- heading "Software Engineer (Backend)" [level=1]\n- button "Apply" [ref=e3]'}
     seen = g.observe("browser_navigate", json.dumps(page))

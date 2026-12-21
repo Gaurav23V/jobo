@@ -24,6 +24,9 @@ Runs against scripts/avature_work_history_probe.html. Self-isolated: own
 headless Chromium on a random port, never 9333. Nothing on the probe
 submits; the test also asserts nothing was clicked.
 """
+import sys as _tb_sys, pathlib as _tb_pl
+_tb_sys.path.insert(0, str(_tb_pl.Path(__file__).resolve().parent))
+import testbrowser as _tb  # noqa: E402
 import subprocess
 import sys
 import tempfile
@@ -32,7 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import form_filler as ff, prompts  # noqa: E402
+from module4 import form_filler as ff, prompts_tools  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 PROBE = Path(__file__).with_name("avature_work_history_probe.html")
@@ -72,12 +75,14 @@ def test_summary_unit():
 
 
 def test_prompt():
-    p = prompts.SYSTEM_PROMPT
+    p = " ".join(prompts_tools.system_prompt().split())  # line breaks in the prompt are not part of the rule
     check("prompt: rule 4 is scoped to single fields, not history sections",
           "REPEATING history" in p and "Leave those entries exactly as they are" in p)
-    check("prompt: Avature returning-account note says sign in first and Continue past the saved profile",
-          "Returning accounts (Southgate, Wingtip, Kestrel" in p and "sign in first with Example-Passw0rd!" in p
-          and "leave the history entries alone" in p)
+    # The tool prompt gives the agent no password (PR B adds Bitwarden typing): a returning account that
+    # needs one ends 'needs an account password', so "sign in first" is not part of this wording.
+    check("prompt: Avature returning-account note stops without a password and Continues past the saved profile",
+          "Returning accounts (Southgate, Wingtip, Kestrel" in p and "you have no password for them" in p
+          and "needs an account password: <site>" in p and "leave the history entries alone" in p)
 
 
 def main() -> int:
@@ -86,7 +91,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="jobo-avature-wh-", ignore_cleanup_errors=True) as tmpd:
         profile = Path(tmpd) / "profile"
         proc = subprocess.Popen(
-            ["/usr/bin/chromium", "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+            [_tb.chromium_bin(), "--headless", "--no-sandbox", "--disable-dev-shm-usage",
              "--remote-debugging-port=0", "--window-size=1280,900", "--user-data-dir=" + str(profile),
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

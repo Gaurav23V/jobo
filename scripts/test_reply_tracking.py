@@ -7,7 +7,7 @@ Proseware, Litware, Zenith), people and example.com addresses, in the shapes
 applicant-tracking systems send. Gmail is a fake service that records every
 call and fails on anything but messages.list / messages.get.
 
-Run: JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.example \
+Run: JOBO_PERSONAL_DIR=personal.example \
      uv run python scripts/test_reply_tracking.py
 """
 

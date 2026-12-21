@@ -23,8 +23,8 @@ Redpine's live form in a scratch browser: 5/5 verified, about 5 s each.
 
 Only canvas jigsaws whose check runs in the page are handled here. Bot-wall
 sliders (DataDome's "Slide right to secure your access") judge the browser and
-network, not the drag; they are handled by the jobo-browser plugin
-(hermes_plugin/jobo-browser/captcha_guard.py), never by this module.
+network, not the drag; they are handled by the captcha guard
+(module4/guards/captcha_guard.py), never by this module.
 """
 
 from __future__ import annotations
