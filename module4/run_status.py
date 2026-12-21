@@ -47,6 +47,7 @@ from module3.claude_auth import FIX_HINT
 from module4 import address_wall, application_caps, captcha_walls, email_apply, google_forms, sent_park
 from module4 import run_report as rr
 from module4.funnel import compute_funnel, run_window_from_log
+from policy import job_filters
 
 # A run whose log has no finished marker and has not been written to for this long
 # is reported as stuck (the old automatic summary's rule: > 240 min). One apply job can take
@@ -58,11 +59,13 @@ STUCK_ENV = "JOBO_STATUS_STUCK_MINUTES"
 # daily_pipeline.sh lines of `crontab -l` for this checkout (the setup wizard installs
 # 0 10 and 0 22), then, when the crontab has no such line, this default. If the crontab
 # cannot be read, or a daily_pipeline.sh line is not a simple one, the schedule is
-# unknown and the missed-run check is skipped rather than guessed.
+# unknown and the missed-run check is skipped rather than guessed; JOBO_RUN_HOURS=off
+# (or none) skips it on purpose, and an unusable value skips it too (never a silent default).
 # A slot is (hour, minute, weekdays) with Python weekdays (Mon=0), None = every day.
 Slot = tuple[int, int, "frozenset[int] | None"]
 DEFAULT_SLOTS: tuple[Slot, ...] = ((10, 0, None), (22, 0, None))
 CRONTAB_TIMEOUT_SEC = 5
+SCHEDULE_OFF = {"off", "none"}  # JOBO_RUN_HOURS=off turns the missed-run check off
 SCHEDULE_ENV = "JOBO_RUN_HOURS"
 # A slot counts as missed when no run STARTED in [slot - EARLY, slot + LATE] and the
 # slot is at least WAIT old, within the last LOOKBACK hours and not before the oldest
@@ -98,11 +101,11 @@ SHORT_OVERALL = {
 }
 # Prefilter drop reasons (policy/job_filters.py) in plain words; others: underscores -> spaces.
 REASON_WORDS = {
-    "internship": "internships",
-    "qa_testing": "QA/testing roles",
-    "non_tech": "non-tech roles",
-    "too_senior": "too senior",
-    "low_pay": "low pay",
+    job_filters.REASON_INTERNSHIP: "internships",
+    job_filters.REASON_QA: "QA/testing roles",
+    job_filters.REASON_NON_TECH: "non-tech roles",
+    job_filters.REASON_TOO_SENIOR: "too senior",
+    job_filters.REASON_LOW_PAY: "low pay",
 }
 SKIP_WORDS = {
     "SKIPPED_BUDGET": "usage limit reached",
@@ -145,6 +148,8 @@ NEEDS_G_WORDS = {
     "field:no_true_option": "a required answer is missing from the site's own list",
     "captcha:wall_parked": "a captcha wall that cannot be passed automatically",
 }
+# Where run-report says a Claude sign-in error was seen, in words.
+AUTH_WHERE = {"gate": "the sign-in check before the run", "pipeline": "the run"}
 NEEDS_G_FALLBACK = "only a person can clear this (the run log has the details)"
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -495,17 +500,20 @@ def needs_you_rows(
 # ------------------------------------------------------------------ schedule
 
 
-def _parse_slot_list(raw: str) -> list[tuple[int, int]]:
+def _parse_slot_list(raw: str) -> list[tuple[int, int]] | None:
+    """Hours or HH:MM times from JOBO_RUN_HOURS; None when any token is not one."""
     out: list[tuple[int, int]] = []
     for tok in raw.replace(";", ",").split(","):
         tok = tok.strip()
-        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", tok)
-        if not m:
+        if not tok:
             continue
-        h, mi = int(m.group(1)), int(m.group(2) or 0)
-        if 0 <= h <= 23 and 0 <= mi <= 59 and (h, mi) not in out:
-            out.append((h, mi))
-    return sorted(out)
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", tok)
+        if not m or int(m.group(1)) > 23 or int(m.group(2) or 0) > 59:
+            return None
+        slot = (int(m.group(1)), int(m.group(2) or 0))
+        if slot not in out:
+            out.append(slot)
+    return sorted(out) or None
 
 
 def _cron_field(text: str, lo: int, hi: int) -> set[int] | None:
@@ -564,9 +572,14 @@ def schedule_slots(
     crontab_text: None means `crontab -l` could not be read."""
     raw = ((os.environ if env is None else env).get(SCHEDULE_ENV) or "").strip()
     if raw:
+        if raw.lower() in SCHEDULE_OFF:
+            return None, f"off ({SCHEDULE_ENV}={raw})"
         slots = _parse_slot_list(raw)
-        if slots:
-            return [(h, m, None) for h, m in slots], SCHEDULE_ENV
+        if slots is None:  # a typo must not silently turn into some other schedule
+            return None, (
+                f"unknown ({SCHEDULE_ENV}={raw!r} not understood; use hours like 10,22 or 10:00,22:30, or off)"
+            )
+        return [(h, m, None) for h, m in slots], SCHEDULE_ENV
     if crontab_text is _UNREAD or crontab_text is None:
         return None, "unknown (crontab could not be read)"
     cron = _cron_slots(str(crontab_text), root)
@@ -798,8 +811,9 @@ def build_status(
         st.problems.append("Gmail sign-in expired: run `uv run python auth_manual.py`")
     cause = rr.claude_auth_cause(verdict, run.path)
     if cause is not None:
-        where = ", ".join(cause.stages) or "the run"
-        st.problems.append(f"Claude sign-in failed ({where}; {cause.count} error line(s)): {FIX_HINT}")
+        where = ", ".join(STAGE_NAMES.get(x, AUTH_WHERE.get(x, x)) for x in cause.stages) or "the run"
+        lines = f"; {_plural(cause.count, 'error line')} in the log" if cause.count else ""
+        st.problems.append(f"Claude sign-in failed (found in: {where}{lines}): {FIX_HINT}")
     if state == "stuck":
         st.problems.append(
             f"run looks stuck: the log is not finished and has had no new lines for {_fmt_age(age_min)} "
@@ -980,7 +994,7 @@ class StatusReport:
         out = {"runs": [r.to_json() for r in self.runs], "missed_runs": self.missed, "message": self.message,
                "schedule": self.schedule}
         if not self.schedule_known:
-            out["missed_run_check"] = "skipped: schedule unknown"
+            out["missed_run_check"] = f"skipped: {self.schedule}"
         return out
 
 
@@ -988,23 +1002,34 @@ _READ_CRONTAB = object()
 
 
 def _attach_overlap_blocker(st: RunStatus, runs: list[RunLog], verdicts_path: Path, now: datetime) -> None:
-    """A SKIPPED_OVERLAP run gave way to an unfinished one: say which, and whether it is stuck."""
+    """A SKIPPED_OVERLAP run gave way to an unfinished one: say which, and whether it is stuck.
+
+    Only other skipped-overlap runs are stepped over; the first run before them is the one that
+    held the lock. It is blamed only if it never finished (an old killed run behind a finished one
+    is not the reason)."""
     idx = next((i for i, r in enumerate(runs) if r.stamp == st.run_id), len(runs))
     for prev in reversed(runs[:idx]):
         other = build_status(prev, runs, verdicts_path=verdicts_path, session=None, now=now)
-        if other.state == "finished":
+        if other.overall == "SKIPPED_OVERLAP":
             continue
+        if other.state == "finished":
+            break
         started = datetime.fromisoformat(other.started)
         st.skipped_for = {
             "run_id": other.run_id, "started": other.started, "state": other.state,
             "last_activity": other.last_activity,
         }
         st.problems = [x for x in st.problems if x != OVERALL_WORDS["SKIPPED_OVERLAP"]]  # said better below
-        st.problems.append(
-            f"it was skipped because run {other.run_id} (started {started:%a %d %b %H:%M}) had not finished; "
-            f"that run is {'still running' if other.state == 'running' else 'stuck'}"
-        )
-        st.problems += [f"{other.run_id}: {x}" for x in other.problems]
+        head = f"it was skipped because run {other.run_id} (started {started:%a %d %b %H:%M}) had not finished"
+        if other.state == "stuck":
+            last = datetime.fromisoformat(other.last_activity or other.started)
+            idle = _fmt_age(max(0, int((now - last).total_seconds() // 60)))
+            st.problems.append(
+                f"{head}, and that run looks stuck: no new log lines for {idle} (last activity {last:%a %d %b %H:%M})"
+            )
+        else:
+            st.problems.append(f"{head}; that run is still running")
+        st.problems += [f"{other.run_id}: {x}" for x in other.problems if not x.startswith("run looks stuck")]
         return
     st.notes.append("the run it was skipped for has finished since (or is not in the logs)")
 

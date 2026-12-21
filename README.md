@@ -465,11 +465,12 @@ near it. When a run was skipped because the previous one was still going, it als
 names that unfinished run and says if it is stuck. Empty sections are left out.
 
 The scheduled times come from `JOBO_RUN_HOURS` (for example `10,22` or
-`10:00,22:30`), else from the `daily_pipeline.sh` lines in `crontab -l` (plain
+`10:00,22:30`; `off` turns the missed-run check off), else from the `daily_pipeline.sh` lines in `crontab -l` (plain
 "minute hour * * weekdays" lines; day-of-week lists and ranges are honoured), else
 10:00 and 22:00 when the crontab has no such line. If `crontab -l` cannot be read
 within 5 seconds, or a `daily_pipeline.sh` line is more complicated than that, the
-schedule is unknown and the missed-run check is skipped (`--json` says so).
+schedule is unknown and the missed-run check is skipped (`--json` says so, as it does
+for `JOBO_RUN_HOURS=off` or a value it cannot read).
 
 It reads `data/logs/run_*.log`, `data/logs/pipeline_verdicts.jsonl` and
 `data/jobs.db` (opened read-only, never created), and writes and sends nothing,
@@ -536,7 +537,7 @@ the wizard sets. The main keys:
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where tailored resumes and cover letters go |
 | `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
-| `JOBO_RUN_HOURS`, `JOBO_STATUS_STUCK_MINUTES` | from crontab, else `10,22`; `240` | `jobo status`: the scheduled run times used for the missed-run check, and the silence after which an unfinished run counts as stuck |
+| `JOBO_RUN_HOURS`, `JOBO_STATUS_STUCK_MINUTES` | from crontab, else `10,22`; `240` | `jobo status`: the scheduled run times used for the missed-run check (`off` or `none` turns the check off; an unusable value skips it rather than guessing), and the silence after which an unfinished run counts as stuck |
 | `JOBO_APPLY_MAX_JOBS` | `0` (no cap) | applications per run |
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |

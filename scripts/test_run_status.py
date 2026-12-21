@@ -22,12 +22,15 @@ Run: PYTHON_DOTENV_DISABLED=1 JOBO_ATTACH_CANARY=0 JOBO_PERSONAL_DIR=personal.ex
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import socket
 import sqlite3
+import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,6 +55,8 @@ import jobo_setup.doctor as doctor  # noqa: E402
 from module4 import run_status as rs  # noqa: E402
 from module4.outcome_taxonomy import classify_outcome  # noqa: E402
 
+REAL_SQLITE_CONNECT = sqlite3.connect
+REAL_READ_CRONTAB = rs.read_crontab_safely
 results: list[tuple[str, bool, str]] = []
 TMP_DIRS: list[Path] = []
 
@@ -59,6 +64,12 @@ TMP_DIRS: list[Path] = []
 def check(label: str, ok: bool, note: str = "") -> None:
     results.append((label, bool(ok), note))
     print(f"  {'PASS' if ok else 'FAIL'}  {label:72s} {note if not ok else ''}")
+
+
+def guard_active() -> bool:
+    """True inside scripts/run_isolated_regressions.py: its Guards.install() replaced sqlite3.connect with a
+    guard that refuses every write and records a violation (failing the suite) for each attempt."""
+    return "Guards.install" in getattr(sqlite3.connect, "__qualname__", "")
 
 
 def tmpdir() -> Path:
@@ -392,8 +403,18 @@ def section_problems() -> None:
         "stages": [{"stage": "claude_auth", "verdict": "FAILED"}, {"stage": "triage", "verdict": "FAILED_CLAUDE_AUTH"}]}) + "\n")
     st = run(ld, root / "none.db").runs[0]
     auth = [x for x in st.problems if "Claude sign-in failed" in x]
-    check("Claude sign-in failure: one line, error count, where, fix", len(auth) == 1 and "2 error line(s)" in auth[0]
+    check("Claude sign-in failure: one line, error count, where, fix", len(auth) == 1 and "2 error lines in the log" in auth[0]
           and "triage" in auth[0] and "claude /login" in auth[0], str(st.problems))
+    check("...in plain words: no 'gate', no '(s)'", "gate" not in auth[0] and "(s)" not in auth[0], auth[0])
+    # verdict-only (the sign-in check before the run failed, no error line in the log): no '0 error lines'
+    lg.write_text(f"{ts(datetime(2026, 12, 21, 10, 0, 1))} === claude_auth starting ===\n")
+    (ld / "pipeline_verdicts.jsonl").write_text(json.dumps({
+        "ts": "2026-12-21T05:00:00Z", "overall": "FAILED_CLAUDE_AUTH", "log": str(lg),
+        "stages": [{"stage": "claude_auth", "verdict": "FAILED"}]}) + "\n")
+    auth0 = [x for x in run(ld, root / "none.db").runs[0].problems if "Claude sign-in failed" in x]
+    check("sign-in check failure without log lines: says where in words, no '0 error lines', no 'gate'",
+          len(auth0) == 1 and "the sign-in check before the run" in auth0[0] and "error line" not in auth0[0]
+          and "gate" not in auth0[0], str(auth0))
     check("its stage verdicts are not repeated as separate problems", len(st.problems) == 1, str(st.problems))
     check("overall FAILED_CLAUDE_AUTH explained in words", "Claude sign-in expired" in st.overall_text)
 
@@ -441,8 +462,20 @@ def section_missed() -> None:
     slots, src = rs.schedule_slots(env={}, crontab_text="0 10 * * * /other/scripts/daily_pipeline.sh\n", root=rs.REPO)
     check("crontab lines of another checkout are ignored (default used)", src == "default"
           and slots == [(10, 0, None), (22, 0, None)])
-    slots, src = rs.schedule_slots(env={"JOBO_RUN_HOURS": "junk"}, crontab_text="")
-    check("an unusable JOBO_RUN_HOURS falls back to the default", src == "default")
+    for val in ("off", "OFF", "None", " none "):
+        slots, src = rs.schedule_slots(env={"JOBO_RUN_HOURS": val}, crontab_text="")
+        rep_off = run(ld, root / "none.db", now=nowl, env={"JOBO_RUN_HOURS": val})
+        check(f"JOBO_RUN_HOURS={val.strip()!r} turns the missed-run check off (any case)", slots is None and src.startswith("off")
+              and rep_off.missed == [] and rep_off.schedule_known is False
+              and rep_off.to_json()["missed_run_check"].startswith("skipped: off"), f"{slots} {src}")
+    for val in ("junk", "10,junk", "25", "10:75", "at ten"):
+        slots, src = rs.schedule_slots(env={"JOBO_RUN_HOURS": val}, crontab_text="")
+        rep_bad = run(ld, root / "none.db", now=nowl, env={"JOBO_RUN_HOURS": val})
+        check(f"an unusable JOBO_RUN_HOURS={val!r} skips the check and says so in --json, no silent default",
+              slots is None and src.startswith("unknown") and val in src and rep_bad.missed == []
+              and "not understood" in rep_bad.to_json()["missed_run_check"], f"{slots} {src}")
+    check("off in the text view says nothing", "missed" not in rs.render(rep_off))
+    check("JOBO_RUN_HOURS='' (empty) is just unset", rs.schedule_slots(env={"JOBO_RUN_HOURS": " "}, crontab_text="")[1] == "default")
     # ---- weekday fields
     def cron_for(fields: str) -> str:
         return f"{fields} {rs.REPO}/scripts/daily_pipeline.sh >> x 2>&1\n"
@@ -478,7 +511,8 @@ def section_missed() -> None:
     rep = run(ld, root / "none.db", now=nowl, crontab_text=f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n")
     check("unknown schedule: the text view says nothing about it, --json does",
           "missed" not in rs.render(rep) and "schedule unknown" not in rs.render(rep)
-          and rep.to_json()["missed_run_check"] == "skipped: schedule unknown", str(rep.to_json().get("missed_run_check")))
+          and rep.to_json()["missed_run_check"].startswith("skipped: unknown (a daily_pipeline.sh crontab line"),
+          str(rep.to_json().get("missed_run_check")))
     check("an unparseable line of ANOTHER checkout does not matter",
           rs.schedule_slots(env={}, crontab_text="*/5 * * * * /other/scripts/daily_pipeline.sh\n", root=rs.REPO)[1] == "default")
     rep = run(ld, root / "none.db", now=nowl, crontab_text=f"*/5 * * * * {rs.REPO}/scripts/daily_pipeline.sh\n", env={"JOBO_RUN_HOURS": "10,22"})
@@ -610,7 +644,8 @@ def section_cli() -> None:
         check("jobo status --json: latest run and its needs-you list", data["runs"][0]["run_id"] == RUN_B
               and len(data["runs"][0]["needs_you"]) == 6, str(data["runs"][0]["needs_you"])[:200])
         check("jobo status --json: crontab unreadable -> missed-run check skipped, said so",
-              data["missed_runs"] == [] and data["missed_run_check"] == "skipped: schedule unknown", str(data.get("missed_run_check")))
+              data["missed_runs"] == [] and data["missed_run_check"] == "skipped: unknown (crontab could not be read)",
+              str(data.get("missed_run_check")))
         amb = runner.invoke(jobo_main.cli, ["status", "--run", "202612", "--log-dir", str(log_dir)], env=env)
         check("ambiguous --run: exit 1, says 'ambiguous' and lists the runs", amb.exit_code == 1 and "ambiguous" in amb.output
               and RUN_A in amb.output and RUN_B in amb.output and "Traceback" not in amb.output, amb.output)
@@ -651,35 +686,57 @@ def cli_all(log_dir: Path, db: Path) -> list:
 
 
 def section_readonly() -> None:
+    orig_tab = rs.read_crontab_safely
+    rs.read_crontab_safely = lambda: ""
+    try:
+        _readonly_body()
+    finally:  # a crash inside must not leave the stub behind for the next section
+        rs.read_crontab_safely = orig_tab
+
+
+def _readonly_body() -> None:
     """One layer per check, so removing any single layer fails a test of its own."""
     print("\n== read-only and local (each layer on its own) ==")
     root, log_dir, db = fixture()
     before = (sha(db), db.stat().st_mtime_ns)
     before_files = sorted(p.name for p in db.parent.iterdir())
-    orig_tab = rs.read_crontab_safely
-    rs.read_crontab_safely = lambda: ""
+    guarded = guard_active()
 
-    # layer 1: SQLite itself refuses writes (mode=ro)
-    session = rs.open_readonly_session(db)
-    assert session is not None
+    # layer 1: the connection is opened mode=ro, so SQLite itself refuses writes.
+    # Proven twice: by the URI status really hands to sqlite3.connect, and (only OUTSIDE the isolated
+    # harness, whose guard refuses every write and records a violation for each attempt) by trying to write.
+    uris: list[str] = []
+
+    def recording_connect(database_arg, *a, **k):
+        uris.append(str(database_arg))
+        return REAL_SQLITE_CONNECT_NOW(database_arg, *a, **k)
+
+    REAL_SQLITE_CONNECT_NOW = sqlite3.connect
+    sqlite3.connect = recording_connect
     try:
-        session.execute(text("UPDATE jobs SET company_name = 'x'"))
-        session.commit()
-        wrote = True
-    except OperationalError:
+        session = rs.open_readonly_session(db)
+        assert session is not None
+        n_jobs = session.execute(text("SELECT count(*) FROM jobs")).scalar()
         wrote = False
-    for stmt in ("DELETE FROM jobs", "DROP TABLE jobs", "CREATE TABLE t (a INT)"):
-        try:
-            session.execute(text(stmt))
-            session.commit()
-            wrote = True
-        except OperationalError:
-            session.rollback()
-    engine = session.get_bind()
-    session.close()
-    engine.dispose()  # type: ignore[union-attr]
-    check("layer 1 (mode=ro): UPDATE, DELETE, DROP and CREATE are all refused by SQLite", not wrote and sha(db) == before[0])
-    check("layer 1: the connection URI says mode=ro", "mode=ro" in Path(rs.__file__).read_text())
+        if not guarded:
+            for stmt in ("UPDATE jobs SET company_name = 'x'", "DELETE FROM jobs", "DROP TABLE jobs", "CREATE TABLE t (a INT)"):
+                try:
+                    session.execute(text(stmt))
+                    session.commit()
+                    wrote = True
+                except (OperationalError, sqlite3.DatabaseError):  # not an OperationalError under every guard
+                    session.rollback()
+        engine = session.get_bind()
+        session.close()
+        engine.dispose()  # type: ignore[union-attr]
+    finally:
+        sqlite3.connect = REAL_SQLITE_CONNECT_NOW
+    check("layer 1 (mode=ro): the database is opened with a mode=ro URI", bool(uris) and all("mode=ro" in u for u in uris)
+          and n_jobs == 12, f"{uris} {n_jobs}")
+    if guarded:
+        check("layer 1: (under the isolated harness guard no write is attempted; the guard itself refuses them)", True)
+    else:
+        check("layer 1 (mode=ro): UPDATE, DELETE, DROP and CREATE are all refused by SQLite", not wrote and sha(db) == before[0])
 
     # layer 2: no ledger writer is ever called (spies raise; a swallowed error would still be recorded)
     log = SpyLog()
@@ -752,7 +809,6 @@ def section_readonly() -> None:
     con.close()
     check("failure ledger tables still empty (run-report would have filled them)", ledger == [0, 0], str(ledger))
     check("the log files are not modified", (log_dir / f"run_{RUN_B}.log").read_text() == log_b())
-    rs.read_crontab_safely = orig_tab
 
 
 def section_harness_compat() -> None:
@@ -864,8 +920,10 @@ def section_overlap() -> None:
     check("latest is the stub, with its own verdict", st.run_id == "20261221_1000" and st.overall == "SKIPPED_OVERLAP")
     check("it names the unfinished run it skipped for", st.skipped_for and st.skipped_for["run_id"] == "20261221_0600"
           and st.skipped_for["state"] == "stuck", str(st.skipped_for))
-    check("default view: 'skipped because run ... had not finished' and its stuck warning",
-          "skipped because run 20261221_0600" in txt and "20261221_0600: run looks stuck" in txt, txt)
+    problem_lines = [ln for ln in txt.splitlines() if ln.startswith("  !")]
+    check("default view: ONE line: skipped because run ... had not finished and that run looks stuck",
+          len(problem_lines) == 1 and "skipped because run 20261221_0600" in problem_lines[0]
+          and "looks stuck" in problem_lines[0] and "5.0 h" in problem_lines[0] and txt.count("stuck") == 1, txt)
     check("JSON carries it", rep.to_json()["runs"][0]["skipped_for"]["run_id"] == "20261221_0600")
     set_mtime(holder, NOW - timedelta(minutes=20))
     rep = run(ld, root / "none.db")
@@ -880,6 +938,43 @@ def section_overlap() -> None:
     set_mtime(holder, NOW - timedelta(minutes=300))
     check("--run on the stub does not go looking", run(ld, root / "none.db", run="20261221_1000").runs[0].skipped_for is None)
     check("--last does not either (one line per run)", all(r.skipped_for is None for r in run(ld, root / "none.db", last=2).runs))
+
+    # two stubs in a row behind a stuck holder: both are stepped over, the holder is blamed
+    stub2 = ld / "run_20261221_1100.log"
+    stub2.write_text(f"{ts(datetime(2026, 12, 21, 11, 0, 1))} Another pipeline instance is already running (pid 4242). Skipping this slot.\n")
+    with (ld / "pipeline_verdicts.jsonl").open("a") as f:
+        f.write(json.dumps({"ts": "x", "overall": "SKIPPED_OVERLAP", "stages": [], "log": str(stub2)}) + "\n")
+    set_mtime(stub2, datetime(2026, 12, 21, 11, 0, 2))
+    rep = run(ld, root / "none.db", now=datetime(2026, 12, 21, 11, 10))
+    check("a second skipped run in a row is stepped over; the stuck holder is still blamed",
+          rep.runs[0].run_id == "20261221_1100" and (rep.runs[0].skipped_for or {}).get("run_id") == "20261221_0600", str(rep.runs[0].skipped_for))
+
+    # no stale blame: an old killed run, then a finished real run, then the stub
+    root2 = tmpdir()
+    ld2 = root2 / "logs"
+    ld2.mkdir()
+    old = ld2 / "run_20261130_1000.log"  # killed weeks ago, never finished
+    old.write_text(f"{ts(datetime(2026, 11, 30, 10, 0, 1))} === apply starting ===\n")
+    set_mtime(old, datetime(2026, 11, 30, 10, 30))
+    real = ld2 / "run_20261221_0600.log"
+    real.write_text(f"{ts(datetime(2026, 12, 21, 6, 0, 1))} === run complete, failed=0 ===\n")
+    stub3 = ld2 / "run_20261221_1000.log"
+    stub3.write_text(f"{ts(datetime(2026, 12, 21, 10, 0, 1))} Another pipeline instance is already running (pid 1). Skipping this slot.\n")
+    (ld2 / "pipeline_verdicts.jsonl").write_text("\n".join(json.dumps(r) for r in (
+        {"ts": "x", "overall": "OK", "stages": [], "log": str(real)},
+        {"ts": "x", "overall": "SKIPPED_OVERLAP", "stages": [], "log": str(stub3)})) + "\n")
+    set_mtime(real, datetime(2026, 12, 21, 6, 50))
+    set_mtime(stub3, datetime(2026, 12, 21, 10, 0, 2))
+    rep = run(ld2, root2 / "none.db")
+    txt3 = rs.render(rep)
+    check("no stale blame: the first run before the stub finished, so the old killed run is not blamed",
+          rep.runs[0].skipped_for is None and "20261130" not in txt3 and "looks stuck" not in txt3
+          and any("finished since" in n for n in rep.runs[0].notes), txt3)
+    # a stub whose predecessor is a finished SKIPPED_BUDGET run (not an overlap stub) also stops the walk
+    (ld2 / "pipeline_verdicts.jsonl").write_text("\n".join(json.dumps(r) for r in (
+        {"ts": "x", "overall": "SKIPPED_BUDGET", "stages": [], "log": str(real)},
+        {"ts": "x", "overall": "SKIPPED_OVERLAP", "stages": [], "log": str(stub3)})) + "\n")
+    check("the walk stops at any finished non-overlap run", run(ld2, root2 / "none.db").runs[0].skipped_for is None)
 
 
 def section_robustness() -> None:
@@ -934,35 +1029,125 @@ def section_robustness() -> None:
     check("an OS error reading the crontab gives None too", got is None)
 
 
+def git_index_files(repo: Path) -> list[str] | None:
+    """Paths in the repo's git index (what `git ls-files` prints), read straight from the index file so
+    no program is run (the isolated harness refuses subprocesses). None when it cannot be read
+    (no .git, a v4 index): the caller then walks the tree."""
+    try:
+        dot = repo / ".git"
+        if dot.is_file():  # a worktree: ".git" holds "gitdir: <path>"
+            gitdir = Path(dot.read_text().split(":", 1)[1].strip())
+            gitdir = gitdir if gitdir.is_absolute() else (repo / gitdir)
+        else:
+            gitdir = dot
+        data = (gitdir / "index").read_bytes()
+        sig, version, count = struct.unpack(">4sII", data[:12])
+        if sig != b"DIRC" or version not in (2, 3):
+            return None
+        out, off = [], 12
+        for _ in range(count):
+            flags = struct.unpack(">H", data[off + 60:off + 62])[0]
+            start = off + 62 + (2 if version >= 3 and flags & 0x4000 else 0)
+            length = flags & 0xFFF
+            end = start + length if length < 0xFFF else data.index(b"\0", start)
+            out.append(data[start:end].decode("utf-8", "surrogateescape"))
+            off += ((start - off) + (end - start) + 8) & ~7  # entry + 1..8 NULs, padded to 8 bytes
+        return out
+    except (OSError, ValueError, IndexError, struct.error):
+        return None
+
+
 def section_watchdog_gone() -> None:
     print("\n== the Telegram watchdog is gone ==")
     check("scripts/run_watchdog.py is deleted", not (REPO / "scripts" / "run_watchdog.py").exists())
-    # Skipped: only the top-level .git, .venv, personal/ (a separate private repo) and data/ (runtime
-    # output, git-ignored). Nested folders of those names, and everything else, are scanned.
-    skip_top = {".git", ".venv", "personal", "data"}
-    skip_anywhere = {"__pycache__", ".ruff_cache", ".pytest_cache"}
     me = Path(__file__).resolve()
     pattern = re.compile(rb"telegram|watchdog|api\.telegram|TELEGRAM_", re.I)
-    hits: list[str] = []
-    scanned = 0
-    for dirpath, dirnames, filenames in os.walk(REPO):
-        here = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d not in skip_anywhere and not (here == REPO and d in skip_top)]
-        for fn in filenames:
-            p = here / fn
-            if p.resolve() == me or (fn.startswith(".env") and fn != ".env.example"):
-                continue  # this file talks about them; a local secrets file is never read
-            try:
-                body = p.read_bytes()
-            except OSError:
-                continue
-            scanned += 1
-            if pattern.search(body):
-                hits.append(str(p.relative_to(REPO)))
-    check("the scan really walked the repo (more than 200 files)", scanned > 200, str(scanned))
-    check("no file outside the top-level personal/ mentions telegram or a watchdog", not hits, ", ".join(hits))
+    tracked = git_index_files(REPO)
+    if tracked is not None and not guard_active():
+        try:  # cross-check the index reader against git itself (a program run: not under the harness)
+            listed = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True, timeout=30)
+            if listed.returncode == 0:
+                check("the git-index reader lists exactly what `git ls-files` lists", sorted(tracked) == sorted(listed.stdout.splitlines()),
+                      f"{len(tracked)} vs {len(listed.stdout.splitlines())}")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if tracked is not None:
+        # Only git-tracked files: local junk (data/, logs, backups, .env) can neither hide a hit nor cause a false one.
+        files = [REPO / p for p in tracked if not p.startswith("personal/")]
+        how = "git-tracked files"
+    else:  # no git metadata (a source tarball): walk, skipping the top-level .git, .venv, personal/ and data/
+        files, how = [], "a directory walk"
+        for dirpath, dirnames, filenames in os.walk(REPO):
+            here = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if d not in ("__pycache__", ".ruff_cache", ".pytest_cache")
+                           and not (here == REPO and d in (".git", ".venv", "personal", "data"))]
+            files += [here / fn for fn in filenames if not (fn.startswith(".env") and fn != ".env.example")]
+    hits, scanned = [], 0
+    for p in files:
+        if p.resolve() == me:
+            continue  # this file talks about them
+        try:
+            body = p.read_bytes()
+        except OSError:
+            continue  # tracked but deleted in this checkout
+        scanned += 1
+        if pattern.search(body):
+            hits.append(str(p.relative_to(REPO)))
+    check(f"the scan really covered the repo ({how}: more than 200 files)", scanned > 200, f"{scanned} via {how}")
+    check("no tracked file outside personal/ mentions telegram or a watchdog", not hits, ", ".join(hits))
     check("no cron line or wizard step installs anything but daily_pipeline.sh",
           all("daily_pipeline.sh" in line for line in __import__("jobo_setup.wizard", fromlist=["x"]).cron_lines(REPO)))
+
+
+CHILD = r'''
+import importlib.util, json, sys, traceback
+from pathlib import Path
+repo, root, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+spec = importlib.util.spec_from_file_location("run_isolated_regressions", repo / "scripts" / "run_isolated_regressions.py")
+harness = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = harness
+spec.loader.exec_module(harness)
+guards = harness.Guards(root, port, root / "headless-chromium")
+guards.install()   # the real guard: audit hook, URL/socket/subprocess/write refusals, SQLite authorizer
+sys.path.insert(0, str(repo))
+code = 1
+try:
+    spec2 = importlib.util.spec_from_file_location("isolated_test_run_status", repo / "scripts" / "test_run_status.py")
+    module = importlib.util.module_from_spec(spec2)
+    sys.modules[spec2.name] = module
+    spec2.loader.exec_module(module)
+    code = int(module.main() or 0)
+except BaseException:
+    traceback.print_exc()
+print("HARNESS_GUARD_VIOLATIONS " + json.dumps(guards.violations), flush=True)
+sys.exit(1 if guards.violations else code)
+'''
+
+
+def section_real_guards() -> None:
+    """Run this whole suite in a child process under the REAL Guards class from
+    scripts/run_isolated_regressions.py (what `run_regression_tests.sh` does per suite). The full runner
+    needs Linux /proc and a system Chromium; Guards itself works on macOS, so use it directly."""
+    print("\n== the whole suite under the real isolated-harness Guards ==")
+    if guard_active():
+        check("(already running under the harness Guards: no nested run)", True)
+        return
+    spec = importlib.util.spec_from_file_location("run_isolated_regressions_outer", REPO / "scripts" / "run_isolated_regressions.py")
+    harness = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules[spec.name] = harness  # type: ignore[union-attr]
+    spec.loader.exec_module(harness)  # type: ignore[union-attr]
+    root = tmpdir()
+    env = harness.environment(root, 45871, "/usr/bin/true")  # allowlisted env, sandboxed HOME/TMPDIR; launches nothing
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    proc = subprocess.run([sys.executable, "-c", CHILD, str(REPO), str(root), "45871"], env=env, cwd=REPO,
+                          capture_output=True, text=True, timeout=600)
+    out = proc.stdout + proc.stderr
+    violations = re.findall(r"HARNESS_GUARD_VIOLATIONS (\[.*\])", out)
+    counts = re.findall(r"(\d+)/(\d+) passed", out)
+    check("real Guards: the suite exits 0", proc.returncode == 0, out[-600:])
+    check("real Guards: no guard violation recorded", violations == ["[]"], str(violations) + out[-300:])
+    check("real Guards: the nested run passed every check", bool(counts) and counts[-1][0] == counts[-1][1] and int(counts[-1][1]) > 100,
+          str(counts[-1:]))
 
 
 def main() -> int:
@@ -975,12 +1160,15 @@ def main() -> int:
         cleanup()
         return 0
     try:
-        for fn in (section_latest, section_replies, section_needs_you, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone):
+        for fn in (section_latest, section_replies, section_needs_you, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone, section_real_guards):
             try:
                 fn()
             except Exception as exc:  # a crash is a failure, not an early exit
                 import traceback
                 check(f"{fn.__name__} ran to the end", False, "".join(traceback.format_exception_only(type(exc), exc)).strip()[:200])
+            finally:  # a section that crashed mid-patch must not leak its stubs into the next one
+                sqlite3.connect = REAL_SQLITE_CONNECT
+                rs.read_crontab_safely = REAL_READ_CRONTAB
     finally:
         cleanup()
     passed = sum(1 for _, ok, _ in results if ok)
