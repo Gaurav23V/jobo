@@ -106,6 +106,7 @@ class Need:
     question: str | None = None  # label of the unanswered question
     link: str | None = None  # the form (Google parks) or the job page
     detail: str = ""  # the agent's own words, for the record
+    why: str = ""  # a short hint after the reason ("bot protection"); kept in the stored status
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -153,7 +154,8 @@ def _make(kind: str, detail: str, *, question: str | None = None, link: str | No
         )
     else:
         needed = "Check the employer's confirmation email or portal: did the application go through?"
-    return Need(kind=kind, reason=reason, needed=needed, question=question, link=link, detail=_clean(detail, 500))
+    return Need(kind=kind, reason=reason, needed=needed, question=question, link=link, detail=_clean(detail, 500),
+                why=why)
 
 
 def extract_question(detail: str | None) -> str | None:
@@ -208,6 +210,8 @@ def need_for_outcome(status: str | None, detail: str | None, job_url: str | None
         return None
     if blockers.photo_required(d):
         return None  # skipped by rule (GHO-60), not waiting for an answer
+    if st in ("captcha_failed", "captcha_wall") and blockers._BOT_WALL.search(d) and blockers._TRANSIENT_SITE_ERROR.search(d):
+        return None  # Cloudflare's own outage page: temporary, an ordinary charged retry
     if st == "captcha_failed":
         return None if blockers._is_easy_apply_invisible_recaptcha(d) else _make(CAPTCHA, d, link=job_url)
     if st == "captcha_wall":
@@ -228,7 +232,7 @@ def need_for_outcome(status: str | None, detail: str | None, job_url: str | None
         return _make(SIGNIN, d, link=job_url)
     if blockers._NO_WEB_FORM.search(d) and not blockers._email_apply_on():
         return None
-    if blockers._BOT_WALL.search(d):
+    if blockers.bot_wall(d):
         return _make(CAPTCHA, d, link=job_url, why="bot protection")
     return None
 
@@ -239,9 +243,10 @@ def need_for_outcome(status: str | None, detail: str | None, job_url: str | None
 
 
 def status_for(need: Need, detail: str) -> str:
-    """module4_last_status for a listed job: 'needs_you:<kind> | <question or -> | <detail>'."""
+    """module4_last_status for a listed job: 'needs_you:<kind>[ (<hint>)] | <question or -> | <detail>'."""
     question = _clean(need.question, 120).replace("|", "/") or "-"
-    return f"{STATUS_PREFIX}{need.kind} | {question} | {_clean(detail or need.detail, 800)}"[:600]
+    hint = f" ({_clean(need.why, 60).replace('(', '').replace(')', '').replace('|', '/')})" if need.why else ""
+    return f"{STATUS_PREFIX}{need.kind}{hint} | {question} | {_clean(detail or need.detail, 800)}"[:600]
 
 
 def is_answered(last_status: str | None) -> bool:
@@ -260,12 +265,14 @@ def is_canonical(last_status: str | None) -> bool:
 
 def _parse_marker(s: str, job_url: str | None) -> Need | None:
     kind_part, _, rest = s[len(STATUS_PREFIX):].partition("|")
-    kind = kind_part.strip()
+    kind, _, hint = kind_part.strip().partition("(")  # 'captcha (bot protection)'
+    kind = kind.strip()
     if kind not in KINDS:
         return None
     question, _, detail = rest.partition("|")
     question = question.strip()
-    return _make(kind, detail.strip(), question=None if question in ("", "-") else question, link=job_url)
+    return _make(kind, detail.strip(), question=None if question in ("", "-") else question, link=job_url,
+                 why=hint.rstrip(") ").strip())
 
 
 def need_for_status(last_status: str | None, job_url: str | None = None) -> Need | None:

@@ -59,9 +59,10 @@ import main as jobo_main  # noqa: E402
 from db import database  # noqa: E402
 from db.models import JobModel  # noqa: E402
 from module4 import (  # noqa: E402
-    address_wall, agent_driver, blockers, budget_guard, captcha_walls, google_forms, identity_walls,
-    needs_you, plan, preflight, prompts_tools, query, runner, sent_park,
+    address_wall, agent_driver, apply_queue, blockers, budget_guard, captcha_walls, circuit_breaker, google_forms,
+    identity_walls, needs_you, parallel, plan, preflight, prompts, prompts_tools, query, runner, sent_park,
 )
+from module3 import persist as m3persist, query as m3query  # noqa: E402
 from module4.run_report import _RULE_BUCKET, signature_for  # noqa: E402
 from module5 import match as module5_match  # noqa: E402
 from module5.query import applied_rows  # noqa: E402
@@ -157,6 +158,7 @@ def run_with(session, outcomes: dict, **kw):
     spawned: list[int] = []
     prompts: dict[int, str] = {}
     breaker_failures: list = []
+    real_breaker = kw.pop("real_breaker", False)  # use circuit_breaker as it is (its state file is patched by the caller)
 
     def fake_agent(*, job_id, user_prompt="", **_):
         spawned.append(job_id)
@@ -172,9 +174,11 @@ def run_with(session, outcomes: dict, **kw):
             runner.linkedin_session, "check_session",
             return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.preflight, "check_job_open", return_value=open_pf))
-        st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=kw.pop("tripped", None)))
-        st.enter_context(patch.object(runner.circuit_breaker, "record_failure",
-                                      side_effect=lambda *a, **k: breaker_failures.append(a)))
+        tripped = kw.pop("tripped", None)
+        if not real_breaker:
+            st.enter_context(patch.object(runner.circuit_breaker, "is_tripped", return_value=tripped))
+            st.enter_context(patch.object(runner.circuit_breaker, "record_failure",
+                                          side_effect=lambda *a, **k: breaker_failures.append(a)))
         st.enter_context(patch.object(runner.submission_audit, "write_audit_record"))
         st.enter_context(patch.object(runner.google_forms, "page_urls", return_value=[]))
         st.enter_context(patch.object(runner.google_forms, "browser_signed_in", return_value=False))
@@ -366,7 +370,8 @@ def test_runner_fresh():
                   and r["should_apply"] is True and not r["applied"], str(r))
         check("the run counts them as needs_you, not failed", result.needs_you == 7 and result.failed == 0 and result.dropped == 0,
               f"needs_you={result.needs_you} failed={result.failed} dropped={result.dropped}")
-        check("no circuit-breaker failure was recorded", result.breaker_failures == [], str(result.breaker_failures))
+        check("the breaker is told about the captcha / bot-wall verdicts (host failures) and about nothing else",
+              sorted(a[1] for a in result.breaker_failures) == [14, 15], str(result.breaker_failures))
         check("the run details say NEEDS YOU with the reason",
               sum("NEEDS YOU" in d for d in result.details) == 7 and any("Preferred pronouns" in d for d in result.details))
         check("a listed job is not in the next queue", not ({j.id for j in query.list_jobs_to_apply(s)} & set(specs)))
@@ -465,10 +470,10 @@ def test_runner_stored():
         result = run_with(s, {42: ok}, job_id=42)
         check("a Google park is not auto-released: --job-id runs it", result.spawned == [42])
         add_job(s, 43, last_status=google_forms.status_for("https://docs.google.com/forms/d/e/1FAIpQLSf_ExampleExampleExample0/viewform", SIGNIN_GOOGLE))
-        with patch.object(google_forms, "release_reason", return_value="apply browser is signed in to Google") as rel:
+        with patch.object(google_forms, "browser_signed_in", return_value=True) as rel:
             result = run_with(s, {})
-        check("a Google park is not released by a signed-in browser any more (never asked)",
-              43 not in result.spawned and rel.call_count == 0)
+        check("a Google park is not released by a signed-in browser any more (the browser is never asked)",
+              43 not in result.spawned and rel.call_count == 0 and not hasattr(google_forms, "release_reason"))
 
         print("  -- a job answered since is an ordinary job again")
         add_job(s, 44, attempts=1, last_status=f"answered: Date of birth ({date.today()}) | your answer is saved in the candidate facts; queued once more")
@@ -774,7 +779,7 @@ def test_misc():
     check("the older markers keep their own signatures", signature_for(address_wall.status_for(Q_POSTAL)) == "personal:address"
           and signature_for(sent_park.status_for("x")) == "parked:may_have_been_sent")
     script = (REPO / "scripts" / "daily_pipeline.sh").read_text()
-    check("daily_pipeline.sh runs `needs check` as a non-fatal stage with no message", 'run_stage "needs_check" needs check || true' in script
+    check("daily_pipeline.sh runs `needs check --limit 25` as a non-fatal stage with no message", 'run_stage "needs_check" needs check --limit 25 || true' in script
           and "notify" not in script.split("Stage 1d")[1].split("Stage 2:")[0])
     check("the README documents the commands", "jobo needs answer JOB" in (REPO / "README.md").read_text())
     from module4 import parallel
@@ -786,10 +791,388 @@ def test_misc():
     check("a parallel worker learns which jobs were named", w.named_ids == frozenset({7, 9}), str(w.named_ids))
 
 
+# =============================================================================
+# Round 1 of the review
+# =============================================================================
+CF_OUTAGES = [
+    "Cloudflare error 522: connection timed out reaching the origin",
+    "Cloudflare 503 Service Unavailable on the apply page, try again later",
+    "The page behind Cloudflare timed out three times",
+    "Cloudflare returned HTTP 524 for the application form",
+]
+CF_REAL = [BOT_WALL, "Cloudflare Turnstile checkbox never completes; bot protection blocks the form",
+           "Cloudflare Turnstile widget errors out (600010) and never issues a token"]
+
+
+def test_run_wide_and_breaker():
+    print("\n[8] circuit breaker: only a captcha / bot wall counts, uncharged either way")
+    s = make_session()
+    state = TMP / "breaker.json"
+    try:
+        with patch.object(circuit_breaker, "STATE_PATH", state):
+            host = "https://careers.contoso.example/job"
+            for jid in (501, 502, 503):
+                add_job(s, jid, url=f"{host}/{jid}")
+            wall = "Cloudflare Turnstile widget errors out (600010) and never issues a token"
+            result = run_with(s, {i: Outcome(status="stuck", detail=wall) for i in (501, 502, 503)}, real_breaker=True)
+            check("3 jobs on one host with bot-wall verdicts: the breaker trips, as on base", circuit_breaker.is_tripped(f"{host}/1") is not None,
+                  str(circuit_breaker._load()))
+            check("the first two (agent ran) are listed as captcha, uncharged, still wanted",
+                  all(needs_you.need_for_status(row(i)["status"]).kind == "captcha" and row(i)["attempts"] == 0
+                      and row(i)["should_apply"] is True for i in (501, 502)), str([row(i) for i in (501, 502)]))
+            check("the third met the tripped breaker before any agent: dropped like on base",
+                  result.circuit_broken == 1 and row(503)["should_apply"] is False and result.spawned == [501, 502], str(result.spawned))
+            s.query(JobModel).delete()
+            s.commit()
+            qhost = "https://careers.fabrikam.example/job"
+            for jid in (511, 512, 513):
+                add_job(s, jid, url=f"{qhost}/{jid}")
+            hard = "Fabrikam portal requires Date of Birth, which is not in the candidate facts; the portal is broken"
+            run_with(s, {i: Outcome(status="stuck", detail=hard) for i in (511, 512, 513)}, real_breaker=True)
+            check("a question verdict (even with a hard-failure phrase) is listed but never counted by the breaker",
+                  all(needs_you.need_for_status(row(i)["status"]).kind == "question" and row(i)["attempts"] == 0 for i in (511, 512, 513))
+                  and circuit_breaker.is_tripped(f"{qhost}/1") is None and qhost.split("/")[2] not in circuit_breaker._load(),
+                  str(circuit_breaker._load()))
+    finally:
+        s.close()
+
+
+def test_health():
+    print("\n[9] run health: a run that lists most of its jobs and sends nothing is DEGRADED")
+    R = runner.Module4Result
+    check("3 of 4 tried listed, nothing submitted -> DEGRADED, names the list",
+          (v := runner.health_verdict(R(attempted=4, needs_you_new=3))).label == "DEGRADED" and any("jobo needs" in r for r in v.reasons), str(v))
+    check("exactly half is DEGRADED (same ratio as the failure rule)", runner.health_verdict(R(attempted=4, needs_you_new=2)).label == "DEGRADED")
+    check("1 of 4 listed is healthy", runner.health_verdict(R(attempted=4, needs_you_new=1)).healthy)
+    check("most listed but one submitted is healthy", runner.health_verdict(R(attempted=4, submitted=1, needs_you_new=3)).healthy)
+    check("held jobs alone (no agent ran) never degrade a run", runner.health_verdict(R(attempted=0, needs_you=6)).healthy)
+    s = make_session()
+    try:
+        for jid in (521, 522, 523, 524):
+            add_job(s, jid, url=f"https://jobs{jid}.example.org/apply")
+        result = run_with(s, {521: Outcome(status="stuck", detail=Q_PRONOUNS), 522: Outcome(status="stuck", detail=Q_DOB),
+                              523: Outcome(status="captcha_failed", detail=CAPTCHA_FAILED), 524: Outcome(status="stuck", detail=ORDINARY)})
+        check("end to end: 3 of 4 listed, none sent -> DEGRADED and the counters agree",
+              result.needs_you_new == 3 and result.attempted == 4 and runner.health_verdict(result).label == "DEGRADED",
+              f"{result.needs_you_new} {result.attempted}")
+        result = run_with(s, {524: Outcome(status="stuck", detail=ORDINARY)})
+        check("the next run does not touch the listed ones (only the ordinary failure is retried): nothing newly listed, no needs-you health reason",
+              result.spawned == [524] and result.needs_you_new == 0
+              and not any("jobo needs" in r for r in runner.health_verdict(result).reasons),
+              f"{result.spawned} {result.needs_you_new}")
+    finally:
+        s.close()
+
+
+def test_skip_is_final():
+    print("\n[10] `jobo needs skip` is final: triage --force leaves it alone")
+    from module3 import runner as m3runner
+    from module3.schema import FitDecisionOutput
+
+    s = make_session()
+    try:
+        qst = needs_you.status_for(needs_you.need_for_outcome("stuck", Q_PRONOUNS), Q_PRONOUNS)
+        add_job(s, 701, last_status=qst)
+        add_job(s, 702, last_status="skipped: an old note from before it was wanted again", attempts=0)  # still wants an application
+        add_job(s, 703, last_status=f"stuck:{ORDINARY}")
+        for jid in (701, 702, 703):
+            s.get(JobModel, jid).module3_fit_score = 2
+        s.commit()
+        needs_you.skip(s, 701)
+        j = s.get(JobModel, 701)
+        check("skip stores skipped: and drops the job", j.module4_last_status.startswith("skipped:") and j.should_apply is False)
+        s.expire_all()
+        ids = [x.id for x in m3query.list_jobs_for_module3(s, force=True)]
+        check("triage --force does not list the skipped job; a still-eligible job with an old skipped: status is listed",
+              701 not in ids and {702, 703} <= set(ids), str(ids))
+        check("--force --job-id (a deliberate override) still lists it", [x.id for x in m3query.list_jobs_for_module3(s, force=True, job_id=701)] == [701])
+        check("non-forced triage never listed it (already scored)", 701 not in [x.id for x in m3query.list_jobs_for_module3(s)])
+
+        calls: list[str] = []
+
+        def fake_fit(**kw):
+            calls.append(kw.get("user_text", "")[:40])
+            return FitDecisionOutput(fit_score=5, reasoning="stub", highlighted_project_names=[])
+
+        with patch.object(m3runner.llm, "generate_structured", side_effect=fake_fit):
+            r = m3runner.run_module3(s, force=True, min_score=99)
+        s.expire_all()
+        check("stubbed model: the skipped job is not re-scored, the eligible old-skipped job is",
+              s.get(JobModel, 701).module3_fit_score == 2 and s.get(JobModel, 702).module3_fit_score == 5
+              and s.get(JobModel, 703).module3_fit_score == 5 and len(calls) == 2 and r.attempted == 2, f"{calls} {r.attempted}")
+        j701 = s.get(JobModel, 701)
+        m3persist.apply_phase1_fit(s, j701, fit_score=5, reasoning="x", highlighted_projects_json="[]", should_apply=True, dry_run=False)
+        s.expire_all()
+        check("even a verdict for it (force --job-id) cannot re-enable a skipped job", s.get(JobModel, 701).should_apply is False)
+        j702 = s.get(JobModel, 702)
+        j702.should_apply = True  # the re-score above ran with a failing score; wanted again
+        s.commit()
+        m3persist.apply_phase1_fit(s, j702, fit_score=5, reasoning="x", highlighted_projects_json="[]", should_apply=True, dry_run=False)
+        s.expire_all()
+        check("a row that still wants an application is scored as usual despite its old status", s.get(JobModel, 702).should_apply is True)
+        check("the photo-rule skip (GHO-60) is final too", blockers.PHOTO_SKIP_STATUS.startswith("skipped:"))
+    finally:
+        s.close()
+
+
+def test_detail_and_hints():
+    print("\n[11] `jobo needs` shows the agent's words; the reason hint survives store and read-back")
+    s = make_session()
+    try:
+        long_detail = "Fabrikam requires \"Preferred pronouns\", which is not in the candidate facts. " + "x" * 400
+        add_job(s, 801, last_status=needs_you.status_for(needs_you.need_for_outcome("stuck", long_detail), long_detail))
+        add_job(s, 802, last_status=needs_you.status_for(needs_you.need_for_outcome("stuck", BOT_WALL), BOT_WALL))
+        add_job(s, 803, last_status=needs_you.status_for(needs_you.need_for_outcome("stuck", SIGNIN_GOOGLE), SIGNIN_GOOGLE))
+        add_job(s, 804, last_status=sent_park.status_for("the model ran out of usage after a click on Submit"))
+        add_job(s, 805, last_status=captcha_walls.status_for("fabrikam.icims.com", GATE_WALL))
+        add_job(s, 806, last_status=f"stuck:{SIGNIN_PW}", attempts=1)
+        add_job(s, 807, last_status=address_wall.status_for(Q_POSTAL))
+        out = cli("needs").output
+        blocks = out.split("\n\n")
+        have = {int(b.split("job ")[1].split(":")[0]): b for b in blocks if b.startswith("[")}
+        check("every kind has a detail: line (the agent's own words)", all("    detail: " in have[i] for i in have) and len(have) == 7,
+              str({i: "detail:" in have[i] for i in have}))
+        line = next(ln for ln in have[801].splitlines() if ln.startswith("    detail:"))
+        check("a long detail is cut to about 200 characters", 150 < len(line) - len("    detail: ") <= 200 and line.endswith("…"), str(len(line)))
+        check("the agent's words are quoted (sent-check and gate park too)", "ran out of usage after a click" in have[804]
+              and "hCaptcha image challenge" in have[805])
+        n = needs_you.need_for_outcome("stuck", BOT_WALL)
+        check("bot-protection hint is in the reason", "(bot protection)" in n.reason)
+        back = needs_you.need_for_status(row(802)["status"])
+        check("... and survives store and read-back", back.reason == n.reason and back.why == "bot protection", back.reason)
+        check("... and shows in the list", "(bot protection)" in have[802], have[802])
+        g = needs_you.need_for_outcome("stuck", SIGNIN_GOOGLE)
+        gb = needs_you.need_for_status(row(803)["status"])
+        check("the Google Form hint survives the same way", "(a Google Form behind Google sign-in)" in g.reason and gb.reason == g.reason
+              and "(a Google Form behind Google sign-in)" in have[803], gb.reason)
+        check("the hint is encoded in the stored status itself, still one prefix", row(802)["status"].startswith("needs_you:captcha (bot protection) |"),
+              row(802)["status"][:60])
+        check("a hint cannot break the stored format", needs_you.need_for_status(
+            needs_you.status_for(needs_you._make("captcha", "d", why="a (b) | c"), "d")).kind == "captcha")
+        check("--json carries detail and why", all("detail" in d and "why" in d for d in json.loads(cli("needs", "--json").output)))
+    finally:
+        s.close()
+
+
+def test_answer_values():
+    print("\n[12] a saved address is allowed as a WHOLE answer or comma part; other values stay refused")
+    mv = made_up_values
+    base = FACTS.read_text()
+    s = make_session()
+    try:
+        add_job(s, 901, last_status=needs_you.status_for(needs_you.need_for_outcome("stuck", Q_POSTAL), Q_POSTAL))
+        r = cli("needs", "answer", "901", "12 Rose Street, Springfield 560001", "--label", "Address")
+        check("answer saved under --label Address", r.exit_code == 0 and "- Address: 12 Rose Street, Springfield 560001" in FACTS.read_text(), r.output)
+        facts = personal.candidate_facts() + "\n" + json.dumps(personal.candidate())
+        guard_spec = importlib.util.spec_from_file_location("jobo_needs_fact_guard2", REPO / "hermes_plugin" / "jobo-browser" / "fact_guard.py")
+        guard = importlib.util.module_from_spec(guard_spec)
+        guard_spec.loader.exec_module(guard)
+
+        def both(label, value):
+            """(made_up_values verdict, plugin guard blocked?) for one value."""
+            return (mv.refusal(label, value, facts),
+                    guard.check_tool_call("browser_type", {"ref": "e1", "text": value}, lambda r: f"textbox {label}") is not None)
+
+        for label, value, ok in [
+            ("Address Line 1", "12 Rose Street", True), ("Street address", "12 rose   street", True),
+            ("Address", "12 Rose Street, Springfield 560001", True),
+            ("City / Postal Code", "Springfield 560001", True), ("Postal Code", "560001", True), ("Pin Code", "560001", True),
+            ("Postal Code", "560002", False), ("Pin Code", "560", False), ("Postal Code", "5600", False),
+            ("Address Line 1", "99 Rose Street", False), ("Address Line 1", "98765 Elm Road", False),
+            ("Postal Code", "1", False), ("Zip", "Rose", False), ("Address Line 1", "Rose Street", True),
+        ]:
+            got = both(label, value)
+            check(f"{label!r} <- {value!r}: {'allowed' if ok else 'refused'} by both guards", (got[0] == "") == ok and (not got[1]) == ok, str(got))
+        check("a different postal code is refused with the postal reason", mv.refusal("Postal Code", "560002", facts) == "postal")
+        check("fragments under 4 characters never match an answer", not mv.entered_from_answers("1", facts) and not mv.entered_from_answers("560", facts, postal=True))
+        check("a code in an answer is NOT accepted as a substring (shape rule is last-words only)",
+              not mv.entered_from_answers("56000", facts, postal=True) and not mv.entered_from_answers("rose", facts))
+        check("the postal-code shortcut applies to postal fields only (address fields need a whole part)",
+              not mv.entered_from_answers("560001", facts) and mv.entered_from_answers("560001", facts, postal=True))
+        check("given_answers reads the header the CLI writes", personal.ANSWERS_HEADER.startswith(mv.ANSWERS_HEADER_PREFIX)
+              and mv.given_answers(facts) == ["12 Rose Street, Springfield 560001"], str(mv.given_answers(facts)))
+        personal.save_answer("Notes", "line one, part a\nline two")
+        facts2 = personal.candidate_facts()
+        check("a multi-line answer: each line / comma part is a whole part, a line cut in the middle is not",
+              mv.entered_from_answers("line two", facts2) and mv.entered_from_answers("part a", facts2)
+              and not mv.entered_from_answers("line one, part", facts2), str(mv.given_answers(facts2)))
+        FACTS.write_text(base)
+        check("without the block the old rule holds (a bare address is refused)", mv.refusal("Postal Code", "560001", personal.candidate_facts()) == "postal")
+    finally:
+        FACTS.write_text(base)
+        s.close()
+
+
+def test_cloudflare_outage():
+    print("\n[13] a Cloudflare outage page is neither listed nor dropped: an ordinary charged retry")
+    for d in CF_OUTAGES:
+        check(f"not listed, not dropped: {d[:50]}", needs_you.need_for_outcome("stuck", d) is None
+              and blockers.permanent_reason("stuck", d) is None)
+    check("... also under captcha_failed / captcha_wall",
+          needs_you.need_for_outcome("captcha_failed", CF_OUTAGES[0]) is None and blockers.permanent_reason("captcha_failed", CF_OUTAGES[0]) is None
+          and needs_you.need_for_outcome("captcha_wall", CF_OUTAGES[1]) is None)
+    for d in CF_REAL:
+        n = needs_you.need_for_outcome("stuck", d)
+        check(f"a real bot check is still listed: {d[:50]}", n is not None and n.kind == "captcha" and blockers.permanent_reason("stuck", d) is None)
+    s = make_session()
+    try:
+        add_job(s, 951, url="https://jobs951.example.org/apply")
+        add_job(s, 952, url="https://jobs952.example.org/apply")
+        result = run_with(s, {951: Outcome(status="stuck", detail=CF_OUTAGES[0]), 952: Outcome(status="stuck", detail=BOT_WALL)})
+        check("runner: the outage is charged once and retried later (not listed, not dropped)",
+              row(951)["attempts"] == 1 and row(951)["should_apply"] is True and not needs_you.is_listed(row(951)["status"]), str(row(951)))
+        check("runner: the genuine bot wall next to it is listed, uncharged", row(952)["attempts"] == 0 and needs_you.is_listed(row(952)["status"]))
+    finally:
+        s.close()
+
+
+def test_named_and_requeue():
+    print("\n[14] named ids reach listed jobs; an answered job that hits the question again")
+    s = make_session()
+    try:
+        qst = needs_you.status_for(needs_you.need_for_outcome("stuck", Q_PRONOUNS), Q_PRONOUNS)
+        for jid in (601, 602, 603):
+            add_job(s, jid, last_status=qst)
+        check("query: --job-ids names reach listed jobs", {j.id for j in query.list_jobs_to_apply(s, job_ids=[601, 602])} == {601, 602})
+        check("query: without names they stay out", not ({601, 602, 603} & {j.id for j in query.list_jobs_to_apply(s)}))
+        check("query: a named list restricts the result", {j.id for j in query.list_jobs_to_apply(s, job_ids=[603])} == {603})
+        # a parallel worker whose run was told 601 by name
+        q = apply_queue.ApplyQueue("needs-named", path=TMP / "named_queue.sqlite")
+        q.create_run([(601, "Co601"), (602, "Co602")])
+        q.register_worker("li", parallel.ROLE_LINKEDIN, None, None)
+        w = parallel.Worker("li", parallel.ROLE_LINKEDIN, q, form_workers=0, poll_sec=0.02, named_ids=frozenset({601}))
+        ok = Outcome(status="submitted", detail="confirmation page")
+        result = run_with(s, {601: ok}, worker=w)
+        check("parallel worker: the NAMED listed job reaches the agent, the unnamed listed one in the same queue is held, uncharged",
+              result.spawned == [601] and row(601)["applied"] is True and needs_you.is_listed(row(602)["status"])
+              and row(602)["attempts"] == 0 and result.needs_you == 1, f"{result.spawned} {result.needs_you} {row(602)}")
+        env = {"JOBO_APPLY_RUN_ID": "r1", "JOBO_APPLY_WORKER": "li", "JOBO_APPLY_ROLE": parallel.ROLE_LINKEDIN}
+        with patch.dict(os.environ, {**env, "JOBO_APPLY_NAMED_IDS": "601,603"}), patch.object(parallel.apply_queue, "ApplyQueue", lambda run_id: object()):
+            check("the worker process reads the ids the coordinator exports", parallel.Worker.from_env().named_ids == frozenset({601, 603}))
+        seen: dict = {}
+
+        class _Stop(Exception):
+            pass
+
+        def spy_list(session, **kw):
+            seen.update(kw)
+            raise _Stop
+
+        with patch.object(parallel.query, "list_jobs_to_apply", side_effect=spy_list), \
+             patch.object(runner, "hermes_preflight", return_value=True):
+            try:
+                parallel.run_parallel(s, form_workers=2, job_ids=[601, 602], budget_check=lambda: budget_guard.decide(None, 1.0))
+            except _Stop:
+                pass
+        check("run_parallel --job-ids hands the NAMED ids to the queue query (so a listed job is not filtered out first)",
+              seen.get("job_ids") == [601, 602], str(seen))
+        src = (REPO / "module4" / "parallel.py").read_text()
+        check("the coordinator exports --job-id and --job-ids to its workers", 'JOBO_APPLY_NAMED_IDS=",".join(' in src and "job_ids or []" in src)
+
+        print("  -- answered, the same question again")
+        s.query(JobModel).delete()
+        s.commit()
+        add_job(s, 611, url="https://jobs611.example.org/apply", last_status=qst)
+        r = cli("needs", "answer", "611", "she/her")
+        check("answered: queued once more", r.exit_code == 0 and needs_you.is_answered(row(611)["status"]) and row(611)["attempts"] == 0)
+        result = run_with(s, {611: Outcome(status="stuck", detail=Q_PRONOUNS)})
+        check("the agent hits the same question: listed again, uncharged", result.spawned == [611] and needs_you.is_listed(row(611)["status"])
+              and row(611)["attempts"] == 0 and row(611)["should_apply"] is True and result.needs_you == 1, str(row(611)))
+        result = run_with(s, {})
+        check("the next run does NOT run it again (not queued, still uncharged)", result.spawned == [] and result.attempted == 0
+              and needs_you.is_listed(row(611)["status"]) and row(611)["attempts"] == 0)
+    finally:
+        s.close()
+
+
+def test_prompts_wording():
+    print("\n[15] both agent prompts say how to report a question the facts cannot answer")
+    import re as _re
+
+    def flat(t):
+        return _re.sub(r"\s+", " ", t)
+
+    for name, text in (("prompts.py (Hermes)", prompts.SYSTEM_PROMPT), ("prompts_tools.py (OpenCode)", prompts_tools.system_prompt())):
+        f = flat(text)
+        check(f"{name}: a required question the facts cannot answer is left empty and reported with its exact text",
+              'requires "<the exact question text>", which is not in the candidate facts' in f, "")
+        check(f"{name}: never guess, never an option that is not true", "never pick an option that is not true" in f.lower())
+        check(f"{name}: the 'Answers you gave jobo' lines are the person's own answers", "Answers you gave jobo" in f)
+        check(f"{name}: the old address/postal wording is still there", "no postal/PIN/ZIP code" in f)
+    check("what the prompt tells the agent to write is what the list reads back as a question",
+          needs_you.need_for_outcome("stuck", 'Acme Greenhouse requires "Preferred pronouns", which is not in the candidate facts').question == "Preferred pronouns")
+
+
+def test_save_answer_file():
+    print("\n[16] save_answer: private temp file, unique name, live file's mode")
+    base = FACTS.read_text()
+    seen: list[tuple[str, int]] = []
+    real_replace = os.replace
+
+    def spy(src, dst):
+        seen.append((str(src), stat.S_IMODE(os.stat(src).st_mode)))
+        return real_replace(src, dst)
+
+    try:
+        FACTS.chmod(0o644)
+        with patch.object(os, "replace", spy):
+            personal.save_answer("Mode check", "x1")
+        check("the temp file was created 0600 (before it took the live file's mode: 0644 here, so chmod ran after)",
+              len(seen) == 1 and seen[0][1] == 0o644 and stat.S_IMODE(FACTS.stat().st_mode) == 0o644, str(seen))
+        seen.clear()
+        FACTS.chmod(0o640)
+        modes: list[int] = []
+        real_chmod = os.chmod
+
+        def chmod_spy(path, mode, *a, **k):
+            modes.append(stat.S_IMODE(os.stat(path).st_mode))  # the mode it had BEFORE the chmod
+            return real_chmod(path, mode, *a, **k)
+
+        with patch.object(os, "chmod", chmod_spy):
+            personal.save_answer("Mode check", "x2")
+        check("before the chmod the temp file is owner-only (0600): never readable by others, not even briefly",
+              modes and modes[0] == 0o600 and stat.S_IMODE(FACTS.stat().st_mode) == 0o640, str(modes))
+        names = set()
+        orig_mkstemp = tempfile.mkstemp
+
+        def mk(*a, **k):
+            fd, name = orig_mkstemp(*a, **k)
+            names.add(name)
+            return fd, name
+
+        with patch.object(tempfile, "mkstemp", mk):
+            personal.save_answer("Mode check", "x3")
+            personal.save_answer("Mode check 2", "x4")
+        check("each write uses its own unique temp name next to the file, and none is left behind",
+              len(names) == 2 and all(Path(n).parent == PERSONAL for n in names) and not [p for p in PERSONAL.iterdir() if p.name.endswith(".tmp")],
+              str(names))
+        stale = PERSONAL / f".{FACTS.name}.tmp"
+        stale.write_text("stale from an old crash")
+        personal.save_answer("Mode check", "x5")
+        check("a leftover fixed-name temp file from the old code is neither used nor clobbered", stale.read_text() == "stale from an old crash")
+        stale.unlink()
+        # a failure while writing leaves the facts untouched and no temp file
+        before = FACTS.read_text()
+        with patch.object(os, "replace", side_effect=OSError("disk full")):
+            try:
+                personal.save_answer("Boom", "x")
+                failed = False
+            except OSError:
+                failed = True
+        check("a failed replace leaves the facts as they were and removes its temp file",
+              failed and FACTS.read_text() == before and not [p for p in PERSONAL.iterdir() if p.name.endswith(".tmp")])
+    finally:
+        FACTS.write_text(base)
+        FACTS.chmod(0o644)
+
+
 def main() -> int:
     """Entrypoint. The isolated regression runner imports this module and calls main()."""
     print("the needs-you list")
-    for t in (test_classification, test_queue_and_plan, test_runner_fresh, test_runner_stored, test_answers, test_cli, test_check, test_misc):
+    for t in (test_classification, test_queue_and_plan, test_runner_fresh, test_runner_stored, test_answers, test_cli,
+              test_check, test_misc,
+              test_run_wide_and_breaker, test_health, test_skip_is_final, test_detail_and_hints, test_answer_values,
+              test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file):
         t()
     total = PASS + FAIL
     print(f"\n{PASS}/{total} passed, {FAIL} failed")

@@ -333,10 +333,9 @@ def run_parallel(
         return result
 
     jobs = query.list_jobs_to_apply(session, limit=None if job_ids else limit, force=force, job_id=job_id,
-                                    retire_blocked=not (dry_run or canary_only))
+                                    job_ids=job_ids, retire_blocked=not (dry_run or canary_only))
     if job_ids:
-        wanted = set(job_ids)
-        jobs = [j for j in jobs if j.id in wanted][: limit or None]
+        jobs = jobs[: limit or None]
     cap = constants.max_jobs_per_run()
     if cap and not limit:
         jobs = jobs[:cap]

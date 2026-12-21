@@ -276,6 +276,20 @@ def _unreachable_hosts(detail: str) -> set[str]:
 
 _NO_WEB_FORM = re.compile(r"mailto:|no web (?:application )?form|apply by email only", re.I)
 _BOT_WALL = re.compile(r"cloudflare|bot[- ]protection|bot[- ]fingerprint", re.I)
+# Cloudflare also shows its own outage pages (522, 524, "try again later"). That is the site being
+# down for a while, not a check the agent cannot pass: an ordinary charged retry, neither listed for
+# the user nor dropped.
+_TRANSIENT_SITE_ERROR = re.compile(
+    r"\b(?:5\d\d|429)\b|time[sd]?[- ]?out|try again later|temporar(?:y|ily)|service unavailable|bad gateway|"
+    r"server error|rate[- ]limit|too many requests",
+    re.I,
+)
+
+
+def bot_wall(detail: str | None) -> bool:
+    """A bot-protection wall (Cloudflare, bot fingerprinting) the agent cannot pass, not an outage."""
+    d = detail or ""
+    return bool(_BOT_WALL.search(d)) and not _TRANSIENT_SITE_ERROR.search(d)
 
 
 def permanent_reason(status: str | None, detail: str | None) -> str | None:
@@ -300,6 +314,8 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
         return None
     if st == "captcha_failed" and _is_easy_apply_invisible_recaptcha(d):
         return None
+    if st in ("captcha_failed", "captcha_wall") and _BOT_WALL.search(d) and _TRANSIENT_SITE_ERROR.search(d):
+        return None  # Cloudflare's own outage page: temporary, an ordinary retry
     if st == "captcha_wall" and captcha_walls.gate_host_in_text(d):
         return None  # parked, not dropped: see module4/captcha_walls.py
     if st in _PERMANENT_STATUSES:
@@ -330,7 +346,7 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
         return "verification code is never delivered"
     if _NO_WEB_FORM.search(d) and not _email_apply_on():
         return "no web application form"
-    if _BOT_WALL.search(d):
+    if bot_wall(d):
         return "site blocks automated browsers"
     return None
 

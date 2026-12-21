@@ -846,6 +846,8 @@ def _needs_text(rows) -> str:
     for job, need in rows:
         lines.append(f"[{need.kind}] job {job.id}: {job.company_name or '?'} - {job.job_title or '?'}")
         lines.append(f"    why:    {need.reason}")
+        if need.detail:
+            lines.append(f"    detail: {need.detail if len(need.detail) <= 200 else need.detail[:199] + '…'}")
         lines.append(f"    needed: {need.needed}")
         if need.link:
             lines.append(f"    link:   {need.link}")

@@ -246,13 +246,14 @@ fi
 
 # Stage 1d: jobs waiting for you (module4/needs_you.py, `jobo needs check`). One
 # HTTP GET per listed LinkedIn posting, no model and no browser, and no message
-# of any kind: a posting that has closed leaves the list on its own. Its result
+# of any kind: a LinkedIn posting that has closed leaves the list on its own (at most 25
+# per run, paced; other sites' jobs leave through `jobo needs skip|applied`). Its result
 # never marks the run failed. JOBO_NEEDS_CHECK_ENABLED=0 turns the stage off.
 if [ "${JOBO_NEEDS_CHECK_ENABLED:-1}" = "0" ]; then
   log "=== needs-check disabled (JOBO_NEEDS_CHECK_ENABLED=0) ==="
   STAGE_VERDICTS+=("needs_check:DISABLED")
 else
-  run_stage "needs_check" needs check || true
+  run_stage "needs_check" needs check --limit 25 || true
 fi
 
 # Stage 2: enrich un-enriched rows only (module2_attempted flag gates it).

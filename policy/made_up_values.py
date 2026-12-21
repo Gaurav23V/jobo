@@ -43,6 +43,62 @@ _SENIORITY = re.compile(
 )
 
 
+# The block `jobo needs answer` writes into candidate_facts.md (policy/personal.py ANSWERS_HEADER starts
+# with this). Only the person's own answers live there.
+ANSWERS_HEADER_PREFIX = "Answers you gave jobo"
+MIN_ANSWER_VALUE = 4  # a value shorter than this never matches an answer ("1", "560")
+# A postal code as a whole token: 4-10 digits, or a UK/Canada style alphanumeric one.
+_POSTAL_SHAPE = re.compile(r"^(?:\d{4,10}|[a-z]\d[a-z] ?\d[a-z]\d|[a-z]{1,2}\d[a-z\d]? ?\d[a-z]{2})$")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().lower()).strip(" .,;:")
+
+
+def given_answers(facts: str) -> list[str]:
+    """The answers (one string per entry, continuation lines joined with a newline) in the
+    "Answers you gave jobo" block: '- <label>: <answer>' lines under that header."""
+    out: list[str] = []
+    in_block = False
+    for line in str(facts or "").splitlines():
+        if line.strip().startswith(ANSWERS_HEADER_PREFIX):
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if line.startswith("- "):
+            out.append(line[2:].partition(":")[2].strip())
+        elif line.startswith("  ") and out:
+            out[-1] = f"{out[-1]}\n{line.strip()}".strip()
+        else:
+            in_block = False
+    return [a for a in out if a]
+
+
+def entered_from_answers(value: str, facts: str, *, postal: bool = False) -> bool:
+    """True when the WHOLE entered value is something the person gave in an answer.
+
+    The rule (case and spacing ignored, at least MIN_ANSWER_VALUE characters):
+      * the value equals a whole answer, or
+      * the value equals one whole comma-separated part of an answer
+        ("12 Rose Street, Springfield 560001" gives "12 Rose Street" and "Springfield 560001"), or
+      * for a POSTAL field only: the value is a postal code (4-10 digits, or a UK/Canada style one)
+        and is the last word(s) of such a part ("560001" from "Springfield 560001").
+    Never a substring: "560", "Rose" and "560002" do not match. A different code is refused.
+    """
+    v = _norm(value)
+    if len(v) < MIN_ANSWER_VALUE:
+        return False
+    for answer in given_answers(facts):
+        parts = [_norm(answer)] + [_norm(p) for p in re.split(r"[,\n]", answer)]
+        if v in {p for p in parts if len(p) >= MIN_ANSWER_VALUE}:
+            return True
+        if postal and _POSTAL_SHAPE.match(v):
+            if any(p.endswith(" " + v) for p in parts if p):
+                return True
+    return False
+
+
 def _known(facts: str) -> str:
     return _URL.sub(" ", str(facts or "")).lower()
 
@@ -61,6 +117,9 @@ def refusal(label: str, value: str, facts: str) -> str:
     the facts give (the facts must name a postal code and contain this value).
     "address": an address/street field and `value` carries a number (house,
     street or postal number) that is not in the facts.
+    A value the person typed themselves is allowed: `jobo needs answer` saves it under the
+    "Answers you gave jobo" header, and the WHOLE value matching a whole answer or a whole
+    comma-separated part of one (entered_from_answers) passes in a postal or address field.
     "title": a current title/designation field and `value` claims a seniority
     word (Senior, Lead, Manager, ...) the facts do not give.
     """
@@ -72,9 +131,11 @@ def refusal(label: str, value: str, facts: str) -> str:
     if POSTAL_LABEL.search(label):
         if _POSTAL_FACT.search(known) and _in_facts(value, known):
             return ""
+        if entered_from_answers(value, facts, postal=True):
+            return ""
         return "postal"
     if ADDRESS_LABEL.search(label) and not _NOT_STREET.search(label):
-        if any(not _in_facts(n, known) for n in re.findall(r"\d+", value)):
+        if any(not _in_facts(n, known) for n in re.findall(r"\d+", value)) and not entered_from_answers(value, facts):
             return "address"
     if TITLE_LABEL.search(label):
         if any(not _in_facts(w, known) for w in _SENIORITY.findall(value)):

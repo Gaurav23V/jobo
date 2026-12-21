@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -188,10 +189,21 @@ def save_answer(label: str, answer: str) -> Path:
                 break
         else:
             lines[end:end] = entry
-    tmp = target.with_name(f".{target.name}.tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(tmp, mode)
-    os.replace(tmp, target)
+    # The facts are private: the temp file is born 0600 (mkstemp opens it O_CREAT|O_EXCL, mode 0600,
+    # under a unique name) and only then takes the live file's mode, so it is never readable by others
+    # even for a moment and two writers never share a temp name.
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return target
 
 

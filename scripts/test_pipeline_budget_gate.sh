@@ -68,6 +68,7 @@ if [ "$1" = "budget-gate" ]; then
   exec "$STUB_PY" -B "$STUB_DIR/gate_stub.py" "$@"
 fi
 echo "$1 override=${JOBO_BUDGET_OVERRIDE:-}" >> "$STAGES_FILE"
+echo "$*" >> "$STAGES_FILE.argv"
 # FAKE_STAGE_OUT_<command> is printed (e.g. a Gmail auth error); a command in
 # FAKE_FAIL_STAGES (space separated) exits 1; FAKE_STAGE_RC_<command> exits
 # with that status (77 = Claude can't authenticate, GHO-77).
@@ -88,7 +89,7 @@ check() {
 # run_pipeline <FAKE_UTILS> [extra env assignments...] -- [script args...]
 run_pipeline() {
   local utils="$1"; shift
-  rm -rf "$TMP/repo/data" "$TMP/stages" "$TMP/counter"
+  rm -rf "$TMP/repo/data" "$TMP/stages" "$TMP/stages.argv" "$TMP/counter"
   : > "$TMP/stages"
   local envs=() args=()
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
@@ -234,6 +235,11 @@ run_pipeline "0.10" JOBO_REPLIES_ENABLED=0
 check "$([ "$(stages)" = "collector collect-jobfound needs enrich prefilter triage apply" ] && echo yes || echo no)" "replies did not run (ran: '$(stages)')"
 check "$([ "$RC" -eq 0 ] && [ "$(verdict 'v["overall"]')" = OK ] && echo yes || echo no)" "exit 0, overall OK (rc=$RC)"
 check "$([ "$(verdict '[s["verdict"] for s in v["stages"] if s["stage"]=="replies"][0]')" = DISABLED ] && echo yes || echo no)" "replies verdict DISABLED"
+
+echo
+echo "12c2. the needs-check stage is capped: needs check --limit 25"
+run_pipeline "0.10"
+check "$(grep -qx 'needs check --limit 25' "$TMP/stages.argv" && echo yes || echo no)" "needs check ran with --limit 25 (args: '$(grep '^needs' "$TMP/stages.argv" | tr '\n' ';')')"
 
 echo
 echo "12d. needs-check stage fails -> the run goes on, exit and overall verdict untouched, its own verdict says FAILED"

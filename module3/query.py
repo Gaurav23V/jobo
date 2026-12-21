@@ -33,12 +33,20 @@ def list_jobs_for_module3(
     with `job_id`: re-scoring one prefiltered row is an explicit override,
     and its triage verdict then clears the prefilter drop (module3/persist.py).
     A plain `--force` or `--queued` never re-scores them.
+
+    A plain `--force` also leaves alone jobs skipped for good (module4_last_status starting
+    "skipped:" with should_apply false: `jobo needs skip`, the photo rule).
     """
     q = session.query(JobModel).filter(JobModel.module2_enriched_at.isnot(None))
     if job_id is not None:
         q = q.filter(JobModel.id == job_id)
     if not (force and job_id is not None):
         q = q.filter(JobModel.prefilter_reason.is_(None))
+    if force and job_id is None:
+        # `jobo needs skip` and G's photo rule are final: a plain --force leaves a skipped job alone
+        # (module3/persist.py keeps it skipped even for --force --job-id). A skipped: status on a row
+        # that still wants an application (should_apply=1) is not final and is re-scored as usual.
+        q = q.filter(~(JobModel.module4_last_status.like("skipped:%") & JobModel.should_apply.isnot(True)))
     if queued:
         # Only the live apply queue (same filter module4 uses): should_apply,
         # not applied, not a dead listing. The runner re-runs both phases for

@@ -320,6 +320,9 @@ class Module4Result:
     # parks above (address, hCaptcha gate, Google, sent) are on the list too and keep
     # their own counters.
     needs_you: int = 0
+    # Of those, the jobs an agent ran on THIS run and ended on a wall only a person can clear
+    # (the held ones never reach an agent). health_verdict reads it.
+    needs_you_new: int = 0
     # Mailto-only postings (module4/email_apply.py): applications sent by
     # email (also counted in `submitted`), and drafts parked for the
     # candidate to read first (no attempt charged).
@@ -409,6 +412,13 @@ def health_verdict(result: "Module4Result") -> HealthVerdict:
                 f"({ratio:.0%}) - check the failure details above, not just "
                 f"that the stage 'completed'"
             )
+    # A run that tried jobs, sent none, and ended most of them on the needs-you list is not
+    # healthy even though listing charges nothing and counts no failure: it must not read as OK.
+    if result.submitted == 0 and result.attempted and result.needs_you_new / result.attempted >= UNHEALTHY_FAILURE_RATIO:
+        reasons.append(
+            f"{result.needs_you_new}/{result.attempted} jobs tried ended on the needs-you list and nothing "
+            f"was submitted - see `jobo needs`; nothing was charged"
+        )
     if result.infra_failures:
         reasons.append(
             f"{result.infra_failures} infrastructure failure(s) - our browser "
@@ -1632,9 +1642,14 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         elif (need := needs_you.need_for_outcome(outcome.status, outcome.detail, job.job_url)) is not None:
             # A wall only a person can clear (module4/needs_you.py): a question the candidate facts
             # cannot answer, a captcha / bot check, a sign-in jobo cannot do. Listed for `jobo needs`,
-            # charged nothing, not a circuit-breaker failure, never retried until a person clears it.
+            # charged nothing, never retried until a person clears it. A captcha / bot wall is still a
+            # host-level failure: the breaker counts it (so other jobs on that host stop at once), a
+            # question or a sign-in is about this job only and is not counted.
+            if need.kind == needs_you.CAPTCHA:
+                circuit_breaker.record_failure(job.job_url, jid, outcome.detail)
             persist.mark_status(session, job, needs_you.status_for(need, outcome.detail), dry_run=dry_run)
             result.needs_you += 1
+            result.needs_you_new += 1
             result.details.append(f"job_id={jid}: NEEDS YOU, {need.reason}")
             logger.info("[%s] Needs you (%s), no attempt charged: %s", jid, need.kind, need.reason)
         else:

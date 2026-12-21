@@ -419,12 +419,40 @@ on real forms; it only skips writing the result to the database. Use
 `--canary-only` when you want to test the apply setup without applying, and
 `--plan` to see where each job would go.
 
+### Jobs that need you (`jobo needs`)
+
+Some jobs jobo cannot finish without you: a required question it has no true answer to
+(street address, postal code, date of birth, an ID number, an essay about something your facts
+do not cover), a captcha or bot wall, a sign-in it cannot do, or an application that may already
+have gone out. `jobo needs` lists them, each with a plain reason, the agent's own words
+(`detail:`), what is needed, a link and the commands that clear it. `jobo status` shows the same
+list (it is `module4/needs_you.py`, one definition) and counts cool-downs and email drafts apart
+as "waiting", not as needs.
+
+A listed job is never queued, never retried and never charged an attempt until you clear it.
+jobo sends no message about it; look when you want. `jobo apply --job-id N` or `--force` still
+run the agent on a listed job, on purpose.
+
+- `jobo needs answer JOB "TEXT" [--label L]` saves a question's answer to your private
+  `candidate_facts.md` (under "Answers you gave jobo"), so the agent and the code guards reuse it
+  on every later form, and queues the job once more. If the same question comes up again the job
+  is listed again, uncharged. A postal or street value typed on a form is only accepted when it
+  is a whole answer, or a whole comma-separated part of an answer, you gave (at least 4
+  characters).
+- `jobo needs skip JOB` drops it for good (`jobo triage --force` leaves it alone).
+- `jobo needs applied JOB [--on DATE]` records that you applied yourself.
+- `jobo needs check [--limit N]` closes listed jobs whose **LinkedIn** posting has gone (one
+  paced request each, no browser, no model). Postings on other sites cannot be checked; those
+  leave the list through `skip` or `applied`.
+
 ### The daily pipeline
 
 `scripts/daily_pipeline.sh` runs the stages in order: budget check,
 `collector --hours 168`, `collect-jobfound` (`JOBO_JOBFOUND_ENABLED=0` turns it
 off; a failure there does not stop the run), `replies` (`JOBO_REPLIES_ENABLED=0`
-turns it off), `enrich`, `prefilter`, budget
+turns it off), `needs check --limit 25` (`JOBO_NEEDS_CHECK_ENABLED=0` turns it off; it closes
+listed jobs whose LinkedIn posting is gone, sends nothing, and a failure never fails the run),
+`enrich`, `prefilter`, budget
 check, `triage`, `apply
 --form-workers 3` (`JOBO_APPLY_FORM_WORKERS`). It writes a log per run to
 `data/logs/run_<YYYYMMDD_HHMM>.log` and one JSON verdict line per run to
@@ -541,6 +569,7 @@ the wizard sets. The main keys:
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where tailored resumes and cover letters go |
 | `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
+| `JOBO_NEEDS_CHECK_ENABLED` | `1` | `0` turns off the `needs check` stage of `daily_pipeline.sh` |
 | `JOBO_RUN_HOURS`, `JOBO_STATUS_STUCK_MINUTES` | from crontab, else `10,22`; `240` | `jobo status`: the scheduled run times used for the missed-run check (`off` or `none` turns the check off; an unusable value skips it rather than guessing), and the silence after which an unfinished run counts as stuck |
 | `JOBO_APPLY_MAX_JOBS` | `0` (no cap) | applications per run |
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
