@@ -1741,7 +1741,7 @@ FIELD_MOVED_NOTE = "the form changed and this field moved to #"
 # `NEED_FIELD: #3` can be validated against the list the agent actually saw.
 _LAST_LISTING: dict[str, list[str]] = {}
 # (kind, label) per listed control, so the driver can tell a password field
-# from the number the agent uses (agent_driver._enforce_account_password).
+# from the number the agent uses (the model no longer types account passwords: fill_password).
 _LAST_KINDS: dict[str, list[tuple[str, str]]] = {}
 # Numbers of the listed controls that take digits only.
 _LAST_NUMERIC: dict[str, set[int]] = {}

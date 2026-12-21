@@ -2,7 +2,7 @@
 
 Interactive by default. Safe to re-run: every question shows the current value
 as its default (from ``personal/setup_answers.json``, which each run saves
-without the password), and no existing file is replaced without a yes.
+as plain answers only), and no existing file is replaced without a yes.
 
     ./setup.sh                                   interactive
     ./setup.sh --non-interactive --answers FILE  no prompts (JSON, see
@@ -41,7 +41,17 @@ TEMPLATE_DIR = personal.EXAMPLE_DIR
 SAVED_ANSWERS = "setup_answers.json"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # .env.example: small model is enough
 CRON_TIMES = ("0 10", "0 22")
-SECRET_KEYS = ("account_password",)
+# Old answers files may still carry these. Job-site passwords live only in Bitwarden now;
+# the keys are ignored (with a note) and never saved.
+SECRET_KEYS = ("account_password", "account_password_env")
+BITWARDEN_NOTE = """\
+    Job-site passwords live only in Bitwarden: jobo fetches and types them itself,
+    and the apply agent never sees one. Nothing is asked or stored here.
+    One-time setup: install the Bitwarden CLI (bw), `bw login`, unlock it
+    (`bw unlock --raw > ~/.config/jobo/bw_session`, chmod 600), and create a login
+    item named "jobo job-site password". README: 'Job-site passwords (Bitwarden)'.
+    Old passwords in personal/secrets.json: `jobo passwords import` moves them."""
+
 
 GMAIL_STEPS = """\
 Gmail access uses your OWN Google Cloud OAuth client (nothing is shared):
@@ -537,34 +547,21 @@ class Wizard:
         else:
             self.note("resume.pdf", "TODO", "install latexmk and re-run, or put resume.pdf in personal/")
 
-    def step_password(self) -> None:
-        self.out("\n== Job-site account password ==")
-        self.out("    jobo uses ONE password for every job-site account it creates or resets.")
+    def step_bitwarden(self) -> None:
+        self.out("\n== Job-site passwords (Bitwarden) ==")
+        self.out(BITWARDEN_NOTE)
+        ignored = [k for k in SECRET_KEYS if self.answers.get(k)]
+        if ignored:
+            self.note("answers file", "IGNORED",
+                      "account_password* is no longer used (passwords live only in Bitwarden)")
         path = self.pdir / personal.SECRETS_FILE
-        existing = ""
-        if path.is_file():
-            try:
-                existing = json.loads(path.read_text()).get("account_password", "")
-            except ValueError:
-                existing = ""
-        password = ""
-        if self.interactive:
-            if existing and self.confirm("A password is already saved. Keep it?", True):
-                self.note("password", "KEPT", "personal/secrets.json")
-                return
-            while True:
-                password = self.getpass("Password (hidden): ")
-                if password and password == self.getpass("Again: "):
-                    break
-                self.out("    Empty or did not match; try again.")
-        else:
-            env_name = self.answers.get("account_password_env") or ""
-            password = os.environ.get(env_name, "") if env_name else str(self.answers.get("account_password") or "")
-        if not password:
-            self.note("password", "KEPT" if existing else "TODO",
-                      "personal/secrets.json" if existing else "no password given")
-            return
-        self.write("password", path, json.dumps({"account_password": password}, indent=2) + "\n", private=True)
+        if not path.is_file():
+            # Kept (empty) so the personal config stays complete; holds no job-site password.
+            self.write("secrets.json", path, "{}\n", private=True)
+        personal.reload()
+        if personal.has_legacy_passwords():
+            self.note("old passwords", "TODO",
+                      "old passwords in personal/secrets.json are ignored; run `jobo passwords import`")
 
     def step_gmail(self) -> None:
         self.out("\n== Gmail ==")
@@ -674,7 +671,7 @@ class Wizard:
 
     def run_all(self) -> int:
         for step in (self.step_env, self.step_tools, self.step_person, self.step_resume,
-                     self.step_password, self.step_gmail, self.step_browser, self.step_cron,
+                     self.step_bitwarden, self.step_gmail, self.step_browser, self.step_cron,
                      self.step_data_repo):
             step()
         self.save_answers()

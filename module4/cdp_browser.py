@@ -146,6 +146,7 @@ _STRUCTURE_ROLES = {
 _SKIP_ROLES = {"none", "presentation", "InlineTextBox", "LineBreak", "RootWebArea", "WebArea",
                "ListMarker", "generic", "Section"}
 _TEXT_ROLES = {"StaticText", "paragraph", "LabelText", "text"}
+_MASK_CHARS = set("\u2022\u25cf")  # what a password box's AX value is drawn with
 _FLAG_PROPS = ("checked", "disabled", "required", "invalid", "expanded", "selected", "readonly")
 _HOLDS_TEXT = {"button", "link", "heading", "option", "tab", "menuitem", "checkbox", "radio",
                "LabelText", "label", "cell", "listitem"}
@@ -213,7 +214,10 @@ def render_ax_tree(nodes: list[dict], first_ref: int, *, full: bool = False) -> 
                     href = _prop(node, "url")
                     if href and (full or str(href).lower().startswith("mailto:")):
                         line += f" [url={_clean(href, 200)}]"
-                protected = _prop(node, "protected") in (True, "true")  # a password box
+                # A password box. Chrome does not always set `protected`; it shows the value as a run
+                # of bullets, whose COUNT is the password's length: never print that either.
+                protected = _prop(node, "protected") in (True, "true") or (
+                    isinstance(value, str) and value != "" and set(value) <= _MASK_CHARS)
                 if (value not in (None, "") and not protected
                         and role in ("textbox", "searchbox", "combobox", "spinbutton", "slider")):
                     line += f": {_clean(value, 120)}"
@@ -288,6 +292,18 @@ _FOCUS_SELECT_JS = """function() {
   try { this.select(); } catch (e) { try { this.value = ''; } catch (e2) {} }
 }"""
 _READ_JS = "function() { return this.value !== undefined ? String(this.value) : String(this.innerText || ''); }"
+# fill_password: what the element IS right now, and the host of the document it lives in
+# (a same-process iframe's own host, not the top page's).
+_PASSWORD_INFO_JS = """function() {
+  const tag = this.tagName ? this.tagName.toLowerCase() : '';
+  const r = this.getBoundingClientRect();
+  const cs = window.getComputedStyle(this);
+  const doc = this.ownerDocument;
+  return {tag, type: String(this.type || '').toLowerCase(), disabled: !!this.disabled, readOnly: !!this.readOnly,
+          visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none',
+          host: String((doc && doc.location && doc.location.hostname) || '')};
+}"""
+_HOLDS_JS = "function(t) { return this.value === t; }"
 
 
 def _decode_json(text: str):
@@ -579,6 +595,20 @@ class Browser:
         if text and now != text:
             return f"typed, but the field now reads {now[:80]!r} (the page may have reformatted or wiped it)"
         return f"typed; the field reads {now[:80]!r}"
+
+    def password_input_info(self, ref) -> dict:
+        """tag / type / disabled / readOnly / visible / host of the element behind `ref`, read live."""
+        backend = self.ref_info(ref)["backend"]
+        return dict(self._call_on(backend, _PASSWORD_INFO_JS) or {})
+
+    def type_secret(self, ref, text: str) -> bool:
+        """Put `text` (a password) into the input behind `ref` and say whether the field now holds
+        exactly that. Nothing here returns, logs or raises with the text: the CDP calls carry it
+        in their params, and neither Session.call nor CdpError ever prints params."""
+        backend = self.ref_info(ref)["backend"]
+        self._call_on(backend, _FOCUS_SELECT_JS)
+        self._s().call("Input.insertText", {"text": text})
+        return bool(self._call_on(backend, _HOLDS_JS, (text,)))
 
     def press(self, key: str) -> None:
         spec = _KEYS.get(key.strip().lower().replace(" ", "")) if key.strip() else None

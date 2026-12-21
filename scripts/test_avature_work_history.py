@@ -78,11 +78,11 @@ def test_prompt():
     p = " ".join(prompts_tools.system_prompt().split())  # line breaks in the prompt are not part of the rule
     check("prompt: rule 4 is scoped to single fields, not history sections",
           "REPEATING history" in p and "Leave those entries exactly as they are" in p)
-    # The tool prompt gives the agent no password (PR B adds Bitwarden typing): a returning account that
-    # needs one ends 'needs an account password', so "sign in first" is not part of this wording.
-    check("prompt: Avature returning-account note stops without a password and Continues past the saved profile",
-          "Returning accounts (Southgate, Wingtip, Kestrel" in p and "you have no password for them" in p
-          and "needs an account password: <site>" in p and "leave the history entries alone" in p)
+    # A returning account is signed in with fill_password (the password manager may hold it);
+    # the reset flow is only for a rejected sign-in.
+    check("prompt: Avature returning-account note signs in with fill_password and Continues past the saved profile",
+          "Returning accounts (Southgate, Wingtip, Kestrel" in p and "sign in with fill_password(ref, 'sign_in') first" in p
+          and "you have no password for them" not in p and "leave the history entries alone" in p)
 
 
 def main() -> int:

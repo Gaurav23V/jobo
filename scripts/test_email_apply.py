@@ -28,6 +28,7 @@ os.environ.pop("JOBO_EMAIL_APPLY", None)
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
 from module3 import claude_client  # noqa: E402
 from module4 import agent_driver, blockers, budget_guard, email_apply, prompts_tools, query, runner  # noqa: E402

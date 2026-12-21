@@ -5,7 +5,10 @@ Runs the real wizard (jobo_setup/wizard.py) non-interactively with
 setup.answers.example.json into a temp install root and HOME, then checks the
 files it wrote, that a re-run changes nothing, that changed answers never
 overwrite without a yes, that cron lines are added once and leave other lines
-alone, that the password is never printed, and the doctor verdicts.
+alone, that job-site passwords are gone from setup (Bitwarden holds them; an old
+account_password answer or secrets.json key is ignored, never saved or printed, and flagged by
+the doctor), and the doctor verdicts (including the Bitwarden row, through an injected probe:
+the real bw is never run).
 
 Nothing real is touched: PATH lookups, crontab, Ollama and subprocesses go
 through fakes (the regression harness refuses real ones anyway).
@@ -27,10 +30,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from jobo_setup import doctor, wizard  # noqa: E402
+from module4 import bitwarden  # noqa: E402
 from policy import personal  # noqa: E402
 
 ANSWERS = json.loads((REPO / "setup.answers.example.json").read_text())
-PASSWORD = ANSWERS["account_password"]
+PASSWORD = "Sentinel-Old-Wiz-3!"  # an old password: must never be asked for, saved, printed or used
 results: list[tuple[str, bool]] = []
 
 
@@ -52,6 +56,8 @@ class Fakes:
             self.bins[name] = str(p)
         self.crontab_text: str | None = ""
         self.opencode_problem: str | None = None  # what the sign-in probe answers (None = signed in)
+        self.vault = bitwarden.VaultCheck(True, "ready", "Bitwarden is unlocked and the standard job-site password item exists")
+        self.vault_calls = 0
         self.calls: list[tuple[list[str], dict]] = []
         self.probe = doctor.Probe(
             which=lambda n: self.bins.get(n),
@@ -59,7 +65,12 @@ class Fakes:
             ollama_tags=lambda host: ["qwen2.5:3b", "gemma3:4b"],
             home=lambda: self.home,
             opencode_problem=lambda b: self.opencode_problem,
+            vault_check=self.vault_probe,
         )
+
+    def vault_probe(self):
+        self.vault_calls += 1
+        return self.vault
 
     def run(self, argv, **kw):
         self.calls.append((list(argv), kw))
@@ -81,12 +92,16 @@ def make_root(base: Path) -> Path:
     return root
 
 
+def _no_password_prompt(question: str) -> str:
+    raise AssertionError(f"the wizard asked for a password: {question!r}")
+
+
 def run_wizard(root: Path, fakes: Fakes, answers: dict, *, interactive=False, inputs=None):
     out: list[str] = []
     wiz = wizard.Wizard(
         root, answers=answers, interactive=interactive, skip_installs=True,
         personal_dir=root / "personal", probe=fakes.probe, run=fakes.run,
-        input_fn=inputs or (lambda q: ""), getpass_fn=lambda q: PASSWORD, out=out.append,
+        input_fn=inputs or (lambda q: ""), getpass_fn=_no_password_prompt, out=out.append,
     )
     code = wiz.run_all()
     return code, wiz, "\n".join(out)
@@ -102,12 +117,13 @@ def main() -> int:
         base = Path(tmp)
         fakes = Fakes(base)
         os.environ["JOBO_BROWSER_PROFILE"] = str(base / "browser-profile")
-        os.environ.pop(personal.PASSWORD_ENV, None)
+        os.environ["JOBO_ACCOUNT_PASSWORD"] = PASSWORD  # the retired env var must change nothing
         root = make_root(base)
         pdir = root / "personal"
         try:
             print("1. non-interactive run with the fictional answers")
-            code, wiz, out = run_wizard(root, fakes, ANSWERS)
+            old_answers = {**ANSWERS, "account_password": PASSWORD, "account_password_env": "SOME_ENV"}
+            code, wiz, out = run_wizard(root, fakes, old_answers)
             st = statuses(wiz)
             check("wizard + doctor --offline exit 0", code == 0, out.splitlines()[-1])
             for name in (personal.CANDIDATE_FILE, personal.FACTS_FILE, personal.PROFILE_FILE,
@@ -129,8 +145,14 @@ def main() -> int:
                   and "Sample Labs" in facts)
             mode = stat.S_IMODE((pdir / personal.SECRETS_FILE).stat().st_mode)
             check("secrets.json is mode 600", mode == 0o600, oct(mode))
-            check("password stored", json.loads((pdir / personal.SECRETS_FILE).read_text())["account_password"] == PASSWORD)
-            check("password never printed", PASSWORD not in out)
+            check("secrets.json holds no password (empty object)",
+                  json.loads((pdir / personal.SECRETS_FILE).read_text()) == {})
+            check("the wizard prints the Bitwarden note instead of asking for a password",
+                  "Job-site passwords (Bitwarden)" in out and "jobo job-site password" in out
+                  and "jobo passwords import" in out)
+            check("an old account_password answer is ignored with a note, never printed",
+                  st.get("answers file") == "IGNORED" and PASSWORD not in out)
+            check("no 'password' step is reported any more", "password" not in st)
             env = (root / ".env").read_text()
             check(".env from .env.example + usage limits and model",
                   "JOBO_SESSION_THRESHOLD=0.30" in env and "JOBO_BUDGET_THRESHOLD=0.50" in env
@@ -146,7 +168,11 @@ def main() -> int:
             fakes.calls.clear()
             check("browser profile dir created", (base / "browser-profile").is_dir())
             saved = json.loads((pdir / wizard.SAVED_ANSWERS).read_text())
-            check("saved answers omit the password", "account_password" not in saved)
+            check("saved answers omit the old password keys",
+                  "account_password" not in saved and "account_password_env" not in saved
+                  and PASSWORD not in (pdir / wizard.SAVED_ANSWERS).read_text())
+            check("the example answers file has no password keys",
+                  "account_password" not in json.loads((REPO / "setup.answers.example.json").read_text()))
             gone = ("setup_hermes_profile", "pin_hermes")
             check("no Hermes keys in the answers file or the saved answers",
                   not any(k in ANSWERS or k in saved for k in gone), str([k for k in gone if k in ANSWERS or k in saved]))
@@ -169,8 +195,53 @@ def main() -> int:
                   and doctor.exit_code(online) == 1)
             data = json.loads(doctor.to_json(list(checks.values()), offline=True))
             check("--json output parses, ok=true", data["ok"] is True and len(data["checks"]) == len(checks))
-            check("doctor never prints the password",
+            check("doctor never prints the old password",
                   PASSWORD not in doctor.render(online) and PASSWORD not in doctor.to_json(online))
+            check("no 'account password' row any more", "account password" not in checks)
+            check("a probe with its own answers never runs the real bw; only the real Probe() does",
+                  doctor.Probe(opencode_problem=lambda b: None).vault_check is doctor._vault_not_probed
+                  and doctor.Probe().vault_check is doctor.read_vault_check)
+            calls_before = fakes.vault_calls
+            off = {c.name: c for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}
+            check("offline: the Bitwarden row is SKIP (needs login) and bw was not probed",
+                  off["Bitwarden"].status == doctor.NEEDS_LOGIN and fakes.vault_calls == calls_before)
+            on = {c.name: c for c in online}
+            check("online, vault ready: Bitwarden OK and probed once", on["Bitwarden"].status == doctor.OK and calls_before == 1)
+            check("no old passwords in secrets.json: no warning row", "old passwords" not in on)
+            for state, detail, word in (
+                ("locked", bitwarden.LOCKED, "unlock"),
+                ("not_logged_in", bitwarden.NOT_LOGGED_IN, "bw login"),
+                ("not_installed", bitwarden.NOT_INSTALLED, "install"),
+                ("unsafe_session", bitwarden.UNSAFE_SESSION, "chmod 600"),
+                ("no_answer", bitwarden.NO_ANSWER, "bw status"),
+                ("no_standard_item", bitwarden.NO_STANDARD, "jobo passwords import"),
+            ):
+                fakes.vault = bitwarden.VaultCheck(False, state, detail)
+                rows = doctor.run_checks(root, offline=False, probe=fakes.probe)
+                row = {c.name: c for c in rows}["Bitwarden"]
+                check(f"Bitwarden {state}: WARN with the plain reason and a fix",
+                      row.status == doctor.WARN and row.detail == detail and word in row.hint, str(row))
+                check(f"Bitwarden {state}: a warning never makes the machine NOT READY",
+                      doctor.exit_code(rows) == doctor.exit_code(online))
+            check("no_standard_item hint names the item to create", bitwarden.DEFAULT_STANDARD_ITEM in row.hint)
+            fakes.vault = bitwarden.VaultCheck(True, "ready", "Bitwarden is unlocked and the standard job-site password item exists")
+            secrets_path = pdir / personal.SECRETS_FILE
+            keep = secrets_path.read_text()
+            secrets_path.write_text(json.dumps({"account_password": PASSWORD, "site_passwords": {"careers.wingtip.example": PASSWORD}}))
+            personal.reload()
+            rows = doctor.run_checks(root, offline=True, probe=fakes.probe)
+            old = {c.name: c for c in rows}.get("old passwords")
+            check("old passwords in secrets.json: one WARN row that says they are ignored and how to move them",
+                  old is not None and old.status == doctor.WARN and "ignored" in old.detail
+                  and "jobo passwords import" in old.detail, str(old))
+            check("... and neither the row nor the render carries the password",
+                  PASSWORD not in doctor.render(rows) and PASSWORD not in doctor.to_json(rows))
+            code, wiz, out = run_wizard(root, fakes, ANSWERS)
+            check("the wizard flags old passwords as a TODO and keeps the file as it is",
+                  statuses(wiz).get("old passwords") == "TODO" and secrets_path.read_text() != keep
+                  and PASSWORD not in out)
+            secrets_path.write_text(keep)
+            personal.reload()
             os.environ["JOBO_PERSONAL_DIR"] = str(personal.EXAMPLE_DIR)
             ex = {c.name: c.status for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}
             check("example dir in use -> personal config MISSING", ex["personal config"] == doctor.MISSING)

@@ -42,8 +42,11 @@ os.environ["JOBO_OPENCODE_EVENT_DIR"] = str(TMP / "events")
 for _var in ("JOBO_APPLY_MODEL", "JOBO_APPLY_FALLBACK_MODEL", "JOBO_APPLY_RUNNER", "JOBO_APPLY_MAX_TURNS"):
     os.environ.pop(_var, None)
 
-from module4 import agent_driver, browser_session, opencode_driver as od, prompts_tools, runner  # noqa: E402
+import bw_test_support  # noqa: E402  (stub bw only; clears BW_SESSION; no real session file is read)
+from module4 import agent_driver, bitwarden, browser_session, needs_you, opencode_driver as od, prompts_tools, runner  # noqa: E402
 from policy import personal  # noqa: E402
+
+bw_test_support.guard_environment()
 
 def _never_launch_a_browser(*args, **kwargs):
     raise AssertionError("tests must never launch or recover the production browser (port 9333)")
@@ -55,8 +58,11 @@ browser_session.ensure_browser_running = browser_session.ensure_healthy = _never
 
 FIXTURES = REPO / "scripts" / "fixtures" / "opencode_events"
 PRIMARY, FALLBACK = od.DEFAULT_MODEL, od.DEFAULT_FALLBACK_MODEL
-PASSWORDS = [pw for pw in (personal.account_password(), agent_driver.submission_audit._known_passwords()[0]
-                           if agent_driver.submission_audit._known_passwords() else "") if pw]
+# A sentinel stands in for a password the tool server fetched: it is in the scrub set (as
+# fill_password puts every fetched password there), so it must never appear anywhere we write.
+SENTINEL_PASSWORD = "Sntl-9fK2!pWq-driver-sentinel"
+PASSWORDS = [SENTINEL_PASSWORD]
+agent_driver.submission_audit.register_secret(SENTINEL_PASSWORD)
 PASS = FAIL = SKIP = 0
 
 
@@ -247,6 +253,33 @@ def test_real_prompts_have_no_password():
     check("no password in the system prompt or the task", not any(pw in sys_prompt + user for pw in PASSWORDS))
     check("no NEED_* markers or browser_* tool names in the tool prompt",
           not any(m in sys_prompt + user for m in ("NEED_", "browser_snapshot", "STATUS:")))
+    flat = " ".join(sys_prompt.split())
+    check("the agent is told to use fill_password for every password field, with all three purposes",
+          "fill_password(ref, purpose)" in flat and all(f"`{p}`" in flat for p in ("sign_in", "create_account", "reset")))
+    check("it may never ask for, guess, type or reveal a password", "never know, choose, type or reveal one" in flat
+          and "Never ask for a password, guess one" in flat)
+    check("a refusal for a password-manager reason is final: stuck with the fixed wording",
+          "finish(status='stuck', detail='needs an account password: <site> (<reason>)')" in flat
+          and "do not retry" in flat)
+    check("'not a password field' sends the agent to type_text", "not a password field" in flat and "use type_text" in flat)
+    check("the old no-password / no-reset-tool wording is gone",
+          not any(t in flat for t in ("You have NO password", "No password is available", "there is no reset tool",
+                                      "no way to read reset mail", "Without a password, finish stuck",
+                                      "you have no password for them", "personal.account_password")))
+    check("fill_password is in the tool list and sign-in is tried before a reset",
+          "solve_slider, fill_password, finish" in flat and "sign in first" in flat)
+    with patch.object(prompts_tools, "_mail_tools_enabled", return_value=True):
+        on = " ".join(prompts_tools.system_prompt().split())
+    with patch.object(prompts_tools, "_mail_tools_enabled", return_value=False):
+        off = " ".join(prompts_tools.system_prompt().split())
+    check("mail tools on: open_reset_link is a tool and the reset flow names it with fill_password 'reset'",
+          "get_email_code, open_reset_link" in on and "open_reset_link(domain)" in on
+          and "fill_password(ref, 'reset')" in on and "never the link" in on)
+    check("mail tools off: no open_reset_link anywhere, and a rejected sign-in is stuck (no Forgot password)",
+          "open_reset_link" not in off and "get_email_code" not in off.split("click_button, solve_slider")[0]
+          and "do not click \"Forgot password\"" in off and "(password reset needs the reset mail)" in off)
+    check("the prompt carries no secret-looking vault detail (session, item name, bw)",
+          not any(t in on + off for t in ("BW_SESSION", "bw unlock", bitwarden.DEFAULT_STANDARD_ITEM)))
 
 
 # --- [3] replayed streams -----------------------------------------------------------------------
@@ -1354,6 +1387,218 @@ def test_surrogates_and_reports():
     session.close()
 
 
+# --- [15] vault isolation: the model's process gets no vault access --------------------------
+
+SESSION_SENTINEL = "bwsess-SENTINEL-4c1f9e7a2b8d-do-not-leak=="
+SECRET_ENV = {
+    "BW_SESSION": SESSION_SENTINEL, "BW_PASSWORD": "master-sentinel-1", "BW_CLIENTID": "user.client-sentinel",
+    "BW_CLIENTSECRET": "clientsecret-sentinel", "JOBO_ACCOUNT_PASSWORD": "legacy-sentinel-2",
+    "JOBO_LINKEDIN_PASSWORD": "linkedin-sentinel-3", "JOBO_REVIEW_WEBHOOK_SECRET": "webhook-sentinel-4",
+    "JOBO_FUTURE_API_TOKEN": "future-token-sentinel-5", "JOBO_SOMETHING_PASSWORD": "pw-sentinel-6",
+    "JOBO_BW_SESSION_FILE": "/somewhere/bw_session",
+}
+KEEP_ENV = {  # what opencode needs, or non-secret settings
+    "ANTHROPIC_API_KEY": "provider-key-keep", "OPENAI_API_KEY": "provider-key-keep2", "OPENCODE_API_KEY": "oc-keep",
+    "JOBO_BW_BIN": "/opt/bw", "JOBO_APPLY_MODEL": "m", "PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/"),
+}
+
+
+class SessionSpawner(Spawner):
+    """A Spawner that also reads the tool server's session file at spawn time (the driver deletes it later)."""
+
+    def __call__(self, cmd, env, cwd, stderr_path):
+        cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        path = cfg["mcp"]["jobo"]["environment"].get(bitwarden.SESSION_FILE_ENV, "")
+        info = {"path": path, "exists": False}
+        if path and Path(path).exists():
+            st, dst = os.stat(path), os.stat(Path(path).parent)
+            info.update(exists=True, content=Path(path).read_text(), mode=st.st_mode & 0o777,
+                        dir_mode=dst.st_mode & 0o777, dir=str(Path(path).parent))
+        self.sessions = getattr(self, "sessions", []) + [info]
+        return super().__call__(cmd, env, cwd, stderr_path)
+
+
+def test_vault_isolation():
+    print("\n[15] the model's process gets no vault access; the tool server gets the session as a 0600 file")
+    check("STRIPPED_ENV names the vault variables and the known secret variables",
+          od.STRIPPED_ENV >= {"BW_SESSION", "BW_PASSWORD", "BW_CLIENTID", "BW_CLIENTSECRET", "JOBO_BW_SESSION_FILE",
+                              "JOBO_ACCOUNT_PASSWORD", "JOBO_LINKEDIN_PASSWORD", "JOBO_REVIEW_WEBHOOK_SECRET"}, str(od.STRIPPED_ENV))
+    check("it strips no model-provider credential", not any(n.startswith(("ANTHROPIC_", "OPENAI_", "OPENCODE_"))
+                                                            for n in od.STRIPPED_ENV))
+    cfg = od.build_config(tool_env={"JOBO_TOOL_STATE": "/tmp/st.json"})
+    with patch.dict(os.environ, {**SECRET_ENV, **KEEP_ENV}):
+        env = od.process_environment(cfg, Path("/tmp/emptycfg"))
+    for name, value in SECRET_ENV.items():
+        check(f"opencode env has no {name}", name not in env and value not in env.values())
+    check("provider credentials, PATH and non-secret settings are kept",
+          all(env.get(k) == v for k, v in KEEP_ENV.items()), str({k: env.get(k) for k in KEEP_ENV}))
+    check("the whole environment text has no sentinel", not any(v in json.dumps(env) for v in SECRET_ENV.values()))
+
+    # tool_environment: a path only, plus the non-secret settings
+    te = od.tool_environment(cdp_url="http://x:1", job_id=1, resume_path="", cover_path=None, result_path=Path("/r"),
+                             state_path=Path("/s"), log_path=Path("/l"), guard_file="", source_url="", company="",
+                             bw_session_file="/work/private/bw_session")
+    check("tool environment carries JOBO_BW_SESSION_FILE (a path)", te.get("JOBO_BW_SESSION_FILE") == "/work/private/bw_session")
+    with patch.dict(os.environ, {"JOBO_BW_BIN": "/opt/bw", "JOBO_BW_STANDARD_ITEM": "my item", "JOBO_BW_LOCK_FILE": "/tmp/l.lock",
+                                 "JOBO_BW_TIMEOUT_SEC": "9", "BW_SESSION": SESSION_SENTINEL}):
+        te2 = od.tool_environment(cdp_url="http://x:1", job_id=1, resume_path="", cover_path=None, result_path=Path("/r"),
+                                  state_path=Path("/s"), log_path=Path("/l"), guard_file="", source_url="", company="")
+    check("the non-secret Bitwarden settings are forwarded to the tool server",
+          all(te2.get(k) == v for k, v in {"JOBO_BW_BIN": "/opt/bw", "JOBO_BW_STANDARD_ITEM": "my item",
+                                           "JOBO_BW_LOCK_FILE": "/tmp/l.lock", "JOBO_BW_TIMEOUT_SEC": "9"}.items()), str(te2))
+    check("... and no session key, with or without a file", SESSION_SENTINEL not in json.dumps(te2) and "BW_SESSION" not in te2)
+
+    # a job with BW_SESSION in our env
+    lines = fixture("normal")
+    run = {"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines)}
+    before = set(Path(tempfile.gettempdir()).glob("jobo-opencode-88100-*"))
+    spawner = SessionSpawner(dict(run))
+    with patch.dict(os.environ, {**SECRET_ENV, "JOBO_BW_SESSION_FILE": str(TMP / "no-such-session-file")}):
+        out = run_job(spawner, job_id=88100)
+    call, info = spawner.calls[0], spawner.sessions[0]
+    check("the job still runs and submits", out.status == "submitted", str(out))
+    blob = json.dumps({"cmd": call["cmd"], "env": call["env"]})
+    check("the session key is not in opencode's argv, its env or OPENCODE_CONFIG_CONTENT",
+          SESSION_SENTINEL not in blob and not any(v in blob for v in SECRET_ENV.values()), blob[:200])
+    check("the config's tool environment holds a session FILE path, not the key",
+          info["exists"] and info["path"].endswith("/private/bw_session"), str(info))
+    check("the file holds the key; mode 0600 in a 0700 private dir", info.get("content") == SESSION_SENTINEL
+          and info.get("mode") == 0o600 and info.get("dir_mode") == 0o700, str(info))
+    check("the session file is deleted with the job's work dir",
+          not Path(info["path"]).exists() and not Path(info["dir"]).exists())
+    check("no job work dir is left behind", set(Path(tempfile.gettempdir()).glob("jobo-opencode-88100-*")) == before)
+    leaked = [f for f in list((TMP / "events").glob("job88100_*")) + list((TMP / "state").rglob("*")) if f.is_file()
+              and SESSION_SENTINEL in f.read_text(errors="replace")]
+    check("the key is in no event log, tool log or state file the driver keeps", not leaked, str(leaked))
+    check("the stripped env was what the spawn seam saw (no key under any name)",
+          all(SESSION_SENTINEL not in str(v) for v in call["env"].values()))
+
+    # a session that came from a session file is passed on as that path, never copied
+    sess = TMP / "own_session"
+    sess.write_text(SESSION_SENTINEL)
+    os.chmod(sess, 0o600)
+    spawner = SessionSpawner(dict(run))
+    with patch.dict(os.environ, {"JOBO_BW_SESSION_FILE": str(sess)}):
+        os.environ.pop("BW_SESSION", None)
+        run_job(spawner, job_id=88101)
+    info = spawner.sessions[0]
+    check("a session file is handed on as the same path", info["path"] == str(sess), str(info))
+    check("... and is left alone after the job", sess.exists() and sess.read_text() == SESSION_SENTINEL)
+    check("... while the opencode process still has no JOBO_BW_SESSION_FILE",
+          "JOBO_BW_SESSION_FILE" not in spawner.calls[0]["env"] and SESSION_SENTINEL not in json.dumps(spawner.calls[0]["env"]))
+
+    # an unsafe session file never crashes the job: nothing is passed, the fixed reason is logged
+    bad = TMP / "loose_session"
+    bad.write_text(SESSION_SENTINEL)
+    os.chmod(bad, 0o644)
+    spawner = SessionSpawner(dict(run))
+    warnings: list[str] = []
+    with patch.dict(os.environ, {"JOBO_BW_SESSION_FILE": str(bad)}), \
+            patch.object(od.logger, "warning", side_effect=lambda msg, *a: warnings.append(msg % a if a else msg)):
+        os.environ.pop("BW_SESSION", None)
+        out = run_job(spawner, job_id=88102)
+    check("an unsafe session file does not stop the job", out.status == "submitted", str(out))
+    check("... and nothing is handed to the tool server", spawner.sessions[0]["path"] == "" and not spawner.sessions[0]["exists"])
+    check("... the log carries the fixed reason and no key",
+          any(bitwarden.UNSAFE_SESSION in w for w in warnings) and not any(SESSION_SENTINEL in w for w in warnings), str(warnings))
+
+    # no session at all: nothing passed
+    spawner = SessionSpawner(dict(run))
+    with patch.dict(os.environ, {"JOBO_BW_SESSION_FILE": str(TMP / "absent")}):
+        os.environ.pop("BW_SESSION", None)
+        run_job(spawner, job_id=88103)
+    check("no session anywhere: no JOBO_BW_SESSION_FILE for the tool server", spawner.sessions[0]["path"] == "")
+
+    # run_once itself removes the file it wrote (the work dir outlives one attempt: a retry reuses it)
+    sp = SessionSpawner(dict(run))
+    wd = TMP / "run_once_work"
+    with patch.dict(os.environ, {"JOBO_OPENCODE_BIN": sys.executable, "BW_SESSION": SESSION_SENTINEL,
+                                 "JOBO_BW_SESSION_FILE": str(TMP / "absent")}), patch.object(od, "spawn", sp):
+        od.run_once(model=PRIMARY, prompt="x", cdp_url="http://127.0.0.1:1", job_id=88105, resume_path="", cover_path=None,
+                    guard_file="", source_url="", company="", work_dir=wd, step_limit=5,
+                    deadline=time.monotonic() + 5, tag="t")
+    check("run_once wrote the session file for the spawn and deleted it when the attempt ended",
+          sp.sessions[0].get("content") == SESSION_SENTINEL and not (wd / "private" / "bw_session").exists())
+    check("... and left its private dir empty at 0700", (wd / "private").is_dir() and not any((wd / "private").iterdir())
+          and (os.stat(wd / "private").st_mode & 0o777) == 0o700)
+
+    # the file is also removed when the run raises
+    spawner = SessionSpawner(dict(run))
+    with patch.dict(os.environ, {"BW_SESSION": SESSION_SENTINEL, "JOBO_BW_SESSION_FILE": str(TMP / "absent")}), \
+            patch.object(od, "outcome_from_report", side_effect=RuntimeError("boom")):
+        try:
+            run_job(spawner, job_id=88104)
+        except RuntimeError:
+            pass
+    check("a crash after the run still removes the session file", not Path(spawner.sessions[0]["path"]).exists())
+
+
+# --- [16] the Bitwarden blocker decides the outcome ---------------------------------------------
+
+BLOCKER = {"reason": "Bitwarden is locked", "host": "careers.fabrikam.example"}
+
+
+def test_bitwarden_blocker_outcome():
+    print("\n[16] a bitwarden_blocker in the tool server's state makes the job a needs-you sign-in park")
+    expect = "needs an account password: careers.fabrikam.example (Bitwarden is locked)"
+
+    def outcome(result, state=None, **report):
+        rep = od.RunReport(model=PRIMARY, result=result, state=state or {}, ended="finished", **report)
+        return od.outcome_from_report(rep, base_budget=50, timeout_sec=600)
+
+    model_says = {"status": "stuck", "detail": "refused: Bitwarden is locked", "fields_filled": {"Email": "a@example.test"}}
+    out = outcome(model_says, dict(STATE_OK, bitwarden_blocker=BLOCKER))
+    check("stuck with the fixed 'needs an account password: <host> (<reason>)' detail",
+          out.status == "stuck" and out.detail.startswith(expect), out.detail)
+    check("the model note is kept", f"[model: {PRIMARY}]" in out.detail, out.detail)
+    check("fields_filled is kept", out.fields_filled == {"Email": "a@example.test"})
+    need = needs_you.need_for_outcome(out.status, out.detail, "https://x.example/job")
+    check("needs_you lists it as a sign-in need", need is not None and need.kind == needs_you.SIGNIN, str(need))
+    check("the model's own words do not replace the fixed ones", "refused:" not in out.detail)
+
+    for label, result in (("captcha_failed", dict(model_says, status="captcha_failed", detail="a captcha")),
+                          ("closed", dict(model_says, status="closed", detail="posting closed")),
+                          ("email_apply", dict(model_says, status="email_apply", detail="mail", mailto="mailto:a@example.test")),
+                          ("a made-up status", dict(model_says, status="all good", detail="done")),
+                          ("stuck with a different reason", dict(model_says, detail="the form is broken"))):
+        out = outcome(result, dict(STATE_OK, bitwarden_blocker=BLOCKER))
+        check(f"regardless of the model's finish ({label}): stuck, {expect[:30]}...",
+              out.status == "stuck" and out.detail.startswith(expect), out.detail)
+
+    out = outcome(dict(FINISH_OK), dict(STATE_OK, bitwarden_blocker=BLOCKER))
+    check("a submitted job stays submitted (the application went through)", out.status == "submitted", str(out))
+    out = outcome(None, dict(STATE_OK, bitwarden_blocker=BLOCKER))
+    check("no finish at all with a blocker: still the needs-you outcome",
+          out.status == "stuck" and out.detail.startswith(expect), out.detail)
+    out = outcome(None, dict(STATE_OK, bitwarden_blocker=BLOCKER), error_type=od.QUOTA_ERROR)
+    check("... also after a model error", out.status == "stuck" and out.detail.startswith(expect), out.detail)
+
+    out = outcome(model_says, STATE_OK)
+    check("without a blocker the model's own verdict stands", out.status == "stuck" and "refused: Bitwarden is locked" in out.detail
+          and "needs an account password" not in out.detail, out.detail)
+    for junk in ("locked", ["x"], None, 7, {}):
+        out = outcome(model_says, dict(STATE_OK, bitwarden_blocker=junk))
+        check(f"a malformed blocker ({junk!r}) is ignored or defaulted, never a crash",
+              out.status == "stuck" and (junk == {} and "needs an account password" in out.detail
+                                         or "needs an account password" not in out.detail), out.detail)
+    out = outcome(model_says, dict(STATE_OK, bitwarden_blocker={"reason": "Bitwarden is locked"}))
+    check("a blocker without a host still reads plainly", out.detail.startswith("needs an account password: this site (Bitwarden is locked)"), out.detail)
+    out = outcome(model_says, dict(STATE_OK, bitwarden_blocker={"reason": f"locked {SENTINEL_PASSWORD}\nmore",
+                                                                "host": f"h.example {SENTINEL_PASSWORD}"}))
+    check("a password-shaped value in the blocker is scrubbed and the text is one line",
+          SENTINEL_PASSWORD not in out.detail and "\n" not in out.detail, out.detail)
+    out = outcome(model_says, dict(STATE_OK, bitwarden_blocker={"reason": "x" * 500, "host": "h" * 500}))
+    check("a long blocker is cut", len(out.detail) < 400, str(len(out.detail)))
+
+    # end to end through run_apply_agent: the state file the tool server writes
+    lines = fixture("normal")
+    spawner = Spawner({"lines": lines, "result": model_says, "state": dict(STATE_OK, bitwarden_blocker=BLOCKER),
+                       "result_at": finish_index(lines)})
+    out = run_job(spawner, job_id=88110)
+    check("through run_apply_agent: stuck needs an account password (Bitwarden is locked)",
+          out.status == "stuck" and out.detail.startswith(expect), out.detail)
+
+
 def test_harness_counts_these_suites():
     print("\n[13] scripts/run_isolated_regressions.py counts the summary line these suites print")
     import importlib.util
@@ -1445,11 +1690,12 @@ def main() -> int:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget, test_budgets,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
                    test_runner_switch, test_model_in_audit_record, test_preflight, test_resume_evidence_across_processes, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
-                   test_harness_counts_these_suites, test_fake_provider_events):
+                   test_vault_isolation, test_bitwarden_blocker_outcome, test_harness_counts_these_suites, test_fake_provider_events):
             fn()
     finally:
         agent_driver._JOB = agent_driver._JobContext()
         shutil.rmtree(TMP, ignore_errors=True)
+        bw_test_support.cleanup()
     print("\n" + summary_line())
     return 1 if FAIL else 0
 

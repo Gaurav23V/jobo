@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.database import get_session  # noqa: E402
 from db.models import JobModel  # noqa: E402
 from module4 import browser_session, budget_guard, opencode_driver, query, runner  # noqa: E402

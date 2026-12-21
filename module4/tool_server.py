@@ -15,13 +15,18 @@ Tools (names reach the model as jobo_<name>):
   open_url view_page click type_text press_key scroll screenshot   browser layer
   list_fields set_field upload_file click_button solve_slider      existing helpers
   get_email_code  (on unless JOBO_MAIL_TOOLS=0)                     emailed codes
+  open_reset_link (on unless JOBO_MAIL_TOOLS=0)                     the site's password-reset mail
+  fill_password                                                     job-site passwords from Bitwarden
   finish                                                            the verdict
 
-reset_password is NOT offered: agent_driver._resolve_password_reset returns the
-account password to the model. Field replies can leak the standard password too
-(agent_driver._enforce_account_password), so every tool that could type into a
-password field refuses it first. Every reply goes through
-submission_audit.scrub_passwords as a last line of defence.
+Passwords: the model never has one. type_text and set_field refuse every password input;
+fill_password(ref, purpose) is the only way to put a password into one. CODE fetches it from
+Bitwarden (module4/bitwarden.py) or generates it (reset), saves a new one to Bitwarden BEFORE
+it is typed, types it through CDP, and answers only `filled` or `refused: <plain reason>`.
+Whatever was fetched or generated joins the in-memory scrub set (submission_audit.register_secret),
+so no reply, log line, state file or result can carry it. Bitwarden locked / not logged in / no
+item: the call is refused, a `bitwarden_blocker` goes into the state file, and the driver turns
+the job into a needs-you sign-in (module4/needs_you.py), uncharged.
 
 The browser tools wrap module4/cdp_browser.py. The numbered-field / upload / click /
 slider tools wrap the agent_driver._resolve_* handlers, through a small adapter that
@@ -37,7 +42,8 @@ Configuration comes from the environment the driver puts in the MCP config:
   JOBO_TOOL_SOURCE_URL / _COMPANY / JOBO_TOOL_LOG / JOBO_TOOL_MAX_CALLS
   JOBO_TOOL_STOP           a file the driver creates to stop the server: checked before every call
   JOBO_RESUME_GUARD_FILE   the resume guard's state file (as in agent_driver)
-  JOBO_MAIL_TOOLS=0        do not offer get_email_code (default: offered)
+  JOBO_MAIL_TOOLS=0        do not offer get_email_code / open_reset_link (default: offered)
+  JOBO_BW_SESSION_FILE / JOBO_BW_BIN / JOBO_BW_STANDARD_ITEM / JOBO_BW_LOCK_FILE   Bitwarden access
 """
 
 from __future__ import annotations
@@ -52,13 +58,17 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from module4 import agent_driver, cdp_browser, clicker, constants, form_filler, guards, submission_audit, uploader  # noqa: E402
+from module4 import (  # noqa: E402
+    agent_driver, bitwarden, cdp_browser, clicker, constants, form_filler, guards, password_reset, submission_audit,
+    uploader)
 from module4.guards import account_guard, captcha_guard, snapshot_filter, tab_keeper  # noqa: E402
+from policy import personal  # noqa: E402
 
 logger = logging.getLogger("jobo.tool_server")
 
@@ -74,7 +84,10 @@ MAX_FULL_CHARS = 60000
 # runners enforce the same limits; JOBO_TOOL_MAX_CALLS caps the job's calls overall.
 # Tools that put input into the page. A flagged captcha wall refuses all of them.
 INPUT_TOOLS = {"click", "type_text", "press_key", "set_field", "upload_file", "click_button",
-               "solve_slider", "get_email_code"}
+               "solve_slider", "get_email_code", "fill_password", "open_reset_link"}
+PURPOSES = ("sign_in", "create_account", "reset")
+# fill_password calls per job (a sign-in, a sign-up with its confirm box, a reset with its confirm box, retries)
+MAX_PASSWORD_FILLS = 16
 
 
 # Every action that could have changed what the site has received is counted, before it runs, in
@@ -137,7 +150,7 @@ resume_guard = guards.resume_guard  # the one module the driver-side gates (easy
 _TOOL_FOR = {
     "FIELDS": "list_fields", "FIELD": "set_field", "UPLOAD": "upload_file", "CLICK": "click_button",
     "SLIDER": "solve_slider", "OTP": "get_email_code",
-    "PASSWORD_RESET": "(no password-reset tool exists; finish with status 'stuck' naming the site)",
+    "PASSWORD_RESET": "open_reset_link",
 }
 _STATUS_BLOCK = re.compile(
     r"(?:End (?:NOW|now) with:\s*)?STATUS:\s*(\w+)\s*\n\s*DETAIL:\s*([^\n\]]*)"
@@ -226,7 +239,22 @@ def tool_definitions(mail_tools: bool) -> list[dict]:
         {"name": "solve_slider", "description": "Solve a jigsaw 'Slide to verify' captcha on the page.",
          "inputSchema": _schema({})},
     ]
+    tools.append({
+        "name": "fill_password",
+        "description": ("Type the right password into the password field with this ref. You never see the password: "
+                        "jobo fetches it from Bitwarden (or generates it for a reset) and types it. purpose is "
+                        "sign_in (an existing account), create_account (the password AND the confirm-password box of a "
+                        "sign-up) or reset (the new-password AND confirm boxes of a reset page). Replies `filled` or "
+                        "`refused: <reason>`."),
+        "inputSchema": _schema({"ref": _STR, "purpose": {"type": "string", "enum": list(PURPOSES)}},
+                               ["ref", "purpose"])})
     if mail_tools:
+        tools.append({
+            "name": "open_reset_link",
+            "description": ("After you clicked the site's 'Forgot password' control: find the reset mail, open its link in "
+                            "this tab and return the page. The link itself is never shown. Then fill the new-password and "
+                            "confirm boxes with fill_password(ref, 'reset'). domain is the site's domain."),
+            "inputSchema": _schema({"domain": _STR}, ["domain"])})
         tools.append({
             "name": "get_email_code",
             "description": ("Fetch the verification code (or sign-in link) just emailed to the candidate. Trigger the "
@@ -248,7 +276,7 @@ def tool_definitions(mail_tools: bool) -> list[dict]:
 class ToolServer:
     """State and handlers of one job's tool server (one instance per process)."""
 
-    def __init__(self, env: dict | None = None, browser=None):
+    def __init__(self, env: dict | None = None, browser=None, bw_client=None):
         env = dict(os.environ if env is None else env)
         self.env = env
         self.cdp_url = env.get("JOBO_TOOL_CDP_URL", "").strip()
@@ -296,6 +324,11 @@ class ToolServer:
         self.account_extra = False
         self.long_form_extra = False
         self.otp_codes: set[str] = set()
+        self.bw = bw_client  # a bitwarden.Client; built on first use from this server's environment
+        self.pending_reset: dict[str, str] = {}  # host -> the password generated for this job's reset
+        self.password_fills = 0
+        self.bitwarden_blocker: dict | None = None
+        self.hidden_urls: list[str] = []  # reset links: never shown to the model again
         self.otp_not_before = datetime.now(timezone.utc) - timedelta(seconds=agent_driver.OTP_CLOCK_SLACK_SEC)
         self.upload_rounds = 0
         self.click_rounds = 0
@@ -404,10 +437,12 @@ class ToolServer:
             else:
                 result = getattr(self, f"t_{name}")(args)
         except cdp_browser.CdpError as e:
-            result = _error(str(e))
+            result = _error(submission_audit.scrub_passwords(str(e)))
         except Exception as e:  # a tool bug must not kill the server loop
-            logger.warning("tool %s raised: %s\n%s", name, e, traceback.format_exc())
-            result = _error(f"{name} failed: {type(e).__name__}: {e}")
+            # scrubbed: an exception raised while a password was in flight must not carry it into the log or the reply
+            shown = submission_audit.scrub_passwords(str(e))
+            logger.warning("tool %s raised: %s\n%s", name, shown, submission_audit.scrub_passwords(traceback.format_exc()))
+            result = _error(f"{name} failed: {type(e).__name__}: {shown}")
         # Everything after the tool ran is bookkeeping. None of it may take the server down
         # or hand the model an unscrubbed reply.
         try:
@@ -430,6 +465,7 @@ class ToolServer:
         for item in result.get("content", []):
             if item.get("type") == "text":
                 text = submission_audit.scrub_passwords(tool_words(str(item.get("text", ""))))
+                text = self._hide(text)
                 # A lone surrogate in page text cannot be written as UTF-8 (and a JSON
                 # parser on the other side may refuse it): replace it.
                 text = submission_audit.safe_text(text)
@@ -438,6 +474,12 @@ class ToolServer:
                     text = text[:limit] + f"\n[... reply cut at {limit} characters ...]"
                 item["text"] = text
         return result
+
+    def _hide(self, text: str) -> str:
+        """Reset links carry one-time tokens: wherever one would be shown or stored, say so instead."""
+        for hidden in self.hidden_urls:
+            text = text.replace(hidden, "[reset link]")
+        return text
 
     def _log(self, name: str, args: dict, result: dict, secs: float) -> None:
         if not self.log_path:
@@ -463,7 +505,8 @@ class ToolServer:
             "finished": self.finished, "long_form_extra": self.long_form_extra,
             "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
-            "last_url": self.last_url,
+            "last_url": self._hide(self.last_url),
+            "password_fills": self.password_fills, "bitwarden_blocker": self.bitwarden_blocker,
             "resume": {
                 "upload_name": job.upload_name, "uploads_ok": job.resume_uploads_ok,
                 "easy_apply_seen": job.easy_apply_seen, "easy_apply_verified": job.easy_apply_verified,
@@ -538,7 +581,7 @@ class ToolServer:
 
     # -- page view -------------------------------------------------------------
 
-    def page_view(self, head: str = "", *, full: bool = False) -> str:
+    def page_view(self, head: str = "", *, full: bool = False, hide_url: bool = False) -> str:
         snap = self.browser.snapshot(full=full)
         # The label map the guards read is rebuilt from THIS view, never accumulated.
         account_guard._REF_NAMES.clear()
@@ -554,7 +597,12 @@ class ToolServer:
             parts.append(head)
         for note in self.browser.take_dialogs():
             parts.append(f"[jobo: a page dialog was accepted automatically: {note}]")
-        parts.append(f"[page] {snap.title or '(no title)'} | {snap.url}")
+        shown_url = snap.url
+        if hide_url and snap.url:
+            # a reset link carries a one-time token: say where we are, not the address
+            self.hidden_urls.append(snap.url)
+            shown_url = f"{urlsplit(snap.url).scheme}://{urlsplit(snap.url).netloc}/ (address hidden: one-time link)"
+        parts.append(f"[page] {snap.title or '(no title)'} | {shown_url}")
         try:
             tabs = len(self.browser.pages())
         except cdp_browser.CdpError:
@@ -622,9 +670,9 @@ class ToolServer:
         self._close_listing_tab()
         return _text(self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else "")))
 
-    _PASSWORD_REFUSAL = ("REFUSED: that is a password field. This runner has no account password to type, and you "
-                         "must never invent one. If the site needs sign-in or an account, call finish with "
-                         "status 'stuck' and detail 'needs an account password: <site>'.")
+    _PASSWORD_REFUSAL = ("REFUSED: that is a password field, and you never type passwords. Call "
+                         "fill_password(ref, purpose) on it (ref from view_page; purpose sign_in, create_account or "
+                         "reset): jobo types the right password from Bitwarden without showing it to you. Never invent one.")
     _PW_NAME_EXCEPTION = re.compile(r"forgot|reset|show|hide|strength", re.I)
 
     def _password_refusal(self, ref, text: str) -> str:
@@ -639,8 +687,8 @@ class ToolServer:
         known = submission_audit._known_passwords()
         if text and (text in known or account_guard._looks_invented_password(text)):
             return ("REFUSED: that value looks like a password, and passwords are never typed by you. If this "
-                    "is not a password field, type the value from the candidate facts instead; if the site needs "
-                    "an account, finish with status 'stuck' and detail 'needs an account password: <site>'.")
+                    "is not a password field, type the value from the candidate facts instead; if it is a password "
+                    "field, use fill_password(ref, purpose).")
         return ""
 
     def t_type_text(self, a: dict) -> dict:
@@ -870,6 +918,137 @@ class ToolServer:
                          "code for this job - the portal has already told us one will not be sent.")
         return _text(f"No verification code could be retrieved ({note}). Try resending the code from the page if "
                      "that option exists, and then ask again. Otherwise call finish with the reason.")
+
+    # -- passwords: typed by code from Bitwarden, never seen by the model ---------------
+
+    def _client(self) -> "bitwarden.Client":
+        if self.bw is None:
+            self.bw = bitwarden.Client(self.env)
+        return self.bw
+
+    @staticmethod
+    def _refused(reason: str) -> dict:
+        return _error(f"refused: {reason}")
+
+    def _bitwarden_refusal(self, reason: str, host: str) -> dict:
+        """Bitwarden cannot help: record why for the driver (needs-you), tell the model to stop."""
+        self.bitwarden_blocker = {"reason": reason, "host": host or ""}
+        self._write_state()
+        return _error(
+            f"refused: {reason}. Do not retry this and do not look for another way in. Call "
+            f"finish(status='stuck', detail='needs an account password: {host or 'this site'} ({reason})').")
+
+    def _have(self, *logins) -> None:
+        """Everything fetched from the vault joins the scrub set at once, used or not."""
+        for lg in logins:
+            if lg is not None:
+                submission_audit.register_secret(lg.password)
+
+    def _password_for(self, purpose: str, host: str) -> str:
+        """The password to type (raises BitwardenUnavailable). Saves BEFORE returning anything a new
+        account or a reset will be submitted with."""
+        client = self._client()
+        email = personal.email()
+        today = datetime.now().strftime("%Y-%m-%d")
+        if purpose == "sign_in":
+            site = client.find_site_login(host, email)
+            self._have(site)
+            if site:
+                return site.password
+            std = client.standard_login()
+            self._have(std)
+            return std.password
+        if purpose == "create_account":
+            if host in self.pending_reset:  # the confirm box of the same sign-up
+                return self.pending_reset[host]
+            site = client.find_site_login(host, email)
+            self._have(site)
+            if site:
+                return site.password
+            std = client.standard_login()
+            self._have(std)
+            client.create_login(host, email, std.password,
+                                f"created by jobo for a job application on {today}; account creation may not have completed")
+            return std.password
+        # reset: generate once per job and host, save first, type the same one into the confirm box
+        if host in self.pending_reset:
+            return self.pending_reset[host]
+        fresh = bitwarden.generate_password()
+        submission_audit.register_secret(fresh)
+        site = client.find_site_login(host, email)
+        self._have(site)
+        if site:
+            client.update_password(site.item_id, fresh)
+        else:
+            client.create_login(host, email, fresh, f"created by jobo during a password reset on {today}")
+        self.pending_reset[host] = fresh
+        return fresh
+
+    def t_fill_password(self, a: dict) -> dict:
+        purpose = str(a.get("purpose") or "").strip().lower()
+        if purpose not in PURPOSES:
+            return self._refused("purpose must be sign_in, create_account or reset")
+        if self.password_fills >= MAX_PASSWORD_FILLS:
+            return self._refused("too many password fills in this job; call finish with what you have")
+        self._need_browser()
+        try:
+            self._live_ref(a.get("ref"))
+            info = self.browser.password_input_info(a.get("ref"))
+        except cdp_browser.CdpError as e:
+            return self._refused(submission_audit.scrub_passwords(str(e)))
+        # The LIVE element decides, never the view's label.
+        if info.get("tag") != "input" or info.get("type") != "password":
+            return self._refused("that field is not a password field")
+        if info.get("disabled") or info.get("readOnly") or not info.get("visible"):
+            return self._refused("that password field is disabled or hidden")
+        host = bitwarden.site_host(str(info.get("host") or ""))
+        if not host:
+            return self._refused("cannot tell which site this password field belongs to")
+        if account_guard._is_protected_host(host):
+            return self._refused("passwords are never typed on LinkedIn or Google pages (the candidate's own accounts)")
+        blocked = self._gate("browser_type", {"ref": f"@{str(a.get('ref')).lstrip('@')}", "text": ""})
+        if blocked:
+            return self._refused(blocked)
+        self.password_fills += 1
+        try:
+            password = self._password_for(purpose, host)
+        except bitwarden.BitwardenUnavailable as e:
+            return self._bitwarden_refusal(e.reason, host)
+        submission_audit.register_secret(password)
+        try:
+            kept = self.browser.type_secret(a.get("ref"), password)
+        except cdp_browser.CdpError as e:
+            return self._refused("could not type into that field: " + submission_audit.scrub_passwords(str(e))[:120])
+        except Exception as e:  # nothing about the exception: it may have been raised with the password in flight
+            logger.warning("fill_password failed while typing (%s)", type(e).__name__)
+            return self._refused("could not type into that field (internal error)")
+        if not kept:
+            return self._refused("the page did not keep the typed password (the field changed or cleared it)")
+        return _text("filled")
+
+    def t_open_reset_link(self, a: dict) -> dict:
+        """The site's reset mail (Gmail, same gate as get_email_code), opened by CODE in this tab."""
+        self._need_browser()
+        if self.counts.get("open_reset_link", 0) > agent_driver.MAX_PASSWORD_RESET_ROUNDS:
+            return _error("No further password resets can be started for this job (request limit reached). "
+                          "If you cannot proceed, call finish with the reason.")
+        domain = re.sub(r"\s+", "", str(a.get("domain") or ""))
+        if not domain:
+            return _error("domain is required: the site's domain, e.g. the host of the page you are on.")
+        reply = agent_driver._resolve_password_reset(f"NEED_PASSWORD_RESET: {domain}", job_id=self.job_id)
+        match = re.search(r"^PASSWORD_RESET_LINK:\s*(\S+)", reply, re.M)
+        if not match:  # a refusal or a failure: its text carries no link
+            return _text(reply)
+        url = match.group(1)
+        self.hidden_urls.append(url)
+        blocked = self._gate("browser_navigate", {"url": url})
+        if blocked:
+            return _error(blocked)
+        self.browser.navigate(url)
+        self._close_listing_tab()
+        return _text(self.page_view("opened the password-reset link from the site's email (address hidden)",
+                                    hide_url=True)
+                     + "\n\n[jobo] Fill the new-password and confirm-password boxes with fill_password(ref, 'reset').")
 
     # -- finish ------------------------------------------------------------------
 

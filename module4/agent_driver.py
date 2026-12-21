@@ -79,8 +79,8 @@ VALID_STATUSES = {
 STATUS_EMAIL_APPLY = email_apply.STATUS
 EMAIL_APPLY_RE = re.compile(r"^EMAIL_APPLY:\s*(\S.*?)\s*$", re.MULTILINE)
 
-# `NEED_PASSWORD_RESET: <domain>` - the driver finds the reset link in Gmail
-# and hands back the link plus the standard password to set. 10 of 28 failures
+# `NEED_PASSWORD_RESET: <domain>` - the driver finds the reset link in Gmail and hands
+# back the link (no password: fill_password types a generated one). 10 of 28 failures
 # on the 2026-09-03 run were "account exists, password unknown" walls.
 PASSWORD_RESET_RE = re.compile(r"^NEED_PASSWORD_RESET:\s*\S+\s*$", re.MULTILINE | re.I)
 # A single form rarely needs more than one code; allow a couple of rounds for
@@ -738,9 +738,6 @@ def _resolve_field(
         )
     field_hint, value, index = parsed
     key = f"#{index}" if index else field_hint.strip().lower()
-    value, password_note = _enforce_account_password(
-        cdp_url, field_hint, value, index, form_filler=form_filler, job_id=job_id
-    )
 
     # A value picked from the list our own failure reply just offered is the
     # answer we asked for, not a 4th guess (Reputation 1464, GHO-72: told
@@ -819,8 +816,7 @@ def _resolve_field(
             key,
             result.note[:100],
         )
-    message = result.as_agent_message()
-    return f"{password_note}\n\n{message}" if password_note else message
+    return result.as_agent_message()
 
 
 def _norm_option(text: str) -> str:
@@ -862,75 +858,6 @@ def _is_password_field(kind: str, label: str) -> bool:
     if kind not in ("", "text"):
         return False
     return bool(_PASSWORD_LABEL_RE.search(label or "")) and "?" not in (label or "")
-
-
-def _enforce_account_password(
-    cdp_url: str, field_hint: str, value: str, index: int | None, *, form_filler, job_id: int
-) -> tuple[str, str]:
-    """A password field only ever gets the pipeline's standard password.
-
-    Wingtip job 818 (2026-10-03) typed three different made-up passwords
-    (three variations of "<FirstName>@Zeno2026!") into
-    an Avature registration form through this handoff. Any account created
-    that way is one no later run can sign in to. The intended policy
-    (password_reset.py) is ONE known password everywhere, so a
-    later run signs in instead of resetting again.
-
-    The exception is a portal listed in secrets.json `site_passwords`: an
-    earlier run already set a different password there (Wingtip 929), so that
-    one is the password its fields get.
-    """
-    from module4 import password_reset
-
-    try:
-        listed = form_filler.listed_field(cdp_url, index)
-    except Exception:
-        listed = None
-    kind, label = listed if listed else ("", "" if index else field_hint)
-    if not _is_password_field(kind, label) or re.search(
-        r"forgot|reset link|strength", label or field_hint, re.I
-    ):
-        return value, ""
-    site, recorded = _recorded_site_password(cdp_url, form_filler)
-    standard = recorded or password_reset.STANDARD_PASSWORD
-    if not standard or value == standard:
-        return value, ""
-    logger.warning(
-        "[%s] Password field %s: replacing an agent-chosen password with the "
-        "%s.",
-        job_id,
-        f"#{index}" if index else repr(field_hint),
-        f"one recorded for {site}" if recorded else "pipeline's standard one",
-    )
-    if recorded:
-        return standard, (
-            f"NOTE: the account on {site} already exists and an earlier run set its "
-            f"password to {standard}, so this field was set to {standard} instead of "
-            "the value you gave. Sign in with it; do not reset it or try others."
-        )
-    return standard, (
-        f"NOTE: account passwords are never invented. This field was set to the "
-        f"pipeline's standard password {standard} instead of the value you gave. "
-        f"Use exactly {standard} for the confirm-password field and for any later "
-        "sign-in on this portal. If the portal rejects it, report STATUS: stuck "
-        "quoting its password rule; do not try other passwords."
-    )
-
-
-def _recorded_site_password(cdp_url: str, form_filler) -> tuple[str, str]:
-    """(host, password) when an open tab is on a `site_passwords` portal."""
-    if not personal.site_passwords():
-        return "", ""
-    try:
-        tabs = form_filler._page_targets(cdp_url)
-    except Exception:
-        return "", ""
-    for tab in tabs:
-        host = (urllib.parse.urlsplit(str(tab.get("url") or "")).hostname or "").lower()
-        recorded = personal.site_password(host)
-        if recorded:
-            return host, recorded
-    return "", ""
 
 
 def _easy_apply_submit_refusal(label: str, *, cdp_url: str, job_id: int) -> str:
@@ -1054,11 +981,13 @@ def _resolve_slider(*, cdp_url: str, job_id: int) -> str:
 
 
 def _resolve_password_reset(line: str, *, job_id: int) -> str:
-    """Fetch a password-reset link from Gmail and tell the agent what to set.
+    """Fetch a password-reset link from Gmail for the agent.
 
-    The agent never sees the mailbox - it names a domain, the driver returns
-    exactly one URL plus the standard password. Same approval-gate shape as
-    the OTP handoff.
+    The agent never sees the mailbox - it names a domain, the driver returns exactly
+    one URL (the tool server opens it itself and never shows the raw link to the
+    model). Same approval-gate shape as the OTP handoff. The reply carries NO
+    password: the new password is generated and typed by code (tool_server's
+    fill_password, purpose "reset") and saved to Bitwarden first.
     """
     try:
         from module4 import password_reset
@@ -1094,20 +1023,6 @@ def _resolve_password_reset(line: str, *, job_id: int) -> str:
         )
 
     logger.info("[%s] Agent requested a password reset for %s.", job_id, domain)
-    recorded = personal.site_password(domain)
-    if recorded:
-        # Wingtip 1481 (2026-10-23): five runs reset this account to the
-        # standard password, which the portal refuses as one of the last 3,
-        # while the password set by Wingtip 929 on 2026-09-18 still worked.
-        logger.info("[%s] %s has a recorded account password; no reset.", job_id, domain)
-        return (
-            f"PASSWORD_RESET_NOT_NEEDED: the account on {domain} for {personal.email()} "
-            f"was set up by an earlier jobo run with the password {recorded}. Do not "
-            "open any reset link and do not request another reset. Go to the portal's "
-            f"normal sign-in page, sign in with {personal.email()} / {recorded}, and "
-            "continue the application. If that sign-in is refused, report STATUS: stuck "
-            "quoting the portal's message."
-        )
     # The mail needs a moment to land; the agent has just clicked "forgot
     # password" in the same turn it printed the directive.
     time.sleep(PASSWORD_RESET_WAIT_SEC)
@@ -1128,26 +1043,22 @@ def _resolve_password_reset(line: str, *, job_id: int) -> str:
             "'Reset password' control BEFORE asking. Most portals send NO mail "
             f"when no account exists for {personal.email()}, so the likeliest "
             "reason is that there is no account yet: do not request another "
-            "reset; create a new account (or continue as a new candidate) with "
-            f"password {password_reset.STANDARD_PASSWORD}. Report STATUS: stuck "
-            "only if the portal says an account already exists AND no reset "
-            "mail arrives."
+            "reset; create a new account (or continue as a new candidate) and "
+            "fill its password fields with fill_password(ref, 'create_account'). "
+            "Report STATUS: stuck only if the portal says an account already "
+            "exists AND no reset mail arrives."
         )
 
     logger.info(
         "[%s] Password reset link retrieved (subject=%r).", job_id, result.subject[:60]
     )
     return (
-        f"PASSWORD_RESET_LINK: {result.url}\n"
-        f"PASSWORD_TO_SET: {result.password}\n\n"
-        f"That link was just emailed by {result.sender or domain}. Navigate to it, "
-        f"set the password to EXACTLY {result.password} (in both the password and "
-        "confirm-password fields), then sign in with "
-        f"{personal.email()} / {result.password} and continue the application. "
-        "This is now the account's real password, so do not request another reset "
-        "for this domain. If the reset page refuses it as a password used before, "
-        "the account already has it: leave the reset page and sign in with "
-        f"{personal.email()} / {result.password} on the normal sign-in page."
+        f"PASSWORD_RESET_LINK: {result.url}\n\n"
+        f"That link was just emailed by {result.sender or domain}. Open it, then fill "
+        "the new-password and confirm-password fields with fill_password(ref, 'reset') "
+        "(the pipeline generates the password, saves it to Bitwarden first and types it: "
+        "you never see it) and sign in on the normal sign-in page with "
+        f"fill_password(ref, 'sign_in'). Do not request another reset for this domain."
     )
 
 

@@ -33,6 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from module4 import budget_guard, runner  # noqa: E402
 import test_session_limit as sl  # noqa: E402  (its fake-clock run_module4 harness)
 

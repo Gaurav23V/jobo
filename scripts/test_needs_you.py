@@ -53,6 +53,7 @@ os.environ.pop("JOBO_EMAIL_APPLY", None)
 
 from click.testing import CliRunner  # noqa: E402
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 import main as jobo_main  # noqa: E402
 from db import database  # noqa: E402
 from db.models import JobModel  # noqa: E402
@@ -96,6 +97,7 @@ Q_POSTAL = ("Northwind AI's Greenhouse form requires a Zip Code/Postal Code fiel
             "candidate facts and the hard rules forbid inventing")
 Q_ESSAY = 'Litware application requires "Describe a time you led a migration at a regulated bank", which is not in the candidate facts'
 SIGNIN_PW = "needs an account password: careers.fabrikam.example"
+SIGNIN_BW = "needs an account password: careers.fabrikam.example (Bitwarden is locked)"
 SIGNIN_OAUTH = "Contoso careers only offers Continue with Google sign-in"
 SIGNIN_ACCOUNT = "Account for Adatum already exists and the password reset email never arrived"
 SIGNIN_WALL = "No account could be created: Create Account does nothing on the Workday tenant"
@@ -203,6 +205,7 @@ def test_classification():
         ("a question with no true option", Q_NO_TRUE, needs_you.QUESTION),
         ("a postal code", Q_POSTAL, needs_you.QUESTION), ("an essay the facts cannot answer", Q_ESSAY, needs_you.QUESTION),
         ("the agent's own 'needs an account password'", SIGNIN_PW, needs_you.SIGNIN),
+        ("a password the vault could not give (Bitwarden locked)", SIGNIN_BW, needs_you.SIGNIN),
         ("sign-in only via Google", SIGNIN_OAUTH, needs_you.SIGNIN),
         ("existing account that cannot be recovered", SIGNIN_ACCOUNT, needs_you.SIGNIN),
         ("an account wall", SIGNIN_WALL, needs_you.SIGNIN), ("an undeliverable code", SIGNIN_CODE, needs_you.SIGNIN),
@@ -355,6 +358,7 @@ def test_runner_fresh():
             14: ("captcha_failed", "captcha_failed", CAPTCHA_FAILED, "captcha"),
             15: ("bot wall", "stuck", BOT_WALL, "captcha"),
             16: ("password wording", "stuck", SIGNIN_PW, "signin"),
+            18: ("Bitwarden locked", "stuck", SIGNIN_BW + " [model: m]", "signin"),
             17: ("external identity", "stuck", SIGNIN_OAUTH, "signin"),
         }
         outcomes = {}
@@ -368,12 +372,15 @@ def test_runner_fresh():
             check(f"{label}: listed as {kind}, nothing charged, should_apply kept",
                   r["status"].startswith("needs_you:") and n and n.kind == kind and r["attempts"] == 0
                   and r["should_apply"] is True and not r["applied"], str(r))
-        check("the run counts them as needs_you, not failed", result.needs_you == 7 and result.failed == 0 and result.dropped == 0,
+        n18 = needs_you.need_for_status(row(18)["status"])
+        check("the Bitwarden-locked job keeps its plain reason in the stored status",
+              n18 is not None and "Bitwarden is locked" in n18.reason and "Bitwarden" in n18.needed, str(row(18)))
+        check("the run counts them as needs_you, not failed", result.needs_you == 8 and result.failed == 0 and result.dropped == 0,
               f"needs_you={result.needs_you} failed={result.failed} dropped={result.dropped}")
         check("the breaker is told about the captcha / bot-wall verdicts (host failures) and about nothing else",
               sorted(a[1] for a in result.breaker_failures) == [14, 15], str(result.breaker_failures))
         check("the run details say NEEDS YOU with the reason",
-              sum("NEEDS YOU" in d for d in result.details) == 7 and any("Preferred pronouns" in d for d in result.details))
+              sum("NEEDS YOU" in d for d in result.details) == 8 and any("Preferred pronouns" in d for d in result.details))
         check("a listed job is not in the next queue", not ({j.id for j in query.list_jobs_to_apply(s)} & set(specs)))
 
         print("  -- a second run never gives them to an agent")

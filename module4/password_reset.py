@@ -3,9 +3,9 @@
 Why this exists
 ---------------
 The apply agent already has email access, so it can reset an unknown
-password itself. One fixed
-password, kept in the candidate's local config (personal/secrets.json or
-JOBO_ACCOUNT_PASSWORD), never in the code.
+password itself. The new password is generated and typed by code
+(module4/tool_server.py fill_password), saved to Bitwarden first: the model
+never sees it, and it is never in this module or in the candidate's config.
 
 On the 2026-09-03 run, 10 of 28 failures were the same wall: an ATS portal
 where an account already exists for the candidate's email and the password is
@@ -44,14 +44,8 @@ from typing import Optional
 from urllib.parse import unquote, urlsplit
 
 from module4 import otp_lookup
-from policy import personal
 
 logger = logging.getLogger(__name__)
-
-# The password every reset performed by this pipeline sets. Fixed and known so
-# a later run can simply SIGN IN instead of resetting again.
-# Read from personal/secrets.json (policy/personal.py). Never log it.
-STANDARD_PASSWORD = personal.account_password()
 
 # Tokens that mark a URL as the actual reset action rather than boilerplate.
 _RESET_URL_TOKENS = (
@@ -144,7 +138,6 @@ class ResetLinkResult:
     error: str = ""
     searched_query: str = ""
     candidates_seen: int = 0
-    password: str = STANDARD_PASSWORD
     notes: list[str] = field(default_factory=list)
 
     @property

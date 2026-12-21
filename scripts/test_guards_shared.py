@@ -119,17 +119,16 @@ def t4_chain_blocks() -> None:
     wall = guards.pre_call("browser_navigate", {"url": "https://geo.captcha-delivery.com/captcha/?x=1"})
     check("a DataDome page is refused", bool(wall), str(wall))
     check("an ordinary page is not", guards.pre_call("browser_navigate", {"url": "https://jobs.lever.co/acme/1"}) is None)
-    # account_guard names the standard password in its reply: the tool server skips it for a direct type.
-    pw = account_guard.expected_password()
-    if pw:
-        account_guard._REF_NAMES["e5"] = 'textbox "Phone"'
-        args = {"ref": "e5", "text": "Aa1!" + "x" * 10 + "Z9"}
-        with_account = guards.pre_call("browser_type", args, include_account=True)
-        without = guards.pre_call("browser_type", args, include_account=False)
-        check("a made-up password typed into a field is refused by account_guard",
-              bool(with_account) and "made-up password" in with_account, str(with_account))
-        check("include_account=False leaves account_guard out of the chain (its reply names the password)",
-              not without, str(without))
+    # Passwords: account_guard keeps no password state. A made-up password typed into a field is
+    # refused by the tool server's own password refusal (type_text / set_field), not by a guard.
+    account_guard._REF_NAMES["e5"] = 'textbox "Phone"'
+    args = {"ref": "e5", "text": "Aa1!" + "x" * 10 + "Z9"}
+    check("account_guard has no password state left",
+          not any(hasattr(account_guard, n) for n in ("expected_password", "STANDARD_PASSWORD", "SITE_PASSWORDS")))
+    check("a made-up password typed into a field is no longer judged by a guard (the tool server refuses it)",
+          guards.pre_call("browser_type", args, include_account=True) is None
+          and guards.pre_call("browser_type", args, include_account=False) is None)
+    check("the shape detection the tool server uses is still there", account_guard._looks_invented_password(args["text"]))
     check("a guard that raises fails open (no tool is broken by a guard bug)", _fails_open())
     guards.reset_job_state()
 

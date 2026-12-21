@@ -1,4 +1,4 @@
-"""The person jobo applies for: contact details, profile, resume and password.
+"""The person jobo applies for: contact details, profile and resume.
 
 Nothing personal lives in the code. Everything about the candidate is read from
 a local, gitignored directory (``personal/`` at the repo root, or the directory
@@ -11,9 +11,10 @@ named by ``JOBO_PERSONAL_DIR``):
     personal/profile.md         module3 profile (intro, experience, projects)
     personal/resume.tex         base LaTeX resume (module3 tailors a copy)
     personal/resume.pdf         compiled base resume (fallback upload)
-    personal/secrets.json       {"account_password": "..."} - the one password
-                                jobo uses for every job-site account it creates
-                                or resets. Keep it mode 600.
+    personal/secrets.json       no longer holds job-site passwords (they live only
+                                in Bitwarden, see module4/bitwarden.py). Old
+                                `account_password` / `site_passwords` keys are
+                                ignored; `jobo passwords import` moves them.
 
 ``personal.example/`` (committed) holds the same files for a fictional person.
 ``./setup.sh`` writes ``personal/`` from your answers.
@@ -42,8 +43,6 @@ PROFILE_FILE = "profile.md"
 RESUME_TEX_FILE = "resume.tex"
 RESUME_PDF_FILE = "resume.pdf"
 SECRETS_FILE = "secrets.json"
-
-PASSWORD_ENV = "JOBO_ACCOUNT_PASSWORD"
 
 
 def personal_dir() -> Path:
@@ -219,46 +218,31 @@ def resume_pdf_path() -> Path:
     return path(RESUME_PDF_FILE)
 
 
-def account_password() -> str:
-    """The single password jobo uses for job-site accounts.
+def legacy_secret_passwords() -> tuple[str, dict[str, str]]:
+    """Old job-site passwords still sitting in secrets.json: (standard, {host: pw}).
 
-    ``JOBO_ACCOUNT_PASSWORD`` wins; otherwise personal/secrets.json. Never log
-    or print the return value.
+    Job-site passwords now live only in Bitwarden and jobo ignores these keys.
+    The one reader left is ``jobo passwords import`` (and the doctor warning),
+    which moves them into the vault. secrets.json only: no environment variable.
+    Never log or print the values.
     """
-    env = os.environ.get(PASSWORD_ENV, "")
-    if env:
-        return env
-    return str(_load_json(str(path(SECRETS_FILE))).get("account_password", "") or "")
+    data = _load_json(str(path(SECRETS_FILE)))
+    standard = str(data.get("account_password") or "")
+    raw = data.get("site_passwords")
+    sites: dict[str, str] = {}
+    if isinstance(raw, dict):
+        sites = {
+            str(host).lower().strip(" ."): str(pw)
+            for host, pw in raw.items()
+            if "." in str(host).strip(" .") and pw
+        }
+    return standard, sites
 
 
-def site_passwords() -> dict[str, str]:
-    """Hosts whose existing account has a password other than account_password().
-
-    ``site_passwords`` in secrets.json maps a host to the password an earlier
-    jobo run set there before the one-password rule (Wingtip 929, 2026-09-18,
-    reset that account to a variant). Such a portal refuses to take the
-    standard password back ("must differ from your previous 3 passwords"), so
-    the recorded one is the only way in. Never log or print the values.
-    """
-    raw = _load_json(str(path(SECRETS_FILE))).get("site_passwords")
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        str(host).lower().strip(" ."): str(pw)
-        for host, pw in raw.items()
-        if "." in str(host).strip(" .") and pw
-    }
-
-
-def site_password(host: str) -> str:
-    """The recorded password for `host` (or a parent/child of it), else ""."""
-    host = (host or "").lower().strip(" .")
-    if "." not in host:
-        return ""
-    for site, pw in site_passwords().items():
-        if host == site or host.endswith("." + site) or site.endswith("." + host):
-            return pw
-    return ""
+def has_legacy_passwords() -> bool:
+    """True if secrets.json still holds an account_password or site_passwords."""
+    standard, sites = legacy_secret_passwords()
+    return bool(standard or sites)
 
 
 def reload() -> None:

@@ -117,12 +117,16 @@ the only apply runner; the earlier Hermes runner was removed after commit
   is charged. `jobo doctor` runs the same checks, and `./setup.sh` reports them.
   `JOBO_APPLY_RUNNER` is gone: unset or `opencode` is accepted, anything else
   (including `hermes`) is an error.
-- No account password is ever given to the model: password inputs are refused
-  by their live type and there is no password-reset tool yet, so a form that
-  needs an account password ends `stuck` ("needs an account password") until
-  that is built. Emailed codes (`get_email_code`) are on: jobo's own code reads
-  recent mail from your Gmail with a sender filter and a fresh time window, and
-  the model only receives the code. `JOBO_MAIL_TOOLS=0` turns the tool off.
+- The model never sees a job-site password. The ordinary typing tools refuse
+  every password input (checked on the live page), and the `fill_password` tool
+  takes only the field and its purpose (`sign_in`, `create_account`, `reset`);
+  jobo's own code gets the password from Bitwarden, types it, and answers
+  `filled` or `refused: <reason>`. See "Job-site passwords (Bitwarden)" below.
+  If Bitwarden is locked the job goes on the needs-you list. Emailed codes
+  (`get_email_code`) and password-reset links (`open_reset_link`) are on:
+  jobo's own code reads recent mail from your Gmail with a sender filter and a
+  fresh time window; the model only receives the code, or the page the reset
+  link opens (never the link). `JOBO_MAIL_TOOLS=0` turns both tools off.
 - Per-job logs (the event stream and the tool server's call log, passwords
   scrubbed) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
   `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until`; `JOBO_TOOL_MAX_CALLS`
@@ -144,8 +148,8 @@ the only apply runner; the earlier Hermes runner was removed after commit
 - Code, not the model, does the fiddly parts: uploading this job's resume,
   choosing dropdown values (`module4/answer_book.py`), reading the one-time
   codes that application sites email you (`module4/otp_lookup.py`, which reads
-  only recent codes from your Gmail). Typing a job-site account password is not
-  built yet (see below).
+  only recent codes from your Gmail), and typing job-site passwords out of
+  Bitwarden (`module4/bitwarden.py`).
 - Captchas and bot checks are **not** bypassed. A job behind one is skipped and
   recorded (`module4/blockers.py`). Each job gets at most 3 attempts
   (`JOBO_APPLY_MAX_ATTEMPTS`), each with a limited number of model steps
@@ -251,6 +255,9 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - **OpenCode** (`opencode`, https://opencode.ai), signed in with `opencode auth login`
   (Claude Agent for the apply model, OpenCode for the fallback model), for the apply
   agent.
+- The **Bitwarden CLI** (`bw`) and a Bitwarden account, for the passwords of
+  job-site accounts (see "Job-site passwords (Bitwarden)"). Jobs that never meet a
+  password field run without it.
 - **LaTeX** (`latexmk`, `pdflatex`) for resumes and **pandoc** for cover letters.
 - A **Google Cloud project of your own** with the Gmail API enabled and a
   Desktop-app OAuth client. Nothing is shared; `./setup.sh` lists the steps.
@@ -280,10 +287,10 @@ and it asks before replacing a file.
 4. **Resume**: the path to your LaTeX resume (or start from the bundled
    template). It must have `Programming Skills` and `Projects` sections; these
    are the only parts triage tailors. Compiled to `personal/resume.pdf`.
-5. **Job-site account password**: the one password for job-site accounts, stored
-   in `personal/secrets.json` (mode 600). The OpenCode apply tools refuse every
-   password field today, so this password is not typed anywhere until the
-   Bitwarden password tool lands; jobs that need an account end `stuck`.
+5. **Job-site passwords**: asks for nothing and stores nothing. It prints how
+   Bitwarden is used (see "Job-site passwords (Bitwarden)") and writes an empty
+   `personal/secrets.json` if there is none. If an old `secrets.json` still holds
+   passwords it tells you to run `jobo passwords import`.
 6. **Gmail**: how to create your own OAuth client, then the path to its JSON
    and a browser sign-in (`auth_manual.py`).
 7. **jobo's browser**: creates the browser profile and opens it so you can sign
@@ -327,8 +334,8 @@ $ ./setup.sh --non-interactive --answers setup.answers.example.json --skip-insta
 Steps that need a real login (Gmail, LinkedIn, `gh repo create`) are always
 skipped in this mode; run `./setup.sh` interactively once for those. Cron is
 only installed when `install_cron` is `true`, and existing files are kept unless
-`overwrite` is `true`. Prefer `account_password_env` (the name of an environment
-variable holding the password) over writing the password into the file.
+`overwrite` is `true`. The answers file has no password: an old `account_password`
+key in it is ignored with a note.
 
 ### Checking the machine: `jobo doctor`
 
@@ -405,6 +412,7 @@ use most:
 | `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
 | `jobo status [--run ID] [--last N] [--json]` | one short summary of the latest pipeline run (or `--run <stamp>`; `--last N` gives one line per run): what was collected, filtered, scored and applied, new employer replies, the jobs that need you (with links) and any problems, including a missed scheduled run. Read-only and local: nothing is sent anywhere |
 | `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
+| `jobo passwords import [--yes]` | move the old passwords from `personal/secrets.json` into Bitwarden. Without `--yes` it is a dry run that prints only host names and what it would do, never a password |
 | `jobo doctor [--offline] [--json]` | check the machine |
 
 **`jobo apply --dry-run` is not a dry run.** It still runs the real apply agent
@@ -542,9 +550,71 @@ Everything about you lives in `personal/` at the repo root. It is gitignored and
 | `profile.md` | your profile for triage: introduction, what you want next, experience, and a `# Projects` section where each `## Heading` is one project |
 | `resume.tex` | your base LaTeX resume. Triage only replaces its `Programming Skills` and `Projects` sections |
 | `resume.pdf` | the compiled base resume, uploaded when no tailored one is made |
-| `secrets.json` | `{"account_password": "..."}`: the one password for job-site accounts. Keep it mode 600. `JOBO_ACCOUNT_PASSWORD` in the environment works too. It is never typed: every password field is refused, and the tool server also refuses this real password, until the Bitwarden password tool lands; jobo only uses it to scrub it from logs and to refuse a made-up one |
+| `secrets.json` | `{}`: holds no job-site password any more (they live only in Bitwarden). An old `account_password` or `site_passwords` key is ignored; `jobo doctor` warns and `jobo passwords import` moves it into Bitwarden. Keep the file mode 600 until the old keys are gone |
 
 Keep these files truthful. The apply agent copies from them into real forms.
+
+### Job-site passwords (Bitwarden)
+
+Job-site passwords live only in Bitwarden. jobo's own code fetches and types
+them; the apply agent only names the field and why (`fill_password(ref,
+purpose)`) and gets back `filled` or `refused: <reason>`. It never receives the
+password, its length, a hint, or which item was used, and jobo scrubs every
+password it handles from tool replies, logs and the audit record. The apply
+agent runs in a process that has no Bitwarden session in its environment.
+
+**One-time setup**
+
+1. Install the Bitwarden CLI (`bw`, https://bitwarden.com/help/cli/) and run
+   `bw login`.
+2. Unlock it and give jobo the session key, either way:
+   - `bw unlock --raw > ~/.config/jobo/bw_session`, then `chmod 600
+     ~/.config/jobo/bw_session` (jobo refuses a session file that is group- or
+     world-readable, a symlink, or inside the repo), or
+   - `export BW_SESSION=...` in the shell that starts jobo (cron needs the file).
+3. Create a login item named exactly `jobo job-site password` (change the name
+   with `JOBO_BW_STANDARD_ITEM`). Its password is the one jobo uses for every
+   new account it creates. There must be exactly one such item.
+   Already have passwords in `personal/secrets.json` from an earlier version?
+   Run `jobo passwords import` instead: it is a dry run that prints only host
+   names and what it would create; `jobo passwords import --yes` writes the
+   standard item and one login item per recorded site (existing ones are
+   skipped). The old keys stay in `secrets.json` but jobo ignores them; delete
+   them once the import looks right.
+4. Run `jobo doctor`: the `Bitwarden` row says whether `bw` is installed, logged
+   in, unlocked and the standard item is there. It is a warning, not a failure.
+
+**What jobo does with it**
+
+- *Sign in*: the item for the site, else the standard password. A site's item
+  is a login whose URI has exactly the host of the page the password field is on
+  (lowercase, `www.` removed). Subdomains are different sites: one
+  `*.myworkdayjobs.com` employer never gets another's password. If two items
+  match, the one whose username is your email wins; if that does not decide it,
+  the job needs you.
+- *New account*: jobo first saves a login item for the host and your email
+  (the standard password) to Bitwarden, and only then types it. If the save
+  fails nothing is typed. The item exists even if the site then rejects the
+  form; its notes say so.
+- *Password reset*: jobo generates a new password in code, saves it to the
+  site's item first (the old password stays in the item's password history,
+  or a new item is made), then types it into the new and confirm fields.
+  `open_reset_link` reads the site's reset mail from your Gmail and opens the
+  link; the model sees only the page.
+- *Bitwarden locked, logged out, unreachable, or the standard item missing*:
+  the job goes on the `jobo needs` list with a plain reason (for example
+  "Bitwarden is locked"), is never charged an attempt and is never retried by
+  itself. Unlock, then `jobo needs answer <job> done` to queue it once more.
+  Jobs that meet no password field are not affected. A guessed or old password
+  is never used as a fallback.
+
+| Setting | Default | What |
+| ------- | ------- | ---- |
+| `JOBO_BW_BIN` | `bw` on `PATH` | the Bitwarden CLI binary |
+| `JOBO_BW_SESSION_FILE` | `~/.config/jobo/bw_session` | file holding the unlock session key (mode 600); `BW_SESSION` in the environment wins |
+| `JOBO_BW_STANDARD_ITEM` | `jobo job-site password` | name of the item holding the password for new accounts |
+| `JOBO_BW_LOCK_FILE` | `~/.config/jobo/bw.lock` | lock file that makes parallel apply workers take turns with `bw` |
+| `JOBO_BW_TIMEOUT_SEC` | `45` | seconds before a `bw` call is given up (the job then needs you) |
 
 ### `.env`
 
@@ -677,10 +747,9 @@ counts and file names, never the matched value.
 - **OpenCode and Claude Code change.** A new OpenCode or Claude Code release can
   break the apply stage; the apply preflight (`jobo doctor`) catches a missing binary,
   sign-in or model, not a changed event format.
-- **Your accounts.** jobo reads one-time codes from your Gmail. The stored
-  job-site password is not typed by the OpenCode tools yet (they refuse password
-  fields until the Bitwarden password tool lands); when it is, use a password you
-  use nowhere else.
+- **Your accounts.** jobo reads one-time codes and reset links from your Gmail
+  and types job-site passwords out of your Bitwarden vault. The new-account
+  password is one password for many sites: use one you use nowhere else.
 - **One machine, one run at a time.** It needs the machine on and the desktop
   session logged in at the cron times. Linux only, tested on one setup.
 - **No warranty.** See [LICENSE](LICENSE).

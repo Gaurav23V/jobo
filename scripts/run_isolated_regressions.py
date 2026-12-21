@@ -55,6 +55,8 @@ REPO = Path(__file__).resolve().parents[1]
 # test_opencode_fallback_e2e starts the real `opencode` binary (against a fake provider) and a
 # real Chrome, and this runner replaces JOBO_OPENCODE_BIN and refuses opencode processes.
 # Run them by hand (their docstrings say how), once before merging a change to the apply runner.
+# Also not registered: test_bitwarden_opencode_e2e (real `opencode run` against a fake provider, a real Chrome and the
+# stub vault; run it by hand once before merging a change to fill_password or the driver's environment handling).
 # Also not registered: test_escalated_budget_not_retryable. Its replay section reads job 936 from the
 # real data/jobs.db and prints SKIP when that row is absent (always, on a fresh checkout), and this
 # runner fails any suite that prints a SKIP line.
@@ -84,7 +86,7 @@ SUITES = (
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',
     'test_jobfound_stages', 'test_run_report', 'test_hcaptcha_walls', 'test_identity_walls', 'test_address_park',
-    'test_emailed_mail_lookup', 'test_reset_link_hosts', 'test_site_passwords',
+    'test_emailed_mail_lookup', 'test_reset_link_hosts', 'test_legacy_passwords',
     'test_workday_source_prompt', 'test_workday_step_budget',
     'test_external_resume_gate',
     'test_email_apply',
@@ -114,6 +116,9 @@ SUITES = (
     'test_run_status',
     'test_needs_you',
     'test_account_setup_budget',
+    'test_bitwarden_client',
+    'test_bitwarden_import',
+    'test_bitwarden_passwords',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',
@@ -140,6 +145,7 @@ SELF_ISOLATED = {
     'test_greenhouse_select_notice',
     'test_paylocity_modal_upload',
     'test_opencode_tool_server',
+    'test_bitwarden_passwords',
 }
 UNITTEST_SUITES = {'test_clicker', 'test_upload_stability', 'test_field_clear',
                    'test_workday_click_filter', 'test_workday_create_account'}
@@ -336,6 +342,13 @@ class Guards:
             driver = Path(argv[1]).resolve()
             if driver.name == 'cli.js' and 'playwright/driver/package' in str(driver):
                 return
+        # The stub Bitwarden CLI, run by the Bitwarden suites against a throwaway vault, and `main.py passwords
+        # import` (test_bitwarden_import). The real `bw` is never allowed: only this one script is.
+        if exe == (REPO / 'scripts' / 'fake_bw.py').resolve():
+            return
+        if exe == Path(sys.executable).resolve() and argv[1:2] and Path(argv[1]).resolve() == REPO / 'main.py' \
+                and argv[2:4] == ['passwords', 'import']:
+            return
         browser = exe == self.launcher.resolve() or exe.name in {
             'chromium', 'chromium-browser', 'chrome', 'chrome-headless-shell',
         }
@@ -426,6 +439,7 @@ def child(name: str, root: Path, port: int) -> int:
     guards = Guards(root, port, Path(os.environ['JOBO_CHROME_BIN']))
     guards.install()
     sys.path.insert(0, str(REPO))
+    sys.path.insert(0, str(REPO / 'scripts'))  # sibling helpers such as bw_test_support
     sys.argv = [str(REPO / 'scripts' / (name + '.py'))]
     code = 1
     try:

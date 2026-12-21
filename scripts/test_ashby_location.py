@@ -15,8 +15,8 @@ Blueyonder 2502 (Ashby, 2026-10-31) ended stuck with nothing sent:
 [1] form_filler against scripts/ashby_location_probe.html (the Ashby shape),
     in a self-launched headless Chromium on a random port; never the
     production browser or a real site. Checks read the page's own state.
-[2] the field handoff (_resolve_field) leaves an essay box's answer alone and still puts the
-    standard password into real password fields.
+[2] the field handoff (_resolve_field) leaves an essay box's answer alone, and no longer rewrites a
+    password field's value into a "standard password" (passwords come only from Bitwarden now).
 [3] the label-based password detection (account_guard.is_password_ref, agent_driver._is_password_field) makes
     the same call from a snapshot / listing: essay boxes mentioning "Password" are not password fields.
 """
@@ -31,12 +31,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from module4 import agent_driver, password_reset  # noqa: E402
+from module4 import agent_driver  # noqa: E402
 from module4 import form_filler as f  # noqa: E402
 
 PROBE = Path(__file__).with_name("ashby_location_probe.html")
 RESULTS: list[bool] = []
-STANDARD = "Example#Pass2026"
+SENTINEL = "Example#Pass2026"  # a made-up password: must never be injected into a reply or a field
 
 
 def check(name, ok, detail=""):
@@ -124,7 +124,7 @@ def browser_checks():
 
 
 def driver_checks():
-    print("\n[2] field handoff: an essay box keeps its answer, password fields get the standard one")
+    print("\n[2] field handoff: an essay box keeps its answer, a password field is no longer rewritten")
     calls = []
     labels = {
         25: ("text", "Why 9Password?"),
@@ -135,13 +135,10 @@ def driver_checks():
         5: ("text", "Confirm Password"),
         6: ("text", "Do you use a password manager?"),
     }
-    saved = (f.set_field, f.listed_field, password_reset.STANDARD_PASSWORD,
-             agent_driver._recorded_site_password, agent_driver._made_up_value_refusal)
+    saved = (f.set_field, f.listed_field, agent_driver._made_up_value_refusal)
     f.listed_field = lambda cdp_url, index: labels.get(index)
     f.set_field = lambda *a, **k: calls.append(a[2]) or f.SetFieldResult(
         ok=True, field_name="x", value=a[2], matched="m", strategy="s")
-    password_reset.STANDARD_PASSWORD = STANDARD
-    agent_driver._recorded_site_password = lambda *a, **k: ("", "")
     agent_driver._made_up_value_refusal = lambda *a, **k: ""
     try:
         def run(line):
@@ -153,19 +150,20 @@ def driver_checks():
         for n in (25, 26, 27, 6):
             msg, typed = run(f"NEED_FIELD: #{n} = {essay}")
             check(f"#{n} {labels[n][1]!r}: the answer is typed as given",
-                  typed == essay and STANDARD not in msg, f"typed={typed!r}")
+                  typed == essay and SENTINEL not in msg, f"typed={typed!r}")
         msg, typed = run(f"NEED_FIELD: Why 9Password? = {essay}")
         check("a prose hint naming the essay box keeps its answer", typed == essay, repr(typed))
 
         for n in (3, 4, 5):
             msg, typed = run(f"NEED_FIELD: #{n} = Alex@Invented2026!")
-            check(f"#{n} {labels[n][1]!r}: an invented password becomes the standard one",
-                  typed == STANDARD and "never invented" in msg, f"typed={typed!r}")
-        msg, typed = run("NEED_FIELD: Password = Alex@Invented2026!")
-        check("a prose hint 'Password' still gets the standard one", typed == STANDARD, repr(typed))
+            check(f"#{n} {labels[n][1]!r}: no standard password injected, no password note in the reply",
+                  typed != SENTINEL and SENTINEL not in msg and "never invented" not in msg and "NOTE:" not in msg,
+                  f"typed={typed!r}")
+        check("the old standard-password rewrite helpers are gone",
+              not hasattr(agent_driver, "_enforce_account_password")
+              and not hasattr(agent_driver, "_recorded_site_password"))
     finally:
-        (f.set_field, f.listed_field, password_reset.STANDARD_PASSWORD,
-         agent_driver._recorded_site_password, agent_driver._made_up_value_refusal) = saved
+        (f.set_field, f.listed_field, agent_driver._made_up_value_refusal) = saved
 
 
 def guard_checks():

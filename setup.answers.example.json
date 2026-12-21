@@ -1,5 +1,5 @@
 {
-  "_comment": "Answers for ./setup.sh --non-interactive --answers FILE (JSON). Fictional person; copy and edit. Steps that need a real login (Gmail sign-in, LinkedIn sign-in, gh repo create) are always skipped in this mode; cron is installed only when install_cron is true; existing files that would change are kept unless overwrite is true. Prefer account_password_env (name of an env var holding the password) over writing the password here.",
+  "_comment": "Answers for ./setup.sh --non-interactive --answers FILE (JSON). Fictional person; copy and edit. Steps that need a real login (Gmail sign-in, LinkedIn sign-in, gh repo create) are always skipped in this mode; cron is installed only when install_cron is true; existing files that would change are kept unless overwrite is true. Job-site passwords are not part of setup: they live only in Bitwarden (see README, Job-site passwords). An old account_password key in an answers file is ignored.",
   "full_name": "Alex Example",
   "first_name": "Alex",
   "email": "alex.example@example.com",
@@ -69,8 +69,6 @@
     }
   ],
   "resume_tex": "",
-  "account_password": "Example-Passw0rd!",
-  "account_password_env": "",
   "ollama_model": "qwen2.5:3b",
   "usage_limits": {"session": "0.30", "weekly": "0.50"},
   "install_playwright_chromium": false,

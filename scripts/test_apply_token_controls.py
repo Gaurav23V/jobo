@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO))
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
 from module4 import agent_driver, blockers, budget_guard, needs_you, preflight, query, runner  # noqa: E402
 from module4.guards import snapshot_filter as sf, tab_keeper as tk  # noqa: E402

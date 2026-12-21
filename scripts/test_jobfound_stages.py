@@ -48,6 +48,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 import module2.linkedin_fetch as m2_fetch  # noqa: E402
 import module2.ollama_client as m2_ollama  # noqa: E402
 import module2.runner as m2_runner  # noqa: E402
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
 from module2.query import list_jobs_for_enrichment  # noqa: E402
 from module3 import persist as m3_persist  # noqa: E402

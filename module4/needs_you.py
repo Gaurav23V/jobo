@@ -58,7 +58,7 @@ from dataclasses import asdict, dataclass
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import address_wall, blockers, captcha_walls, google_forms, identity_walls, sent_park
+from module4 import address_wall, bitwarden, blockers, captcha_walls, google_forms, identity_walls, sent_park
 
 STATUS_PREFIX = "needs_you:"
 ANSWERED_PREFIX = "answered:"
@@ -74,6 +74,9 @@ _AGENT_STATUSES = frozenset({"stuck", "captcha_failed", "captcha_wall"})
 PARK_STATUSES = frozenset({"needs_you", "needs_address", "needs_google_signin", "may_have_been_sent", "answered"})
 
 _NO_ACCOUNT_PASSWORD = re.compile(r"needs an account password", re.I)
+# The fixed Bitwarden reasons (module4/bitwarden.REASONS): the tool server finishes a job with
+# "needs an account password: <site> (<reason>)" when the vault cannot give or take a password.
+_BITWARDEN_REASONS = {r.lower(): r for r in bitwarden.REASONS}
 # "<site> requires <field>, which is not in the candidate facts" (the agent's
 # standard wording), also "requires X and Y, neither of which is in ...".
 _QUESTION_RE = re.compile(
@@ -147,6 +150,11 @@ def _make(kind: str, detail: str, *, question: str | None = None, link: str | No
         )
     elif kind == CAPTCHA:
         needed = "Apply on the site yourself, or skip it (jobo cannot pass the check)"
+    elif kind == SIGNIN and why in bitwarden.REASONS:
+        needed = (
+            f"Fix Bitwarden for jobo ({why}; see the README section 'Job-site passwords (Bitwarden)') and answer "
+            "'done' to queue the job once more; or sign in / create the account and apply yourself"
+        )
     elif kind == SIGNIN:
         needed = (
             "Sign in or create the account yourself and apply; or fix it for jobo (for example sign the apply "
@@ -156,6 +164,13 @@ def _make(kind: str, detail: str, *, question: str | None = None, link: str | No
         needed = "Check the employer's confirmation email or portal: did the application go through?"
     return Need(kind=kind, reason=reason, needed=needed, question=question, link=link, detail=_clean(detail, 500),
                 why=why)
+
+
+def bitwarden_reason(detail: str | None) -> str:
+    """The fixed Bitwarden reason a stuck verdict names ("Bitwarden is locked"), else "". Never a value:
+    only the texts of bitwarden.REASONS are ever returned."""
+    low = _clean(detail, 700).lower()
+    return next((orig for key, orig in _BITWARDEN_REASONS.items() if key in low), "")
 
 
 def extract_question(detail: str | None) -> str | None:
@@ -229,7 +244,7 @@ def need_for_outcome(status: str | None, detail: str | None, job_url: str | None
         or blockers._UNDELIVERABLE_CODE.search(d)
         or _NO_ACCOUNT_PASSWORD.search(d)
     ):
-        return _make(SIGNIN, d, link=job_url)
+        return _make(SIGNIN, d, link=job_url, why=bitwarden_reason(d) if _NO_ACCOUNT_PASSWORD.search(d) else "")
     if blockers._NO_WEB_FORM.search(d) and not blockers._email_apply_on():
         return None
     if blockers.bot_wall(d):

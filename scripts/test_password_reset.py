@@ -145,12 +145,10 @@ def main() -> int:
         got = pr.parse_request(line)
         check(f"parse {line.splitlines()[0][:34]!r}", got == want, str(got))
 
-    print("\n5. The password is the one the user specified")
-    check(
-        "standard password is Example-Passw0rd!",
-        pr.STANDARD_PASSWORD == "Example-Passw0rd!",
-        pr.STANDARD_PASSWORD,
-    )
+    print("\n5. No password lives in this module any more (Bitwarden + fill_password own them)")
+    check("no STANDARD_PASSWORD constant", not hasattr(pr, "STANDARD_PASSWORD"))
+    check("the result carries a link, never a password",
+          not hasattr(pr.ResetLinkResult(url="https://x.example/reset"), "password"))
 
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n{passed}/{len(results)} passed")

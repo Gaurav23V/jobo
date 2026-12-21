@@ -43,6 +43,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+import bw_test_support  # noqa: E402,F401  (stub bw, never the real vault: apply_preflight checks Bitwarden)
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
@@ -176,9 +177,9 @@ def test_guards():
     print("\n[3] guards (guards.pre_call, account_guard)")
     g = account_guard
     guards.reset_job_state()
-    check("guard password equals the pipeline's", g.STANDARD_PASSWORD == password_reset.STANDARD_PASSWORD)
-    check("guard secrets lookup equals policy/personal.py",
-          g.STANDARD_PASSWORD == personal.account_password() and g.SITE_PASSWORDS == personal.site_passwords())
+    check("the guard holds no password and reads no secrets.json (passwords live only in Bitwarden)",
+          not any(hasattr(g, n) for n in ("STANDARD_PASSWORD", "SITE_PASSWORDS", "_load_secrets"))
+          and not hasattr(password_reset, "STANDARD_PASSWORD"))
 
     def pre(tool, args):
         """The block message the pre-call chain gives a call, or None."""
@@ -241,9 +242,9 @@ def test_guards():
     check("signed-in LinkedIn page is not flagged", g.observe_result("browser_navigate", signed_in) is None)
     check("signed-in page clicks allowed", pre("browser_click", {"ref": "@e5"}) is None)
 
-    # Wingtip 818: invented passwords. The label-based detection tells the
-    # password inputs apart; the value swap itself happens in the field
-    # handoff (_enforce_account_password, [4]).
+    # Wingtip 818: invented passwords. The label-based detection tells the password
+    # inputs apart; typing into one is refused by the tool server (the model never types a
+    # password: fill_password does), so the guard itself no longer judges the value.
     guards.reset_job_state()
     form = json.dumps({"success": True, "url": "https://wingtip.avature.net/register",
                        "snapshot": '- textbox "Email *" [ref=e3]\n- textbox "Password *" [ref=e59]\n'
@@ -253,11 +254,10 @@ def test_guards():
           g.is_password_ref("@e59") and g.is_password_ref("@e60")
           and not g.is_password_ref("@e61") and not g.is_password_ref("@e3"))
     for bad in ("Alex@Zeno2026!", "Alex#Zeno2026Secure!", "AlexV2026!Secure"):
-        check(f"password field: {bad} passes the guard (the handoff swaps in the standard one)",
-              pre("browser_type", {"ref": "@e59", "text": bad}) is None)
-        check(f"unknown field: {bad} refused", bool(pre("browser_type", {"ref": "@e99", "text": bad})))
-    check("standard password allowed in the confirm box",
-          pre("browser_type", {"ref": "@e60", "text": g.STANDARD_PASSWORD}) is None)
+        check(f"{bad}: the guard no longer judges typed passwords (tool server refuses them)",
+              pre("browser_type", {"ref": "@e59", "text": bad}) is None
+              and pre("browser_type", {"ref": "@e99", "text": bad}) is None)
+        check(f"{bad}: still recognised as password-shaped for the tool server", g._looks_invented_password(bad))
     for ok in ("alex.example@example.com", "+1 555 0100", "https://github.com/example", "Python3.11",
                "24 LPA base", "Springfield City", "Node.js-18"):
         check(f"ordinary value allowed: {ok}", pre("browser_type", {"ref": "@e61", "text": ok}) is None)
@@ -271,7 +271,7 @@ def test_guards():
 
 
 def test_driver():
-    print("\n[4] tool server + handoff helpers: no LinkedIn/Google sign-in help, one password")
+    print("\n[4] tool server + handoff helpers: no LinkedIn/Google sign-in help")
     from module4 import otp_lookup
 
     looked_up = []
@@ -320,30 +320,15 @@ def test_driver():
         shutil.rmtree(tmp, ignore_errors=True)
         guards.reset_job_state()
 
-    # A field handoff into a password control gets the standard password.
-    seen = []
-
-    def fake_set(cdp_url, hint, value, index=None):
-        seen.append(value)
-        return form_filler.SetFieldResult(ok=True, field_name=hint, value=value, matched="Password *")
-
-    listing = form_filler.ListFieldsResult(ok=True, fields=[
-        form_filler.FieldInfo(index=1, label="Email *", kind="email", sig="a"),
-        form_filler.FieldInfo(index=2, label="Password *", kind="password", sig="b"),
-        form_filler.FieldInfo(index=3, label="Years of experience", kind="text", sig="c"),
-    ])
-    form_filler.remember_listing("http://x", listing)
-    with patch.object(form_filler, "set_field", side_effect=fake_set):
-        reply = agent_driver._resolve_field("NEED_FIELD: #2 = Alex@Zeno2026!", cdp_url="http://x",
-                                            job_id=818, failures={})
-        reply2 = agent_driver._resolve_field("NEED_FIELD: #3 = 1", cdp_url="http://x", job_id=818, failures={})
-        agent_driver._resolve_field("NEED_FIELD: Confirm Password = AlexV2026!Secure", cdp_url="http://y",
-                                    job_id=818, failures={})
-    std = password_reset.STANDARD_PASSWORD
-    check("invented password replaced by the standard one", seen[0] == std, seen[0])
-    check("agent is told why", "never invented" in reply and std in reply)
-    check("non-password field untouched", seen[1] == "1" and "never invented" not in reply2)
-    check("prose hint naming a password field is enforced too", seen[2] == std, seen[2])
+    # A field handoff no longer swaps in a "standard password": the model never types one, and the
+    # LinkedIn/Google password reset stays refused with no password in the reply.
+    check("the field handoff holds no standard-password swap",
+          not hasattr(agent_driver, "_enforce_account_password"))
+    from module4 import password_reset as pr
+    with patch.object(pr, "find_reset_link") as lookup:
+        refused = agent_driver._resolve_password_reset("NEED_PASSWORD_RESET: accounts.google.com", job_id=1007)
+    check("password reset for google.com refused too, mailbox untouched",
+          refused.startswith("PASSWORD_RESET_REFUSED") and not lookup.called, refused[:60])
 
 
 def test_blockers_and_reset():
@@ -583,4 +568,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        bw_test_support.cleanup()
