@@ -794,14 +794,37 @@ def test_misc():
 # =============================================================================
 # Round 1 of the review
 # =============================================================================
-CF_OUTAGES = [
-    "Cloudflare error 522: connection timed out reaching the origin",
-    "Cloudflare 503 Service Unavailable on the apply page, try again later",
-    "The page behind Cloudflare timed out three times",
-    "Cloudflare returned HTTP 524 for the application form",
+# (status, detail): an outage or a rate limit, not a bot check -> neither listed nor dropped
+OUTAGES = [
+    ("stuck", "Cloudflare error 522: connection timed out reaching the origin"),
+    ("stuck", "Cloudflare 503 Service Unavailable on the apply page, try again later"),
+    ("stuck", "The page behind Cloudflare timed out three times"),
+    ("stuck", "Cloudflare returned HTTP 524 for the application form"),
+    ("stuck", "Cloudflare Error 520: Web server is returning an unknown error"),
+    ("stuck", "Cloudflare status 502 Bad Gateway for the form"),
+    ("stuck", "ERR_CONNECTION_TIMED_OUT (behind Cloudflare)"),
+    ("stuck", "net::ERR_TIMED_OUT while loading the Cloudflare-hosted form"),
+    ("stuck", "Cloudflare rate limit hit: too many requests, try again later"),
+    ("captcha_failed", "Cloudflare error 522: connection timed out reaching the origin"),
+    ("captcha_failed", "rate limit exceeded, try again in 10 minutes"),
+    ("captcha_failed", "Too many requests: HTTP 429, try again in 5 minutes"),
+    ("captcha_wall", "Cloudflare 503 Service Unavailable, try again later"),
 ]
-CF_REAL = [BOT_WALL, "Cloudflare Turnstile checkbox never completes; bot protection blocks the form",
-           "Cloudflare Turnstile widget errors out (600010) and never issues a token"]
+# (status, detail): a bot check the agent cannot pass -> listed as a captcha, never dropped
+BOT_CHECKS = [
+    ("stuck", BOT_WALL),
+    ("stuck", "Cloudflare Turnstile checkbox never completes; bot protection blocks the form"),
+    ("stuck", "Cloudflare Turnstile widget errors out (600010) and never issues a token"),
+    ("stuck", "Cloudflare Turnstile stuck for 500 seconds without a token"),
+    ("stuck", "Cloudflare bot protection on job 512 board page"),
+    ("stuck", "Cloudflare keeps looping its checkbox on the job 512 board page for 500 seconds"),
+    ("stuck", "Cloudflare is temporarily blocking this browser"),
+    ("stuck", "Turnstile challenge failed, verification timed out"),
+    ("stuck", "Cloudflare asks to verify you are human and the check times out"),
+    ("captcha_failed", "Cloudflare Turnstile challenge failed, verification timed out"),
+    ("captcha_failed", CAPTCHA_FAILED),
+    ("captcha_failed", "Cloudflare bot protection is temporarily rejecting every attempt"),
+]
 
 
 def test_run_wide_and_breaker():
@@ -973,6 +996,9 @@ def test_detail_and_hints():
         gb = needs_you.need_for_status(row(803)["status"])
         check("the Google Form hint survives the same way", "(a Google Form behind Google sign-in)" in g.reason and gb.reason == g.reason
               and "(a Google Form behind Google sign-in)" in have[803], gb.reason)
+        check("a stored needs_you:signin for a Google Form links to the form, not the job page",
+              (gb.link or "").startswith("https://docs.google.com/forms/d/e/") and "link:   https://docs.google.com/forms/d/e/" in have[803]
+              and needs_you.need_for_status(row(806)["status"], "https://www.linkedin.com/jobs/view/806/").link.endswith("/806/"), str(gb.link))
         check("the hint is encoded in the stored status itself, still one prefix", row(802)["status"].startswith("needs_you:captcha (bot protection) |"),
               row(802)["status"][:60])
         check("a hint cannot break the stored format", needs_you.need_for_status(
@@ -1004,7 +1030,8 @@ def test_answer_values():
         for label, value, ok in [
             ("Address Line 1", "12 Rose Street", True), ("Street address", "12 rose   street", True),
             ("Address", "12 Rose Street, Springfield 560001", True),
-            ("City / Postal Code", "Springfield 560001", True), ("Postal Code", "560001", True), ("Pin Code", "560001", True),
+            ("City / Postal Code", "Springfield 560001", False),  # not postcode-shaped: only the code goes in a postal field
+            ("Postal Code", "560001", True), ("Pin Code", "560001", True),
             ("Postal Code", "560002", False), ("Pin Code", "560", False), ("Postal Code", "5600", False),
             ("Address Line 1", "99 Rose Street", False), ("Address Line 1", "98765 Elm Road", False),
             ("Postal Code", "1", False), ("Zip", "Rose", False), ("Address Line 1", "Rose Street", True),
@@ -1017,11 +1044,42 @@ def test_answer_values():
               not mv.entered_from_answers("56000", facts, postal=True) and not mv.entered_from_answers("rose", facts))
         check("the postal-code shortcut applies to postal fields only (address fields need a whole part)",
               not mv.entered_from_answers("560001", facts) and mv.entered_from_answers("560001", facts, postal=True))
+
+        print("  -- only address-labelled answers can feed a postal or street field (review round 2)")
+        for label, answer in (("Expected CTC", "1800000"), ("Phone", "9876543210"), ("Graduation year", "1998"),
+                              ("City", "Bangalore"), ("Notice period", "2 months, serving")):
+            personal.save_answer(label, answer)
+        facts3 = personal.candidate_facts() + "\n" + json.dumps(personal.candidate())
+        for label, value, ok in [
+            ("Pin Code", "Bangalore", False), ("Pin Code", "1800000", False), ("Postal Code", "9876543210", False),
+            ("Zip", "1998", False), ("Pin Code", "12 Rose Street", False), ("Postal Code", "Springfield 560001", False),
+            ("Pin Code", "560001", True), ("Postal Code", "560002", False), ("Postal Code", "560", False),
+            ("Address Line 1", "12 Rose Street", True), ("Street address", "12 Rose Street, Springfield 560001", True),
+            ("Address Line 1", "1998 Rose Street", False), ("Address Line 1", "9876543210", False),
+            ("Address Line 1", "Bangalore", True),  # no number in it: the street rule never refused a plain word
+            ("Address Line 1", "1800000 Rose Street", False),
+        ]:
+            got = (mv.refusal(label, value, facts3),
+                   guard.check_tool_call("browser_type", {"ref": "e1", "text": value}, lambda r, lb=label: f"textbox {lb}") is not None)
+            check(f"{label!r} <- {value!r}: {'allowed' if ok else 'refused'} by both guards with pay, phone, year and city answers saved",
+                  (got[0] == "") == ok and (not got[1]) == ok, str(got))
+        plain = "Candidate facts:\n- PIN code: 110001\n- Expected salary: 1800000\n"
+        with_answers = plain + "\nAnswers you gave jobo (jobo needs answer; reuse them on any form):\n- Expected CTC: 2200000\n- Phone: 9876543210\n"
+        check("a postal line in the plain facts still allows its code, but an answer's digits never pass as a code",
+              mv.refusal("Pin Code", "110001", with_answers) == "" and mv.refusal("Pin Code", "2200000", with_answers) == "postal"
+              and mv.refusal("Pin Code", "9876543210", with_answers) == "postal")
+        check("... and a number that is only in an answer is not a known street number either",
+              mv.refusal("Address Line 1", "2200000 Elm Road", with_answers) == "address")
+        check("postcode shapes: digits, UK, Canada, NL, hyphenated; not words, not 11+ characters",
+              all(mv._looks_like_postcode(v) for v in ("560001", "sw1a 1aa", "k1a 0b1", "1234 ab", "12345-6789", "101"))
+              and not any(mv._looks_like_postcode(v) for v in ("bangalore", "12 rose street", "12345678901", "56", "rose 12 street")))
+        check("an address answer whose label names a postal code works the same (label 'PIN code')",
+              mv.refusal("Pin Code", "560009", "Answers you gave jobo (x):\n- PIN code: 560009\n") == "")
         check("given_answers reads the header the CLI writes", personal.ANSWERS_HEADER.startswith(mv.ANSWERS_HEADER_PREFIX)
               and mv.given_answers(facts) == ["12 Rose Street, Springfield 560001"], str(mv.given_answers(facts)))
-        personal.save_answer("Notes", "line one, part a\nline two")
+        personal.save_answer("Mailing address", "line one, part a\nline two")
         facts2 = personal.candidate_facts()
-        check("a multi-line answer: each line / comma part is a whole part, a line cut in the middle is not",
+        check("a multi-line address answer: each line / comma part is a whole part, a line cut in the middle is not",
               mv.entered_from_answers("line two", facts2) and mv.entered_from_answers("part a", facts2)
               and not mv.entered_from_answers("line one, part", facts2), str(mv.given_answers(facts2)))
         FACTS.write_text(base)
@@ -1032,24 +1090,30 @@ def test_answer_values():
 
 
 def test_cloudflare_outage():
-    print("\n[13] a Cloudflare outage page is neither listed nor dropped: an ordinary charged retry")
-    for d in CF_OUTAGES:
-        check(f"not listed, not dropped: {d[:50]}", needs_you.need_for_outcome("stuck", d) is None
-              and blockers.permanent_reason("stuck", d) is None)
-    check("... also under captcha_failed / captcha_wall",
-          needs_you.need_for_outcome("captcha_failed", CF_OUTAGES[0]) is None and blockers.permanent_reason("captcha_failed", CF_OUTAGES[0]) is None
-          and needs_you.need_for_outcome("captcha_wall", CF_OUTAGES[1]) is None)
-    for d in CF_REAL:
-        n = needs_you.need_for_outcome("stuck", d)
-        check(f"a real bot check is still listed: {d[:50]}", n is not None and n.kind == "captcha" and blockers.permanent_reason("stuck", d) is None)
+    print("\n[13] outage vs bot check: an outage page or rate limit is an ordinary retry, a bot check is listed")
+    for st, d in OUTAGES:
+        check(f"outage, not listed and not dropped: {st}: {d[:56]}",
+              needs_you.need_for_outcome(st, d) is None and blockers.permanent_reason(st, d) is None
+              and not blockers.bot_wall(d) and blockers.site_outage(d))
+    for st, d in BOT_CHECKS:
+        n = needs_you.need_for_outcome(st, d)
+        check(f"bot check, listed as a captcha: {st}: {d[:56]}",
+              n is not None and n.kind == "captcha" and blockers.permanent_reason(st, d) is None and not blockers.site_outage(d))
+    check("a bare number is not an HTTP status ('job 512', '500 seconds', '503 jobs')",
+          not blockers.site_outage("Cloudflare bot protection on job 512 board page; 500 seconds; 503 jobs listed"))
     s = make_session()
     try:
-        add_job(s, 951, url="https://jobs951.example.org/apply")
-        add_job(s, 952, url="https://jobs952.example.org/apply")
-        result = run_with(s, {951: Outcome(status="stuck", detail=CF_OUTAGES[0]), 952: Outcome(status="stuck", detail=BOT_WALL)})
-        check("runner: the outage is charged once and retried later (not listed, not dropped)",
+        for jid in (951, 952, 953, 954):
+            add_job(s, jid, url=f"https://jobs{jid}.example.org/apply")
+        run_with(s, {951: Outcome(status="stuck", detail=OUTAGES[0][1]), 952: Outcome(status="stuck", detail=BOT_WALL),
+                              953: Outcome(status="captcha_failed", detail="rate limit exceeded, try again in 10 minutes"),
+                              954: Outcome(status="captcha_failed", detail="Cloudflare Turnstile challenge failed, verification timed out")})
+        check("runner: an outage is charged once and retried later (not listed, not dropped)",
               row(951)["attempts"] == 1 and row(951)["should_apply"] is True and not needs_you.is_listed(row(951)["status"]), str(row(951)))
-        check("runner: the genuine bot wall next to it is listed, uncharged", row(952)["attempts"] == 0 and needs_you.is_listed(row(952)["status"]))
+        check("runner: a captcha_failed that is a rate limit is the ordinary CHARGED retry too (attempt 1, still wanted)",
+              row(953)["attempts"] == 1 and row(953)["should_apply"] is True and not needs_you.is_listed(row(953)["status"]), str(row(953)))
+        check("runner: a genuine bot wall and a failed challenge are listed, uncharged",
+              all(row(i)["attempts"] == 0 and needs_you.need_for_status(row(i)["status"]).kind == "captcha" for i in (952, 954)))
     finally:
         s.close()
 

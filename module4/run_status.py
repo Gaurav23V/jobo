@@ -126,12 +126,8 @@ STAGE_NAMES = {
 }
 QUIET_VERDICTS = {"OK", "DISABLED"}
 
-# Parks that only wait (nothing for the person to answer): counted for the run, never listed under
-# "needs you". The needs-you list itself is module4/needs_you.py.
-WAITING_WORDS = {
-    "email_draft": "an email draft is waiting: send it with `jobo email-apply ID --send-draft`",
-    "app_cap": "waiting out the site's application cap (nothing to do)",
-}
+# Parks that only wait (a cool-down, an email draft) are never needs: they are counted in a run's
+# set-aside numbers (ASIDE_WORDS) and never listed. The needs-you list is module4/needs_you.py.
 # run-report's needs_g signatures for jobs stuck THIS run that are not on the needs-you list (a signed-out
 # LinkedIn, a photo form, ...): run-wide or policy causes, shown apart from the list.
 NEEDS_G_WORDS = {

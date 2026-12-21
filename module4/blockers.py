@@ -275,21 +275,40 @@ def _unreachable_hosts(detail: str) -> set[str]:
 
 
 _NO_WEB_FORM = re.compile(r"mailto:|no web (?:application )?form|apply by email only", re.I)
-_BOT_WALL = re.compile(r"cloudflare|bot[- ]protection|bot[- ]fingerprint", re.I)
-# Cloudflare also shows its own outage pages (522, 524, "try again later"). That is the site being
-# down for a while, not a check the agent cannot pass: an ordinary charged retry, neither listed for
-# the user nor dropped.
-_TRANSIENT_SITE_ERROR = re.compile(
-    r"\b(?:5\d\d|429)\b|time[sd]?[- ]?out|try again later|temporar(?:y|ily)|service unavailable|bad gateway|"
+_BOT_WALL = re.compile(r"cloudflare|turnstile|bot[- ]protection|bot[- ]fingerprint", re.I)
+# A bot check the agent cannot pass, in so many words. This wording WINS over an outage word in the
+# same detail: "Cloudflare is temporarily blocking this browser" and "Turnstile challenge failed,
+# verification timed out" are checks, not downtime.
+_EXPLICIT_BOT_CHECK = re.compile(
+    r"turnstile|bot[- ]protection|bot[- ]fingerprint|verify (?:that )?you(?:'re| are) (?:a )?human|"
+    r"human verification|\bchallenge\b|(?:blocks?|blocking|blocked|denies|denied)\b[^.;]{0,40}\bbrowser",
+    re.I,
+)
+# The site being down for a while: an HTTP / Cloudflare error page or a network error, or the plain
+# words for it. A bare number (job 512, "500 seconds") is not an HTTP status.
+_OUTAGE = re.compile(
+    r"\b(?:http|status(?: code)?|error(?: code)?|response)\s*:?\s*(?:5\d\d|429)\b|"
+    r"\b5\d\d\s+(?:bad gateway|service unavailable|gateway time-?out|internal server error|server error|"
+    r"origin|web server)|"
+    r"\b(?:error\s*:?\s*52\d|52\d\s+error)\b|"
+    r"\bERR_[A-Z_]*(?:TIMED_OUT|TIMEOUT|CONNECTION_[A-Z_]+|NAME_NOT_RESOLVED|EMPTY_RESPONSE)\b|"
+    r"time[sd]?[- ]?out|try again (?:later|in \d+)|temporar(?:y|ily)|service unavailable|bad gateway|"
     r"server error|rate[- ]limit|too many requests",
     re.I,
 )
 
 
-def bot_wall(detail: str | None) -> bool:
-    """A bot-protection wall (Cloudflare, bot fingerprinting) the agent cannot pass, not an outage."""
+def site_outage(detail: str | None) -> bool:
+    """The detail describes the site being down or rate limiting us, not a bot check: a retry later
+    can work. Explicit bot-check wording wins over any outage word."""
     d = detail or ""
-    return bool(_BOT_WALL.search(d)) and not _TRANSIENT_SITE_ERROR.search(d)
+    return bool(_OUTAGE.search(d)) and not _EXPLICIT_BOT_CHECK.search(d)
+
+
+def bot_wall(detail: str | None) -> bool:
+    """A bot-protection wall (Cloudflare, Turnstile, bot fingerprinting) the agent cannot pass, not an outage."""
+    d = detail or ""
+    return bool(_BOT_WALL.search(d)) and not site_outage(d)
 
 
 def permanent_reason(status: str | None, detail: str | None) -> str | None:
@@ -314,8 +333,8 @@ def permanent_reason(status: str | None, detail: str | None) -> str | None:
         return None
     if st == "captcha_failed" and _is_easy_apply_invisible_recaptcha(d):
         return None
-    if st in ("captcha_failed", "captcha_wall") and _BOT_WALL.search(d) and _TRANSIENT_SITE_ERROR.search(d):
-        return None  # Cloudflare's own outage page: temporary, an ordinary retry
+    if st in ("captcha_failed", "captcha_wall") and site_outage(d):
+        return None  # an outage page or a rate limit, not a challenge: an ordinary retry (charged)
     if st == "captcha_wall" and captcha_walls.gate_host_in_text(d):
         return None  # parked, not dropped: see module4/captcha_walls.py
     if st in _PERMANENT_STATUSES:

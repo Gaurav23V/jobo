@@ -210,8 +210,8 @@ def need_for_outcome(status: str | None, detail: str | None, job_url: str | None
         return None
     if blockers.photo_required(d):
         return None  # skipped by rule (GHO-60), not waiting for an answer
-    if st in ("captcha_failed", "captcha_wall") and blockers._BOT_WALL.search(d) and blockers._TRANSIENT_SITE_ERROR.search(d):
-        return None  # Cloudflare's own outage page: temporary, an ordinary charged retry
+    if st in ("captcha_failed", "captcha_wall") and blockers.site_outage(d):
+        return None  # an outage page or a rate limit, not a challenge: an ordinary charged retry
     if st == "captcha_failed":
         return None if blockers._is_easy_apply_invisible_recaptcha(d) else _make(CAPTCHA, d, link=job_url)
     if st == "captcha_wall":
@@ -271,7 +271,10 @@ def _parse_marker(s: str, job_url: str | None) -> Need | None:
         return None
     question, _, detail = rest.partition("|")
     question = question.strip()
-    return _make(kind, detail.strip(), question=None if question in ("", "-") else question, link=job_url,
+    detail = detail.strip()
+    if kind == SIGNIN and google_forms.is_signin_wall(detail):
+        job_url = google_forms.find_form_url(detail) or job_url  # link to the form, not the job page
+    return _make(kind, detail, question=None if question in ("", "-") else question, link=job_url,
                  why=hint.rstrip(") ").strip())
 
 

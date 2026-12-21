@@ -426,8 +426,8 @@ Some jobs jobo cannot finish without you: a required question it has no true ans
 do not cover), a captcha or bot wall, a sign-in it cannot do, or an application that may already
 have gone out. `jobo needs` lists them, each with a plain reason, the agent's own words
 (`detail:`), what is needed, a link and the commands that clear it. `jobo status` shows the same
-list (it is `module4/needs_you.py`, one definition) and counts cool-downs and email drafts apart
-as "waiting", not as needs.
+list (it is `module4/needs_you.py`, one definition); cool-downs and email drafts only wait, so
+it counts them in a run's "parked (set aside)" numbers and never lists them as needs.
 
 A listed job is never queued, never retried and never charged an attempt until you clear it.
 jobo sends no message about it; look when you want. `jobo apply --job-id N` or `--force` still
