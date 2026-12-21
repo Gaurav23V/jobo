@@ -103,6 +103,7 @@ SUITES = (
     'test_opencode_driver',
     'test_reply_classify',
     'test_reply_tracking',
+    'test_run_status',
     'test_needs_you',
 )
 LEGACY_BROWSER = {

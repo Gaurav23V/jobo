@@ -743,6 +743,48 @@ def run_report(run_log: Path, as_json: bool, verdicts: Path | None):
         click.echo(rr.render_text(report))
 
 
+@cli.command("status")
+@click.option(
+    "--run",
+    "run_id",
+    default=None,
+    help="Show this run instead of the latest: its stamp (20261221_1000), run_<stamp>.log or the log path",
+)
+@click.option(
+    "--last",
+    type=click.IntRange(1, 60),
+    default=None,
+    help="One compact line per run for the last N runs",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the result as JSON")
+@click.option(
+    "--log-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Where the run logs and pipeline_verdicts.jsonl are (default: data/logs)",
+)
+def status(run_id: str | None, last: int | None, as_json: bool, log_dir: Path | None):
+    """A short plain-language summary of the latest pipeline run.
+
+    What was collected, scored and applied, new employer replies, the jobs that
+    need you (with links) and anything that went wrong: failed stages, expired
+    sign-ins, a stuck run, a missed scheduled run. Read-only and local: it opens
+    the jobs database read-only and sends nothing anywhere.
+    """
+    from module4 import run_status
+
+    if run_id is not None and last is not None:
+        raise click.UsageError("--run and --last cannot be combined")
+    try:
+        report = run_status.status(run=run_id, last=last, log_dir=log_dir)
+    except run_status.UnknownRun as exc:
+        raise click.ClickException(str(exc))
+    if as_json:
+        click.echo(json.dumps(report.to_json(), indent=2, default=str))
+    else:
+        click.echo(run_status.render(report, compact=last is not None))
+
+
 @cli.group("ledger")
 def ledger():
     """The failure ledger: one row per (failure signature, ATS host)."""
