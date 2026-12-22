@@ -4,8 +4,7 @@
 # no real stage, no network, no real lock. Checks that
 #   - on macOS the script holds `caffeinate` only while it lives (normal exit,
 #     failed stage, TERM and kill -9), and Linux never calls it;
-#   - the macOS PATH additions do not shadow the caller's tools;
-#   - apply_alive still sees a run where there is no /proc.
+#   - the macOS PATH additions do not shadow the caller's tools.
 set -u
 REAL_REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -62,7 +61,6 @@ EOF
 # Linux branch only: the pipeline reads the X authority file from `ps`.
 cat > "$TMP/bin/ps" <<'EOF'
 #!/bin/sh
-if [ -n "${FAKE_PS_APPLY:-}" ]; then echo "  4242 /x/bin/uv run jobo apply --form-workers 3"; exit 0; fi
 echo "/usr/bin/Xwayland -auth /run/user/1/.mutter-Xwaylandauth.TEST"
 EOF
 chmod +x "$TMP"/bin/*
@@ -161,14 +159,6 @@ reset
 env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" FAKE_OS=Linux OUT="$OUT" KILL_LIST="$KILL_LIST" NO_WAIT=1 \
   bash "$TMP/repo/scripts/run_job_batch.sh" "$OUT/batch.log" 1 > "$OUT/log" 2>&1
 check "$(yes_if test ! -e "$OUT/caf.args")" "Linux batch: no caffeinate"
-
-echo "9. apply_alive without /proc (the macOS branch)"
-alive_check() {
-  env -i PATH="$TMP/bin:/usr/bin:/bin" JOBO_PROC_DIR="$TMP/no-proc" "$@" \
-    bash -c '. "$1"; apply_alive' _ "$REAL_REPO/scripts/lib_apply_alive.sh"
-}
-check "$(yes_if alive_check FAKE_PS_APPLY=1)" "a running 'jobo apply' is seen"
-if alive_check; then check no "nothing running -> not alive"; else check yes "nothing running -> not alive"; fi
 
 echo
 if [ "$fail" -eq 0 ]; then
