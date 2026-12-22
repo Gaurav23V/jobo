@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -21,15 +20,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+from policy import host
 
-_CHROME_CANDIDATES = (
-    "chromium",
-    "chromium-browser",
-    "google-chrome-stable",
-    "google-chrome",
-    "brave-browser",
-)
+logger = logging.getLogger(__name__)
 
 
 def cdp_port() -> int:
@@ -42,16 +35,13 @@ def cdp_url() -> str:
 
 
 def _find_chrome_binary() -> str:
-    override = os.environ.get("JOBO_CHROME_BIN", "").strip()
-    if override and Path(override).exists():
-        return override
-    for name in _CHROME_CANDIDATES:
-        path = shutil.which(name)
-        if path:
-            return path
+    path = host.find_chrome(os.environ.get("JOBO_CHROME_BIN", ""))
+    if path:
+        return path
+    apps = " or ".join(Path(b).parts[0] for b in host.MAC_APP_BINARIES) + ", or " if host.is_macos() else ""
     raise RuntimeError(
-        "No Chromium-family browser found on PATH "
-        f"(tried {', '.join(_CHROME_CANDIDATES)}). Install one or set JOBO_CHROME_BIN."
+        f"No Chrome/Chromium found (tried {apps}{', '.join(host.PATH_CANDIDATES)} on PATH). "
+        f"Install one ({host.chrome_install_hint()}) or set JOBO_CHROME_BIN."
     )
 
 
@@ -93,6 +83,15 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
         # the user's own machine either way.
         "--password-store=basic",
     ]
+    if host.is_macos():
+        args += [
+            # macOS ignores --password-store; this is its "fixed key" switch, so
+            # the same cookie store works from any shell (and no Keychain prompt).
+            "--use-mock-keychain",
+            # A visible window the user has covered must keep running its
+            # animation frames, or some forms never re-enable their buttons.
+            "--disable-backgrounding-occluded-windows",
+        ]
     env = dict(os.environ)
     # DISPLAY/XAUTHORITY are an X11 (Linux) concept. macOS opens headed
     # windows through the logged-in user's window server and never sets
@@ -122,8 +121,8 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
 
     raise RuntimeError(
         f"Browser did not open CDP port {port} within {startup_timeout}s. "
-        "Check DISPLAY/XAUTHORITY are valid and the profile dir isn't locked "
-        "by another Chrome instance."
+        + ("" if host.is_macos() else "Check DISPLAY/XAUTHORITY are valid. ")
+        + "Check the profile dir isn't locked by another Chrome instance."
     )
 
 

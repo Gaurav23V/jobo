@@ -62,6 +62,10 @@ def main() -> int:
         runner.query.list_jobs_to_apply = query.list_jobs_to_apply  # type: ignore[attr-defined]
         orig_apply = opencode_driver.run_apply_agent
         orig_healthy = browser_session.ensure_healthy
+        orig_running = browser_session.ensure_browser_running
+        # run_module4 starts the browser once before the loop. Never a real one here: run by hand
+        # this would open a visible Chrome on the production port with the LinkedIn profile.
+        browser_session.ensure_browser_running = lambda *a, **k: "http://127.0.0.1:1"  # type: ignore[assignment]
         opencode_driver.run_apply_agent = boom_agent  # type: ignore[assignment]
         browser_session.ensure_healthy = boom_browser  # type: ignore[assignment]
         runner.browser_session.ensure_healthy = boom_browser  # type: ignore[attr-defined]
@@ -77,6 +81,7 @@ def main() -> int:
             query.list_jobs_to_apply = orig_query  # type: ignore[assignment]
             runner.query.list_jobs_to_apply = orig_query  # type: ignore[attr-defined]
             opencode_driver.run_apply_agent = orig_apply  # type: ignore[assignment]
+            browser_session.ensure_browser_running = orig_running  # type: ignore[assignment]
             browser_session.ensure_healthy = orig_healthy  # type: ignore[assignment]
             runner.browser_session.ensure_healthy = orig_healthy  # type: ignore[attr-defined]
 

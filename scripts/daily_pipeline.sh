@@ -1,7 +1,8 @@
 #!/bin/bash
 # jobo daily pipeline: collector -> jobfound -> replies -> needs-check -> enrich -> prefilter -> triage -> apply
-# Runs via cron at 10:00 and 22:00 IST. All state lives in data/jobs.db;
-# every stage is idempotent so reruns never duplicate work.
+# Linux: runs via cron at 10:00 and 22:00 IST. macOS: run it by hand (no
+# schedule yet); the Mac is kept awake while it runs. All state lives in
+# data/jobs.db; every stage is idempotent so reruns never duplicate work.
 #
 # No usage gate. Nothing here looks at how much of the Claude allowance is used: a stage runs
 # on the subscription model until that model says it is out, then switches to DeepSeek
@@ -24,9 +25,10 @@ fi
 OS=$(uname -s)
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 if [ "$OS" = "Darwin" ]; then
-  # cron/launchd on macOS start with a bare PATH; add Homebrew (pandoc,
-  # chromium, pdfinfo), /usr/local/bin (ollama) and the per-user TinyTeX.
-  export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/Library/TinyTeX/bin/universal-darwin:$PATH"
+  # A scheduled or bare shell has a short PATH: add Homebrew (pandoc, pdfinfo),
+  # /usr/local/bin (ollama) and the per-user TinyTeX. Appended, so whatever the
+  # caller put on PATH (its own uv, a test stub) still comes first.
+  export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/Library/TinyTeX/bin/universal-darwin"
 fi
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -121,6 +123,14 @@ else
   fi
   echo $$ > "$LOCKDIR/pid"
   trap 'rm -rf "$LOCKDIR"' EXIT
+fi
+
+# macOS: keep the machine (and the display jobo's visible browser draws on)
+# awake for as long as this script lives. `-w $$` ties it to this process, so it
+# lets go on a normal exit, a failure, Ctrl-C or a kill, with nothing to undo.
+# 9>&- : it must not inherit the flock descriptor, or it would hold the lock.
+if [ "$OS" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -di -w $$ >/dev/null 2>&1 9>&- &
 fi
 
 STAGE_RC=0

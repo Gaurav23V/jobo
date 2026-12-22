@@ -10,6 +10,7 @@ from typing import Iterator, Optional
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from module2.jsonld import StructuredJob, structured_from_html
+from policy import host
 
 logger = logging.getLogger(__name__)
 
@@ -409,6 +410,15 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
         page.close()
 
 
+def _browser_binary() -> dict[str, str]:
+    """macOS: start the installed Chrome/Chromium (JOBO_CHROME_BIN wins), so no
+    Playwright browser download is needed. Elsewhere, Playwright's own browser."""
+    if not host.is_macos():
+        return {}
+    path = host.find_chrome(os.environ.get("JOBO_CHROME_BIN", ""))
+    return {"executable_path": path} if path else {}
+
+
 @contextmanager
 def playwright_browser_context() -> Iterator[BrowserContext]:
     """
@@ -438,12 +448,12 @@ def playwright_browser_context() -> Iterator[BrowserContext]:
                 logger.info(f"Playwright: launch_persistent_context({user_data})")
                 context = p.chromium.launch_persistent_context(
                     user_data,
-                    channel="chromium",
                     headless=headless,
+                    **(_browser_binary() or {"channel": "chromium"}),
                 )
             else:
                 logger.info(f"Playwright: vanilla chromium.launch(headless={headless})")
-                browser = p.chromium.launch(headless=headless)
+                browser = p.chromium.launch(headless=headless, **_browser_binary())
                 context = browser.new_context()
                 maybe_perform_linkedin_login(context)
 

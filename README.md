@@ -4,7 +4,8 @@ jobo is a personal job-application pipeline. It reads the job-alert emails in
 your Gmail, opens each job page, asks an LLM whether the job fits your profile,
 tailors your resume and writes a cover letter for the good fits, and then has a
 browser agent fill in and submit the application. It is meant to run on its
-own twice a day on your own Linux machine.
+own twice a day on your own Linux machine; it also runs on macOS, where you
+start each run by hand for now (see "macOS").
 
 It is built for one person applying for their own jobs. It is not a hosted
 service, a bulk-application tool or a way to apply on someone else's behalf.
@@ -235,10 +236,12 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 ## Requirements
 
 - **Linux** with a desktop session (the apply browser runs headed and needs
-  `DISPLAY`). jobo is developed and tested on Linux only. The pipeline script
-  has some macOS handling, but macOS is untested.
+  `DISPLAY`), or **macOS** (see "macOS" below). jobo was built on Linux; on
+  macOS the tests pass, but no real run has been made there yet.
 - **Python 3.11+** and [uv](https://docs.astral.sh/uv/).
-- **Chromium** (`sudo apt install chromium`, or `uv run playwright install chromium`).
+- **Chrome or Chromium** (`sudo apt install chromium`, or `uv run playwright
+  install chromium`; macOS: `brew install --cask google-chrome`). Brave is never
+  picked. `JOBO_CHROME_BIN` names another browser binary.
 - **Ollama** running locally with a small model pulled (`ollama pull qwen2.5:3b`).
 - **Claude Code** (`claude` CLI), signed in, for triage (jobo expects a Claude
   subscription rather than API billing; see "When a model runs out of usage").
@@ -248,11 +251,49 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - The **Bitwarden CLI** (`bw`) and a Bitwarden account, for the passwords of
   job-site accounts (see "Job-site passwords (Bitwarden)"). Jobs that never meet a
   password field run without it.
-- **LaTeX** (`latexmk`, `pdflatex`) for resumes and **pandoc** for cover letters.
+- **LaTeX** (`latexmk`, `pdflatex`) for resumes, **pandoc** for cover letters and
+  `pdfinfo` (poppler) for the one-page resume check.
 - A **Google Cloud project of your own** with the Gmail API enabled and a
   Desktop-app OAuth client. Nothing is shared; `./setup.sh` lists the steps.
 - A **LinkedIn account**. Job alerts come from LinkedIn and Easy Apply needs it.
 - Optional: the GitHub CLI (`gh`) for the private data backup.
+
+## macOS
+
+```bash
+brew install uv pandoc poppler ollama bitwarden-cli
+brew install --cask google-chrome       # skip if Chrome is already installed
+brew services start ollama && ollama pull qwen2.5:3b
+```
+
+**LaTeX on macOS.** The Homebrew casks (`mactex`, `basictex`) need an
+administrator password, and `brew install texlive` is several gigabytes.
+[TinyTeX](https://yihui.org/tinytex/) is about 300 MB and installs into
+`~/Library/TinyTeX` without one:
+
+```bash
+curl -fsSL https://yihui.org/tinytex/install-bin-unix.sh | sh -s - "" --no-path
+T=~/Library/TinyTeX/bin/universal-darwin
+$T/tlmgr install preprint titlesec marvosym enumitem fancyhdr cm-super
+mkdir -p ~/.local/bin && ln -s $T/latexmk $T/pdflatex ~/.local/bin/   # a folder on your PATH
+```
+
+If your own resume needs more (`File 'x.sty' not found`), run
+`$T/tlmgr install x`.
+
+What is different on macOS:
+
+- **Runs are manual**: `bash scripts/daily_pipeline.sh`. `./setup.sh` does not
+  offer cron, `jobo doctor` and `jobo status` do not expect a schedule, and jobo
+  installs no launchd job.
+- While a run script is going, `caffeinate` keeps the Mac and its display awake;
+  it lets go when the script ends, however it ends. Closing the lid still
+  sleeps a MacBook.
+- jobo's browser is a **visible** Chrome window (up to four during apply with
+  the default three form workers), with jobo's own profiles. Your own browser
+  and its profile are not used. It is started with `--use-mock-keychain`, the
+  macOS counterpart of `--password-store=basic`: the profile's cookies are not
+  protected by the login Keychain, and no Keychain prompt ever appears.
 
 ## Setup
 
@@ -284,7 +325,8 @@ and it asks before replacing a file.
    and a browser sign-in (`auth_manual.py`).
 7. **jobo's browser**: creates the browser profile and opens it so you can sign
    in to LinkedIn.
-8. **Cron**: optionally adds two crontab lines for the twice-daily run.
+8. **Cron** (Linux): optionally adds two crontab lines for the twice-daily run.
+   On macOS nothing is scheduled; the step only says how to start a run.
 9. **Data backup**: optionally sets up a private GitHub repo for `data/jobs.db`.
 
 It ends by running `jobo doctor`.
@@ -489,7 +531,8 @@ names that unfinished run and says if it is stuck. Empty sections are left out.
 The scheduled times come from `JOBO_RUN_HOURS` (for example `10,22` or
 `10:00,22:30`; `off` turns the missed-run check off), else from the `daily_pipeline.sh` lines in `crontab -l` (plain
 "minute hour * * weekdays" lines; day-of-week lists and ranges are honoured), else
-10:00 and 22:00 when the crontab has no such line. If `crontab -l` cannot be read
+10:00 and 22:00 when the crontab has no such line (macOS: no schedule, so no
+missed runs, since runs are manual there). If `crontab -l` cannot be read
 within 5 seconds, or a `daily_pipeline.sh` line is more complicated than that, the
 schedule is unknown and the missed-run check is skipped (`--json` says so, as it does
 for `JOBO_RUN_HOURS=off` or a value it cannot read).
@@ -772,6 +815,10 @@ test_upload_tab_targeting        self-isolated
 ...
 ```
 
+On macOS the same commands work with Google Chrome installed (the runner starts
+it headless, with a mock keychain). Run browser suites through the runner, not
+by hand.
+
 The default tests are offline or use their own throwaway browsers and local test
 pages; they never use your signed-in browser and never apply anywhere
 (`scripts/run_isolated_regressions.py --help` explains the isolation). A few
@@ -816,7 +863,8 @@ counts and file names, never the matched value.
   and types job-site passwords out of your Bitwarden vault. The new-account
   password is one password for many sites: use one you use nowhere else.
 - **One machine, one run at a time.** It needs the machine on and the desktop
-  session logged in at the cron times. Linux only, tested on one setup.
+  session logged in at the cron times (macOS: when you start a run). Tested on
+  one Linux setup; macOS has not made a real run yet.
 - **No warranty.** See [LICENSE](LICENSE).
 
 ## License

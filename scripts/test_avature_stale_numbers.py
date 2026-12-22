@@ -183,7 +183,7 @@ TMP = Path(tempfile.mkdtemp(prefix="jobo_avature_stale_"))
 
 def _server():
     return tool_server.ToolServer({
-        "JOBO_TOOL_JOB_ID": "1628", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:1",
+        "JOBO_TOOL_JOB_ID": "1628", "JOBO_TOOL_CDP_URL": "http://127.0.0.1:65534",
         "JOBO_TOOL_RESULT": str(TMP / "result.json"), "JOBO_TOOL_STATE": str(TMP / "state.json")})
 
 
@@ -255,7 +255,7 @@ def driver_checks(check):
     f.set_field = lambda *a, **k: f.SetFieldResult(ok=False, stale=True, note=STALE[18:])
     try:
         fails: dict[str, int] = {}
-        msgs = [agent_driver._resolve_field("NEED_FIELD: #18 = No", cdp_url="http://127.0.0.1:1",
+        msgs = [agent_driver._resolve_field("NEED_FIELD: #18 = No", cdp_url="http://127.0.0.1:65534",
                                             job_id=1, failures=fails) for _ in range(5)]
     finally:
         f.set_field = real

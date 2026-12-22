@@ -155,7 +155,8 @@ if [ "$SKIP_TESTS" -eq 1 ]; then
   echo "SKIP  tests      --skip-tests used: this run does NOT authorize a merge"
 else
   echo "....  tests      running bash scripts/run_regression_tests.sh (about 10 min)"
-  LOG=$(mktemp /tmp/jobo-premerge-tests.XXXXXX.log)
+  # BSD (macOS) mktemp only fills X's at the very end of the template.
+  LOG=$(mktemp /tmp/jobo-premerge-tests.XXXXXX)
   if bash scripts/run_regression_tests.sh > "$LOG" 2>&1; then
     pass tests "regression suite green (log: $LOG)"
   else

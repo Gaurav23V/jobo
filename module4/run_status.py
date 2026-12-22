@@ -48,7 +48,7 @@ from module3.claude_auth import FIX_HINT
 from module4 import application_caps, email_apply, model_usage, needs_you
 from module4 import run_report as rr
 from module4.funnel import compute_funnel, run_window_from_log
-from policy import job_filters
+from policy import host, job_filters
 
 # A run whose log has no finished marker and has not been written to for this long
 # is reported as stuck (the old automatic summary's rule: > 240 min). One apply job can take
@@ -58,7 +58,8 @@ STUCK_ENV = "JOBO_STATUS_STUCK_MINUTES"
 
 # Scheduled run times (local). JOBO_RUN_HOURS="10,22" or "10:00,22:30" wins, then the
 # daily_pipeline.sh lines of `crontab -l` for this checkout (the setup wizard installs
-# 0 10 and 0 22), then, when the crontab has no such line, this default. If the crontab
+# 0 10 and 0 22), then, when the crontab has no such line, this default (not on macOS,
+# where runs are manual for now: no crontab line = no schedule). If the crontab
 # cannot be read, or a daily_pipeline.sh line is not a simple one, the schedule is
 # unknown and the missed-run check is skipped rather than guessed; JOBO_RUN_HOURS=off
 # (or none) skips it on purpose, and an unusable value skips it too (never a silent default).
@@ -545,6 +546,10 @@ def _cron_slots(tab: str, root: Path | None) -> list[Slot] | None:
 _UNREAD = object()
 
 
+def _on_macos() -> bool:
+    return host.is_macos()
+
+
 def schedule_slots(
     *, env: dict | None = None, crontab_text: str | None | object = _UNREAD, root: Path | None = None
 ) -> tuple[list[Slot] | None, str]:
@@ -568,6 +573,8 @@ def schedule_slots(
         return None, "unknown (a daily_pipeline.sh crontab line is not a simple schedule)"
     if cron:
         return cron, "crontab"
+    if _on_macos():
+        return None, "off (runs are manual on macOS; set JOBO_RUN_HOURS to check for missed ones)"
     return list(DEFAULT_SLOTS), "default"
 
 
@@ -621,10 +628,11 @@ def missed_run_problems(
     if found is None:
         return []
     starts = [r.start for r in runs] + _verdict_starts(verdicts_path)
+    ask = ("Is the machine on and was a run started?" if _on_macos()
+           else "Is the machine on and cron installed? `jobo doctor` checks cron.")
     return [
         f"missed run: nothing started for the {slot:%H:%M} slot on {slot:%a %d %b} "
-        f"(slot from {SOURCE_WORDS.get(source, source)}). Is the machine on and cron installed? "
-        "`jobo doctor` checks cron."
+        f"(slot from {SOURCE_WORDS.get(source, source)}). {ask}"
         for slot in missed_slots(starts, found, now)
     ]
 

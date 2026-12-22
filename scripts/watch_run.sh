@@ -34,7 +34,9 @@ if pgrep -f 'daily_pipeline.sh' >/dev/null; then
 else
   echo "pipeline: GONE"
 fi
-pgrep -af 'uv run jobo' | grep -oE 'jobo (triage|apply|collector|enrich).*' | head -1 || echo "stage: none"
+# ps, not `pgrep -af`: macOS pgrep prints only the pid with those flags.
+STAGE=$(ps -axo args= | grep 'uv run jobo' | grep -v grep | grep -oE 'jobo (triage|apply|collector|enrich).*' | head -1)
+echo "${STAGE:-stage: none}"
 
 echo "--- tail ---"
 tail -3 "$LOG"

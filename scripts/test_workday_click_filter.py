@@ -39,6 +39,7 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from module4 import clicker, form_filler  # noqa: E402
+from scripts import testbrowser  # noqa: E402
 
 # Mirrors the measured DOM: overlay first, hidden native button second, same
 # wrapper; the overlay is transparent and absolutely positioned over it.
@@ -95,7 +96,7 @@ class TestWorkdayClickFilter(unittest.TestCase):
         # Short viewport like the jobo Chromium (~585 px): every control below
         # sits under the fold until the clicker scrolls it into view.
         cls.context = pw.chromium.launch_persistent_context(
-            profile, headless=True, viewport={"width": 1000, "height": 585},
+            profile, executable_path=testbrowser.playwright_executable(), headless=True, viewport={"width": 1000, "height": 585},
             args=["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
         )
         cls.stack.callback(cls.context.close)

@@ -12,7 +12,8 @@ as plain answers only), and no existing file is replaced without a yes.
 Non-interactive mode never does what needs a real login or touches accounts:
 the Gmail sign-in, the LinkedIn sign-in in jobo's browser and ``gh repo
 create`` are skipped and listed at the end; the cron lines are installed only
-with ``"install_cron": true``. Existing files that would change are kept
+with ``"install_cron": true`` (never on macOS, where runs are manual for now
+and ``install_cron`` is ignored). Existing files that would change are kept
 unless ``"overwrite": true``.
 
 Machine access (PATH lookups, crontab, Ollama, subprocesses, prompts) is
@@ -34,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jobo_setup import doctor
-from policy import personal
+from policy import host, personal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_DIR = personal.EXAMPLE_DIR
@@ -390,11 +391,17 @@ class Wizard:
     def step_tools(self) -> None:
         self.out("\n== Software ==")
         which = self.probe.which
+        mac = self.probe.macos
         self.note("uv", "OK" if which("uv") else "TODO",
-                  which("uv") or "install: curl -LsSf https://astral.sh/uv/install.sh | sh")
-        chrome = next((p for p in map(which, doctor.CHROME_CANDIDATES) if p), None)
+                  which("uv") or ("install: brew install uv" if mac
+                                  else "install: curl -LsSf https://astral.sh/uv/install.sh | sh"))
+        # Environment over .env, like the doctor and a real run.
+        chrome = self.probe.chrome(os.environ.get("JOBO_CHROME_BIN", "")
+                                   or env_value(self.env_path, "JOBO_CHROME_BIN"))
         if chrome:
             self.note("chromium", "OK", chrome)
+        elif mac:
+            self.note("chromium", "TODO", f"{host.chrome_install_hint(self.probe.platform)}   (or set JOBO_CHROME_BIN)")
         elif self.skip_installs:
             self.note("chromium", "TODO", "sudo apt install chromium   (or: uv run playwright install chromium)")
         elif self.yes("install_playwright_chromium", "No Chromium found. Install Playwright's Chromium?", True):
@@ -411,12 +418,12 @@ class Wizard:
             self.note("chromium", "TODO", "sudo apt install chromium")
 
         model = env_value(self.env_path, "OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
-        host = env_value(self.env_path, "OLLAMA_HOST") or doctor.DEFAULT_OLLAMA_HOST
-        tags = self.probe.ollama_tags(host)
+        ollama_host = env_value(self.env_path, "OLLAMA_HOST") or doctor.DEFAULT_OLLAMA_HOST
+        tags = self.probe.ollama_tags(ollama_host)
         if not which("ollama") and tags is None:
-            self.note("ollama", "TODO", "install: curl -fsSL https://ollama.com/install.sh | sh")
+            self.note("ollama", "TODO", doctor.ollama_install_hint(self.probe))
         elif tags is None:
-            self.note("ollama", "TODO", f"not running at {host}: ollama serve")
+            self.note("ollama", "TODO", f"not running at {ollama_host}: ollama serve")
         elif doctor.model_matches(model, tags):
             self.note("ollama", "OK", f"model {model} pulled")
         elif self.skip_installs or not self.yes("pull_ollama_model", f"Pull Ollama model {model} now?", True):
@@ -440,8 +447,9 @@ class Wizard:
             self.note("opencode sign-in", "TODO" if problem else "OK",
                       f"{problem}; run: opencode auth login" if problem else "signed in, apply model offered")
         tex = [t for t in ("latexmk", "pdflatex") if which(t)]
-        self.note("latex", "OK" if tex else "TODO", ", ".join(tex) or
-                  "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended")
+        self.note("latex", "OK" if tex else "TODO", ", ".join(tex) or doctor.latex_hint(self.probe))
+        for tool, hint in (("pandoc", doctor.pandoc_hint), ("pdfinfo", doctor.pdfinfo_hint)):
+            self.note(tool, "OK" if which(tool) else "TODO", which(tool) or hint(self.probe))
 
     def step_person(self) -> None:
         self.out("\n== About you (written to personal/, never committed) ==")
@@ -610,6 +618,10 @@ class Wizard:
         self.note("linkedin sign-in", "DONE", "checked by jobo doctor")
 
     def step_cron(self) -> None:
+        if self.probe.macos:  # no schedule on macOS yet: never offer, never touch crontab
+            self.out("\n== Runs ==")
+            self.note("schedule", "MANUAL", host.manual_run_note(self.root))
+            return
         self.out("\n== Twice-daily runs (cron) ==")
         wanted = cron_lines(self.root)
         if not self.yes("install_cron", "Run jobo at 10:00 and 22:00 every day (adds 2 crontab lines)?"):

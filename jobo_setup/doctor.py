@@ -11,6 +11,9 @@ Job-site passwords live only in Bitwarden: the Bitwarden row checks that `bw` is
 usable and the standard item exists in the jobo folder. `check_vault` reads the standard
 item in memory to prove it exists; it never returns or prints it.
 
+Hints and the schedule row follow the platform: ``brew`` on macOS, where runs
+are manual for now (no cron is offered or expected).
+
 Everything that touches the machine (PATH lookups, ``crontab -l``, the Ollama
 HTTP API) goes through the injectable ``Probe`` so the regression suite can
 run doctor without spawning processes or opening sockets.
@@ -25,14 +28,15 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from dotenv import dotenv_values
 
-from policy import personal
+from policy import host, personal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,10 +51,6 @@ PY_MODULES = (
 )
 REQUIRED_FIELDS = ("full_name", "email", "phone", "location", "linkedin_url")
 RESUME_SECTIONS = (r"\section{Programming Skills}", r"\section{Projects}")
-CHROME_CANDIDATES = (
-    "chromium", "chromium-browser", "google-chrome-stable", "google-chrome",
-    "brave-browser",
-)
 DEFAULT_OLLAMA_MODEL = "gemma3:4b"  # module2/ollama_client.py
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 CRON_MARKER = "scripts/daily_pipeline.sh"
@@ -79,6 +79,16 @@ class Probe:
     opencode_fallback_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
     # () -> module4.bitwarden.VaultCheck: is Bitwarden usable (bw installed, unlocked, standard item present).
     vault_check: Callable[[], object] = None  # type: ignore[assignment]
+    platform: str = field(default_factory=lambda: sys.platform)
+    # macOS: the folders searched for browser apps (default /Applications, ~/Applications).
+    app_dirs: Callable[[], list[Path]] = None  # type: ignore[assignment]
+
+    @property
+    def macos(self) -> bool:
+        return host.is_macos(self.platform)
+
+    def chrome(self, override: str = "") -> str | None:
+        return host.find_chrome(override, platform=self.platform, which=self.which, app_dirs=self.app_dirs())
 
     def __post_init__(self):
         real_probe = self.opencode_problem is None
@@ -94,6 +104,8 @@ class Probe:
             self.crontab = read_crontab
         if self.ollama_tags is None:
             self.ollama_tags = fetch_ollama_tags
+        if self.app_dirs is None:
+            self.app_dirs = lambda: host.mac_app_dirs(self.home())
 
 
 def read_crontab(timeout: float | None = None) -> str | None:
@@ -165,6 +177,29 @@ def fetch_ollama_tags(host: str) -> list[str] | None:
     except (OSError, ValueError):
         return None
     return [m.get("name", "") for m in data.get("models", [])]
+
+
+# Hints for the tools jobo shells out to, per platform.
+LATEX_APT = "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended"
+LATEX_BREW = "brew install texlive (large; TinyTeX is much smaller, see README 'LaTeX on macOS')"
+
+
+def pandoc_hint(probe: Probe) -> str:
+    return "brew install pandoc" if probe.macos else "install: sudo apt install pandoc (or https://pandoc.org/installing.html)"
+
+
+def pdfinfo_hint(probe: Probe) -> str:
+    return "brew install poppler" if probe.macos else "sudo apt install poppler-utils"
+
+
+def latex_hint(probe: Probe) -> str:
+    return LATEX_BREW if probe.macos else LATEX_APT
+
+
+def ollama_install_hint(probe: Probe) -> str:
+    if probe.macos:
+        return "install: brew install ollama ; then: brew services start ollama"
+    return "install: curl -fsSL https://ollama.com/install.sh | sh ; then: ollama serve"
 
 
 def settings(root: Path) -> dict[str, str]:
@@ -301,16 +336,15 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add(".env", MISSING, "not found", "cp .env.example .env (./setup.sh does this)")
 
-    host = cfg.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST
+    ollama_host = cfg.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST
     model = cfg.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
-    tags = probe.ollama_tags(host)
+    tags = probe.ollama_tags(ollama_host)
     if tags is None:
-        add("ollama", MISSING, f"not reachable at {host}",
-            "install: curl -fsSL https://ollama.com/install.sh | sh ; then: ollama serve")
+        add("ollama", MISSING, f"not reachable at {ollama_host}", ollama_install_hint(probe))
     elif not model_matches(model, tags):
         add("ollama", MISSING, f"reachable, model {model} not pulled", f"ollama pull {model}")
     else:
-        add("ollama", OK, f"{host}, model {model} pulled")
+        add("ollama", OK, f"{ollama_host}, model {model} pulled")
 
     backend = (cfg.get("JOBO_LLM_BACKEND") or "claude").strip().lower()
     claude = probe.which("claude")
@@ -326,7 +360,7 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         add("pandoc (cover letters)", OK, pandoc)
     else:
         add("pandoc (cover letters)", WARN, "not on PATH: triage cannot write cover-letter PDFs",
-            "install: sudo apt install pandoc (or https://pandoc.org/installing.html)")
+            pandoc_hint(probe))
     runner = (cfg.get("JOBO_APPLY_RUNNER") or "").strip()
     oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
     if not oc:
@@ -355,13 +389,12 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         add("opencode (apply agent)", MISSING, "opencode not found",
             "install OpenCode (https://opencode.ai), run `opencode auth login`, or set JOBO_OPENCODE_BIN")
 
-    chrome = cfg.get("JOBO_CHROME_BIN") or ""
-    chrome = chrome if chrome and Path(chrome).exists() else next(
-        (p for p in map(probe.which, CHROME_CANDIDATES) if p), None)
+    chrome = probe.chrome(cfg.get("JOBO_CHROME_BIN") or "")
     if chrome:
         add("chromium", OK, chrome)
     else:
-        add("chromium", MISSING, "no Chromium-family browser", "sudo apt install chromium (or set JOBO_CHROME_BIN)")
+        add("chromium", MISSING, "no Chromium-family browser",
+            f"{host.chrome_install_hint(probe.platform)} (or set JOBO_CHROME_BIN)")
 
     raw_profile = (cfg.get("JOBO_BROWSER_PROFILE") or "").strip()
     bprof = Path(raw_profile).expanduser() if raw_profile else probe.home() / "jobo-linkedin-profile"
@@ -393,15 +426,23 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     if tools:
         add("latex", OK, ", ".join(tools))
     else:
-        add("latex", MISSING, "latexmk/pdflatex not found (needed for tailored resumes)",
-            "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended")
+        add("latex", MISSING, "latexmk/pdflatex not found (needed for tailored resumes)", latex_hint(probe))
+    pdfinfo = probe.which("pdfinfo")
+    if pdfinfo:
+        add("pdfinfo (one-page check)", OK, pdfinfo)
+    else:
+        add("pdfinfo (one-page check)", WARN, "not on PATH: tailored resumes are not checked to be one page",
+            pdfinfo_hint(probe))
 
     tab = probe.crontab()
-    if tab is None:
-        add("cron", WARN, "crontab not installed", "install cron, then re-run ./setup.sh")
-    elif any(CRON_MARKER in line and str(root) in line and not line.lstrip().startswith("#")
-             for line in tab.splitlines()):
+    scheduled = any(CRON_MARKER in line and str(root) in line and not line.lstrip().startswith("#")
+                    for line in (tab or "").splitlines())
+    if scheduled:
         add("cron", OK, "daily_pipeline.sh scheduled")
+    elif probe.macos:
+        add("schedule", OK, host.manual_run_note(root))
+    elif tab is None:
+        add("cron", WARN, "crontab not installed", "install cron, then re-run ./setup.sh")
     else:
         add("cron", WARN, "no twice-daily run installed (optional)", "re-run ./setup.sh and answer yes to cron")
 

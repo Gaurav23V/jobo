@@ -4,8 +4,8 @@ Run: uv run python scripts/test_upload_stability.py [--red-only]
 """
 import json
 import http.server
+import os
 import threading
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from module4 import uploader as u
+from scripts import testbrowser
 
 FIXTURE = Path(__file__).with_name('upload_stability_fixture.html')
 
@@ -29,8 +30,8 @@ class Stability(unittest.TestCase):
         cls.pdf = root / 'probe-resume.pdf'
         cls.pdf.write_bytes(b'%PDF-1.4\n% regression fixture\n%%EOF\n')
         cls.log = open(root / 'chromium.log', 'w')
-        binary = shutil.which('chromium') or shutil.which('chromium-browser')
-        if not binary:
+        binary = testbrowser.chromium_bin()
+        if not os.path.exists(binary):
             raise RuntimeError('Chromium required')
         cls.proc = subprocess.Popen([binary, '--headless=new', '--no-sandbox', '--disable-gpu',
             '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
