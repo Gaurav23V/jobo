@@ -654,7 +654,7 @@ def test_runner_switch():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from db.models import Base, JobModel
-    from module4 import budget_guard, preflight
+    from module4 import preflight
     from module4.outcome_taxonomy import classify_outcome
 
     def setting(value):
@@ -717,7 +717,7 @@ def test_runner_switch():
             st.enter_context(patch.object(od, "run_apply_agent", side_effect=fake_oc))
             if stub_preflight:  # the real one runs the opencode CLI
                 st.enter_context(patch.object(od, "preflight_problem", return_value=None))
-            result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+            result = runner.run_module4(session)
         return seen, result, audits
 
     add_job(501)
@@ -1004,7 +1004,7 @@ def test_sent_park():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from db.models import Base, JobModel
-    from module4 import budget_guard, preflight, query, sent_park
+    from module4 import preflight, query, sent_park
     from module4.outcome_taxonomy import classify_outcome
 
     pdf = TMP / "r3.pdf"
@@ -1048,7 +1048,7 @@ def test_sent_park():
             st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
             st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
             st.enter_context(patch.object(od, "run_apply_agent", side_effect=fake_oc))
-            result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+            result = runner.run_module4(session)
         return result, asked
 
     quota_detail = ("agent produced no verdict; model provider quota reached on claude-agent/sonnet after the agent "

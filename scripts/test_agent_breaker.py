@@ -47,7 +47,6 @@ from db.models import Base, JobModel  # noqa: E402
 from module4 import (  # noqa: E402
     agent_driver,
     browser_session,
-    budget_guard,
     linkedin_session as ls,
     preflight,
     runner,
@@ -129,7 +128,7 @@ def run(session, outcomes, *, closed_ids=(), **kw):
     spawned: list = []
     with ExitStack() as st:
         stubs(st, outcomes, spawned, closed_ids=closed_ids)
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
+        result = runner.run_module4(session, **kw)
     return result, spawned
 
 

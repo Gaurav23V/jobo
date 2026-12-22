@@ -77,12 +77,11 @@ SUITES = (
     'test_linkedin_session', 'test_avature_budget', 'test_upload_twin_inputs', 'test_upload_chooser_iframe', 'test_upload_company_sites',
     'test_captcha_walls', 'test_skip_walls', 'test_easy_apply_resume',
     'test_easy_apply_captcha_misread',
-    'test_outcome_taxonomy', 'test_budget_guard',
-    'test_budget_gate', 'test_avature_work_history', 'test_parallel_apply',
+    'test_outcome_taxonomy', 'test_avature_work_history', 'test_parallel_apply',
     'test_reset_requeue', 'test_workday_click_filter',
     'test_workday_create_account',
     'test_enrich_recovery', 'test_enrich_jsonld',
-    'test_agent_breaker', 'test_session_limit', 'test_usage_read_429',
+    'test_agent_breaker', 'test_triage_fallback', 'test_apply_model_switch',
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',
     'test_jobfound_stages', 'test_run_report', 'test_hcaptcha_walls', 'test_identity_walls', 'test_address_park',
@@ -622,6 +621,9 @@ def environment(root: Path, port: int, chrome: str) -> dict[str, str]:
         # browser URLs runner suites use; test_workday_stuck_save drives it
         # directly against its own fixture browser.
         'JOBO_FRAME_KEEPER': '0',
+        # The model block file and switch log: never the checkout's data/, so a real
+        # out-of-usage block cannot change what a suite does.
+        'JOBO_OPENCODE_STATE_DIR': str(root / 'model-state'),
         # Suites always run as the fictional example person, never the real
         # personal/ config (policy/personal.py).
         'JOBO_PERSONAL_DIR': str(Path(__file__).resolve().parents[1] / 'personal.example'),

@@ -46,6 +46,7 @@ from sqlalchemy.orm import Session
 
 from db.models import FailureLedgerModel, FailureLedgerRunModel, JobModel
 from module3.claude_auth import AUTH_ERROR_RE, FIX_HINT
+from module4 import model_usage
 from module4.apply_queue import company_key, family_for_url
 from module4.funnel import compute_funnel, run_window_from_log
 
@@ -402,7 +403,8 @@ class RunReport:
     run_ts: str
     overall: str | None
     stages: list[dict]
-    budget: dict | None
+    # Which model ran how many jobs in this run, and when jobo switched (model_usage).
+    models: dict
     funnel: dict
     job_source: str
     jobs_touched: int
@@ -500,7 +502,7 @@ def build_report(
         run_ts=run_ts,
         overall=(verdict or {}).get("overall"),
         stages=list((verdict or {}).get("stages") or []),
-        budget=(verdict or {}).get("budget"),
+        models=model_usage.summary(run_log, *run_window_from_log(run_log)),
         funnel={
             "should_apply_total": funnel.should_apply_total,
             "closed": funnel.closed,
@@ -692,13 +694,10 @@ def render_text(report: RunReport, cap: int = TEXT_CLUSTER_CAP) -> str:
     lines.append(f"  run ts {report.run_ts}   overall {report.overall or 'NO VERDICT LINE'}")
     if report.stages:
         lines.append("  stages: " + ", ".join(f"{s.get('stage')} {s.get('verdict')}" for s in report.stages))
-    b = report.budget
-    if b:
-        lines.append(
-            f"  budget gate ({b.get('gate')}): {b.get('decision')}, weekly {_pct(b.get('utilization'))}"
-            f" (threshold {_pct(b.get('threshold'))}), session {_pct(b.get('session_utilization'))}"
-            + (f", error: {b['error']}" if b.get("error") else "")
-        )
+    for line in model_usage.lines(report.models):
+        lines.append(f"  {line}")
+    for stage, why in (report.models or {}).get("out", {}).items():
+        lines.append(f"  {stage} stopped: {why}; jobs left queued, nothing charged")
     for c in report.causes:
         led = c.ledger or {}
         ledger = f"ledger {led.get('status')}" + (f" {led['issue']}" if led.get("issue") else "") if led else "ledger -"

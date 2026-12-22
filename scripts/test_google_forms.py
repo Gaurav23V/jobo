@@ -27,7 +27,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, google_forms, needs_you, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, google_forms, needs_you, query, runner  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -164,7 +164,7 @@ def _run(s, *, outcome=None, signed_in=False, tabs=(), form_open=False, **run_kw
         st.enter_context(patch.object(google_forms, "probe_form", return_value=google_forms.ProbeResult(
             google_forms.OPEN if form_open else google_forms.SIGNIN_REQUIRED, "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **run_kw)
+        res = runner.run_module4(s, **run_kw)
     return res, spawned
 
 

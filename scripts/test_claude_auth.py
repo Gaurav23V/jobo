@@ -2,7 +2,7 @@
 """An expired Claude login stops the run instead of failing every call (GHO-77).
 
 On 22 Oct the host's Claude OAuth login had expired before the 10:00 run. The
-budget gate called it "usage unreadable" and proceeded, triage made 462 calls
+pipeline's pre-run check called it "unreadable" and proceeded, triage made 462 calls
 (3 per job) that all answered "Failed to authenticate: OAuth session expired
 and could not be refreshed" and still said OK, and run-report only saw
 "apply FAILED". The responses below are the ones that run logged; no real
@@ -12,10 +12,10 @@ and could not be refreshed" and still said OK, and run-report only saw
   2. check_auth: a valid token needs no call; an expired one is probed
   3. claude_client raises ClaudeAuthError at once (no 3x retry)
   4. triage stops after AUTH_FAILURE_LIMIT auth failures and says FAILED
-  5. `jobo triage` / `jobo budget-gate` exit 77 (daily_pipeline.sh stops)
+  5. `jobo triage` / `jobo auth-check` exit 77 (daily_pipeline.sh stops)
   6. run-report names the cause and keeps stage:claude_auth @ pipeline
 
-scripts/test_pipeline_budget_gate.sh drives daily_pipeline.sh through the same
+scripts/test_pipeline_auth_gate.sh drives daily_pipeline.sh through the same
 exit statuses.
 
 Run: bash scripts/run_regression_tests.sh test_claude_auth
@@ -46,7 +46,6 @@ from db.models import Base, FailureLedgerModel, JobModel  # noqa: E402
 from module3 import claude_auth, claude_client, runner  # noqa: E402
 from module3.runner import Module3Result  # noqa: E402
 from module3.schema import FitDecisionOutput  # noqa: E402
-from module4 import budget_guard  # noqa: E402
 from module4 import run_report as rr  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -160,8 +159,7 @@ def section_check_auth(tmp: Path) -> None:
     a = claude_auth.check_auth(tmp / "nobody", probe=probe((False, "Not logged in · Please run /login")))
     check("no credentials file (e.g. macOS keychain) -> probed, not failed on sight",
           a.failed and a.probed and "no credentials file" in a.detail, a.detail[:60])
-    check("budget error text unchanged for a missing token",
-          "no unexpired OAuth token" in (budget_guard.check_budget(host_home=tmp / "nobody").error or ""))
+    check("a missing credentials file yields no token", claude_auth.read_access_token(tmp / "nobody") is None)
 
 
 def section_client() -> None:
@@ -337,7 +335,7 @@ def section_runner(tmp: Path) -> None:
 
 
 def section_cli() -> None:
-    print("\n5. `jobo triage` and `jobo budget-gate` exit 77 on a dead login")
+    print("\n5. `jobo triage` and `jobo auth-check` exit 77 on a dead login")
     cli = CliRunner()
     stopped = Module3Result(attempted=154, failed=3, auth_failures=3, auth_skipped=151,
                             auth_error=f"claude returned an error (success): {EXPIRED}")
@@ -362,35 +360,26 @@ def section_cli() -> None:
         if saved_personal is not None:
             personal.require_real = saved_personal
 
-    saved_auth = (claude_auth.check_auth, budget_guard.check_budget)
-    budget_calls = []
-
-    def fake_budget(**kw):
-        budget_calls.append(kw)
-        return budget_guard.decide(0.20, 0.50)
-
-    budget_guard.check_budget = fake_budget
+    saved_auth = claude_auth.check_auth
     try:
         claude_auth.check_auth = lambda: claude_auth.AuthCheck(
             "FAILED", f"OAuth access token expired; probe call: {EXPIRED}", probed=True)
-        out = cli.invoke(jobo_main.cli, ["budget-gate", "--stage", "pipeline"])
+        out = cli.invoke(jobo_main.cli, ["auth-check", "--stage", "pipeline"])
         rec = json.loads(out.stdout.strip().splitlines()[-1])
-        check("budget-gate exits 77 on a dead login", out.exit_code == claude_auth.AUTH_EXIT, f"exit {out.exit_code}")
+        check("auth-check exits 77 on a dead login", out.exit_code == claude_auth.AUTH_EXIT, f"exit {out.exit_code}")
         check("its JSON says FAILED_CLAUDE_AUTH with the detail",
               rec["decision"] == "FAILED_CLAUDE_AUTH" and EXPIRED in rec["claude_auth"]["detail"])
-        check("the usage endpoint is not read", not budget_calls)
         check("stderr line names claude_auth", "CLAUDE AUTH GATE (pipeline): FAILED" in out.stderr)
-        with_override = cli.invoke(jobo_main.cli, ["budget-gate", "--stage", "triage", "--override"])
-        check("--budget-override does not lift it", with_override.exit_code == claude_auth.AUTH_EXIT)
 
         claude_auth.check_auth = lambda: claude_auth.AuthCheck("PROBED_OK", "refreshed", probed=True)
-        out = cli.invoke(jobo_main.cli, ["budget-gate", "--stage", "pipeline"])
+        out = cli.invoke(jobo_main.cli, ["auth-check", "--stage", "pipeline"])
         rec = json.loads(out.stdout.strip().splitlines()[-1])
-        check("a refreshed login goes on to the budget read (exit 0, PROCEED)",
-              out.exit_code == 0 and rec["decision"] == "PROCEED" and budget_calls, f"exit {out.exit_code}")
+        check("a refreshed login goes on (exit 0, OK)", out.exit_code == 0 and rec["decision"] == "OK",
+              f"exit {out.exit_code}")
         check("the JSON records the auth check", rec["claude_auth"]["decision"] == "PROBED_OK")
+        check("the usage gate command is gone", cli.invoke(jobo_main.cli, ["budget-gate", "--stage", "x"]).exit_code == 2)
     finally:
-        claude_auth.check_auth, budget_guard.check_budget = saved_auth
+        claude_auth.check_auth = saved_auth
 
 
 def write_incident_log(path: Path) -> Path:
@@ -398,6 +387,7 @@ def write_incident_log(path: Path) -> Path:
     fit = ("WARNING:module3.runner:Fit failed for job_id={j}: Claude structured call failed after 3 attempts: "
            f"claude returned an error (success): {EXPIRED}")
     lines = [
+        # a retired check's wording: old run logs still carry it
         "[2026-01-02 10:00:01] BUDGET GATE (pipeline): weekly Claude usage UNREADABLE (no unexpired OAuth token "
         "in /home/x/.claude/.credentials.json) - proceeding as before; apply still re-checks between jobs.",
         "[2026-01-02 10:00:01] === collector starting ===",

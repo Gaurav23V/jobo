@@ -466,10 +466,7 @@ def apply(
                 "(hard blocklist; never attempted, no attempt consumed)"
             )
         if result.model_counts:
-            click.echo(
-                "  Models:             " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items()))
-                + " (job runs per model; a limit hit switches to the other model, module4/opencode_driver.py)"
-            )
+            click.echo("  Models:             " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items())))
         for note in result.limit_notes[:10]:
             click.echo(f"  Model limit:        {note}")
         if result.models_out:

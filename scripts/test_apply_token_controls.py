@@ -29,7 +29,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, needs_you, preflight, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, needs_you, preflight, query, runner  # noqa: E402
 from module4.guards import snapshot_filter as sf, tab_keeper as tk  # noqa: E402
 from policy import paused_sites  # noqa: E402
 
@@ -337,7 +337,7 @@ def run_with(session, outcomes: dict):
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(session)
     return result, spawned
 
 

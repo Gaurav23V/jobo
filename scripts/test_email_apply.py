@@ -31,7 +31,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
 from module3 import claude_client  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, email_apply, prompts_tools, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, email_apply, prompts_tools, query, runner  # noqa: E402
 from policy import personal  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -262,7 +262,7 @@ def _run(s, outcome, svc, how):
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
+        res = runner.run_module4(s)
     return res, spawned
 
 
