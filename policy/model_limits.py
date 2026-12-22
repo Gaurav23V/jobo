@@ -241,9 +241,11 @@ def reset_from_error(error: dict | None, now: datetime | None = None) -> datetim
 
 # --- the Sonnet subscription's own wording (`claude -p`) ------------------------------------
 
+# A Team or Enterprise seat names whose limit it is: "your org's monthly spend limit".
+_OWNER = r"(?:(?:org|organization|team|channel|workspace)'s\s+)?"
 _SUBSCRIPTION_LIMIT_RE = re.compile(
-    r"hit your (?:(?:session|weekly|usage|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)*limit"
-    r"|reached your (?:(?:session|weekly|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)+limit"
+    r"hit your " + _OWNER + r"(?:(?:session|weekly|usage|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)*limit"
+    r"|reached your " + _OWNER + r"(?:(?:session|weekly|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)+limit"
     r"|usage limit reached"
     r"|(?:session|weekly|monthly|5-hour|five-hour)\s+(?:usage\s+)?limit\s+(?:reached|exceeded)"
     r"|out of (?:extra )?usage"

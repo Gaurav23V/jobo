@@ -134,7 +134,8 @@ def test_classification_and_reset() -> None:
     check("a wall time that only just passed is due now, not in 24 hours",
           at(message="resets 11:28am (Asia/Kolkata)") == now + timedelta(seconds=ml.MIN_BLOCK_SEC))
     for words in ("You've reached your Sonnet limit · resets 5pm", "You've hit your monthly spend limit",
-                  "You've reached your Fable limit for this week"):
+                  "You've reached your Fable limit for this week", "You've hit your org's monthly spend limit",
+                  "You've hit your org\u2019s monthly usage limit", "You've hit your channel's monthly spend limit"):
         check(f"a subscription limit: {words[:45]}", ml.find_subscription_limit(words) is not None
               and ml.is_limit_notice(words))
     check("\"reached your limit of applications\" on a site is not the subscription",
@@ -410,6 +411,8 @@ def test_other_model_calls() -> None:
         row = session.get(JobModel, i)
         row.module3_resume_pdf_path = None if i == 1 else str(d.TMP / "deleted.pdf")
     session.commit()
+    check("a job with no resume yet goes last, so it takes no slot of a capped run",
+          [j.id for j in query.list_jobs_to_apply(session, limit=1)] == [2])
     for _ in range(3):
         spawner = d.Spawner()
         apply_stage(session, spawner)
