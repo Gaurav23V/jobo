@@ -97,8 +97,8 @@ check "$([ ! -e "$TMP/pwned" ] && echo yes || echo no)" ".env is not sourced (no
 echo
 echo "2. Other overall values pass through"
 : > "$TMP/requests"
-notify_review "STOPPED_BUDGET"
-check "$([ "$(req 'json.loads(r["body"])["overall"]')" = STOPPED_BUDGET ] && echo yes || echo no)" "overall STOPPED_BUDGET"
+notify_review "STOPPED_MODELS_OUT"
+check "$([ "$(req 'json.loads(r["body"])["overall"]')" = STOPPED_MODELS_OUT ] && echo yes || echo no)" "overall STOPPED_MODELS_OUT"
 
 echo
 echo "3. Server error: retried twice, logged, still returns 0"
