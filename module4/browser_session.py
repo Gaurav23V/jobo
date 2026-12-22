@@ -24,6 +24,7 @@ from policy import host
 
 logger = logging.getLogger(__name__)
 
+
 def cdp_port() -> int:
     raw = os.environ.get("JOBO_BROWSER_CDP_PORT", "").strip()
     return int(raw) if raw.isdigit() else 9333

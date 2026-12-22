@@ -51,7 +51,6 @@ PY_MODULES = (
 )
 REQUIRED_FIELDS = ("full_name", "email", "phone", "location", "linkedin_url")
 RESUME_SECTIONS = (r"\section{Programming Skills}", r"\section{Projects}")
-CHROME_CANDIDATES = host.PATH_CANDIDATES
 DEFAULT_OLLAMA_MODEL = "gemma3:4b"  # module2/ollama_client.py
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 CRON_MARKER = "scripts/daily_pipeline.sh"
