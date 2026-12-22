@@ -26,6 +26,11 @@ IDS=("$@")
   echo "=== jobs: ${IDS[*]} ==="
 } >> "$LOG"
 
+# macOS: stay awake (display too, for the visible browser) while the batch runs.
+if [ "$(uname -s)" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -di -w $$ >/dev/null 2>&1 &
+fi
+
 for id in "${IDS[@]}"; do
   {
     echo ""

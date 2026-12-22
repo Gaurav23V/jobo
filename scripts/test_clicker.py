@@ -25,6 +25,7 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from module4 import clicker, form_filler  # noqa: E402
+from scripts import testbrowser  # noqa: E402
 
 FIXTURE = Path(__file__).with_name("clicker_probe.html")
 
@@ -70,7 +71,7 @@ class TestClicker(unittest.TestCase):
         profile = cls.stack.enter_context(tempfile.TemporaryDirectory(prefix="jobo-clicker-test-"))
         pw = cls.stack.enter_context(sync_playwright())
         cls.context = pw.chromium.launch_persistent_context(
-            profile, headless=True, viewport={"width": 1000, "height": 800},
+            profile, executable_path=testbrowser.playwright_executable(), headless=True, viewport={"width": 1000, "height": 800},
             args=["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
         )
         cls.stack.callback(cls.context.close)

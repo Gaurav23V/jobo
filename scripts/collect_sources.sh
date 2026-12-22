@@ -20,7 +20,8 @@ set -u
 OS=$(uname -s)
 export PATH="$HOME/.local/bin:$PATH"
 if [ "$OS" = "Darwin" ]; then
-  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  # Appended: whatever the caller put on PATH still comes first.
+  export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 fi
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -58,6 +59,11 @@ else
   fi
   echo $$ > "$LOCKDIR/pid"
   trap 'rm -rf "$LOCKDIR"' EXIT
+fi
+
+# macOS: stay awake while this run lives (released however it ends).
+if [ "$OS" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -i -w $$ >/dev/null 2>&1 &
 fi
 
 if [ "${JOBO_JOBFOUND_ENABLED:-1}" = "0" ]; then

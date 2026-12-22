@@ -42,6 +42,7 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from module4 import clicker, form_filler  # noqa: E402
+from scripts import testbrowser  # noqa: E402
 
 # Measured shape of Workday's Create Account panel: the overlay forwards the
 # click to the aria-hidden submit; the app validates, then POSTs /register.
@@ -118,7 +119,7 @@ class TestWorkdayCreateAccount(unittest.TestCase):
         profile = cls.stack.enter_context(tempfile.TemporaryDirectory(prefix="jobo-wd-create-"))
         pw = cls.stack.enter_context(sync_playwright())
         cls.context = pw.chromium.launch_persistent_context(
-            profile, headless=True, viewport={"width": 1000, "height": 585},
+            profile, executable_path=testbrowser.playwright_executable(), headless=True, viewport={"width": 1000, "height": 585},
             args=["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
         )
         cls.stack.callback(cls.context.close)

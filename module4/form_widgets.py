@@ -6,6 +6,8 @@ An async generator yields hit-tested UI gestures and finally a settled verdict.
 import json
 import time
 
+from policy import host
+
 WIDGET_TIMEOUT_SEC = 35
 
 WIDGET_JS = r"""
@@ -545,7 +547,9 @@ def drive_widget(cdp, token, data):
                 # (Workday prompts search on Enter).
                 if step.get('clear'):
                     sel_all = {'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}
-                    call('Input.dispatchKeyEvent', {**sel_all, 'type': 'keyDown'})
+                    # macOS Chrome does not map Ctrl+A to select-all: name the editing command.
+                    mac = {'commands': ['selectAll']} if host.is_macos() else {}
+                    call('Input.dispatchKeyEvent', {**sel_all, **mac, 'type': 'keyDown'})
                     release_input('Input.dispatchKeyEvent', {**sel_all, 'type': 'keyUp'})
                     bksp = {'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8}
                     call('Input.dispatchKeyEvent', {**bksp, 'type': 'keyDown'})

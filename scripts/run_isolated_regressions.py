@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe default regression runner (Linux, Chromium, repository Python env).
+"""Safe default regression runner (Linux or macOS, Chromium/Chrome, repository Python env).
 
 Usage: bash scripts/run_regression_tests.sh [suite ...] [--timeout 600]
        bash scripts/run_regression_tests.sh --list
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import functools
 import importlib.util
 import ipaddress
@@ -118,6 +119,7 @@ SUITES = (
     'test_bitwarden_client',
     'test_bitwarden_import',
     'test_bitwarden_passwords',
+    'test_macos_ready',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',
@@ -161,11 +163,29 @@ def beneath(path, root: Path) -> bool:
         return False
 
 
+# The only two system tools the runner itself may start, argv and all, and only on
+# macOS, which has no /proc: the process table and who listens on the live port.
+PS_COMMAND = ['/bin/ps', '-axo', 'pid=,ppid=,stat=,lstart=,command=']
+LSOF_COMMAND = ['/usr/sbin/lsof', '-nP', '-iTCP:9333', '-sTCP:LISTEN', '-Fpn']
+
+
+def readonly_system_command_ok(executable, argv, platform: str = sys.platform) -> bool:
+    """Exact argv match, macOS only (on Linux /proc answers both and nothing is started)."""
+    return (platform == 'darwin' and list(argv) in (PS_COMMAND, LSOF_COMMAND)
+            and os.fsdecode(executable) == argv[0])
+
+
+def fd_directory(fd: int, platform: str = sys.platform) -> str:
+    """The path of an open directory fd (for dir_fd-relative deletes)."""
+    if platform == 'darwin':
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, b'\0' * 1024).split(b'\0')[0])
+    return os.readlink(f'/proc/self/fd/{fd}')
+
+
 def _ps_processes() -> dict:
     """No /proc (macOS): the same table from `ps`. Args are whitespace-split, which is
     enough for flag matching (the test browsers' flags and temp paths hold no spaces)."""
-    out = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,lstart=,command='],
-                         capture_output=True, text=True).stdout
+    out = subprocess.run(PS_COMMAND, capture_output=True, text=True).stdout
     result = {}
     for line in out.splitlines():
         parts = line.split(None, 8)
@@ -289,6 +309,9 @@ def production_fingerprint() -> dict:
              if flag(info[2], '--remote-debugging-port') == '9333'
              and flag(info[2], '--type') in {None, 'browser'} and info[3] != 'Z'}
     listeners = []
+    if not Path('/proc/net/tcp').exists():  # macOS
+        out = subprocess.run(LSOF_COMMAND, capture_output=True, text=True).stdout
+        return {'pids_starttime': procs, 'listening_sockets': sorted(out.split())}
     for filename in ('/proc/net/tcp', '/proc/net/tcp6'):
         for line in Path(filename).read_text().splitlines()[1:]:
             fields = line.split()
@@ -391,6 +414,8 @@ class Guards:
             driver = Path(argv[1]).resolve()
             if driver.name == 'cli.js' and 'playwright/driver/package' in str(driver):
                 return
+        if readonly_system_command_ok(executable, argv):
+            return
         # The stub Bitwarden CLI and friends (see bitwarden_stub_command_ok); the real `bw` is never allowed.
         if bitwarden_stub_command_ok(executable, argv, REPO, sys.executable, self.root):
             return
@@ -436,7 +461,12 @@ class Guards:
             path = args[0]
             fd = args[-1] if event in {'os.remove', 'os.rmdir', 'os.mkdir', 'os.chmod'} else None
             if isinstance(fd, int) and fd >= 0 and not Path(path).is_absolute():
-                path = Path(os.readlink(f'/proc/self/fd/{fd}')) / path
+                path = Path(fd_directory(fd)) / path
+            # Deleting a symlink changes only the folder holding it, never its
+            # target: macOS Chrome leaves SingletonSocket links in a throwaway
+            # profile that point into the system temp folder.
+            if event == 'os.remove' and os.path.islink(path):
+                path = Path(os.fsdecode(path)).parent
             self.write(path)
         elif event in {'os.rename', 'os.link', 'os.symlink'}:
             self.write(args[1])
@@ -594,13 +624,27 @@ def guard_tests(guards: Guards) -> int:
     return 0
 
 
-def environment(root: Path, port: int, chrome: str) -> dict[str, str]:
+def system_chrome(platform: str = sys.platform) -> str | None:
+    """The browser the suites run headless: `chromium` on PATH, on macOS also the app bundles."""
+    found = shutil.which('chromium') or shutil.which('chromium-browser')
+    if found or platform != 'darwin':
+        return found
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from policy import host
+    return host.find_chrome(platform=platform)
+
+
+def environment(root: Path, port: int, chrome: str, platform: str = sys.platform) -> dict[str, str]:
     env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TZ') if k in os.environ}
     for name in ('home', 'tmp', 'cache', 'config', 'runtime', 'profile'):
         (root / name).mkdir(mode=0o700)
     launcher = root / 'headless-chromium'
     # No inherited JOBO_CHROME_BIN; discover the system executable ourselves.
-    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(chrome) +
+    # The suites' HOME is empty, so without the mock keychain macOS Chrome shows a
+    # "Keychain Not Found" dialog on the user's screen at every launch.
+    mock_keychain = ' --use-mock-keychain' if platform == 'darwin' else ''
+    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(chrome) + mock_keychain +
                         ' --headless=new --disable-gpu --disable-background-networking'
                         ' --disable-component-update --no-first-run --no-default-browser-check'
                         ' --disable-sync --no-proxy-server'
@@ -641,6 +685,9 @@ def environment(root: Path, port: int, chrome: str) -> dict[str, str]:
         # Playwright may need its installed browser cache, read-only, not HOME.
         'PLAYWRIGHT_BROWSERS_PATH': os.environ.get('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright')),
     })
+    if platform == 'darwin':
+        # Suites that start their own browser (scripts/testbrowser.py) get the headless launcher too.
+        env['JOBO_TEST_CHROMIUM'] = str(launcher)
     return env
 
 
@@ -923,9 +970,9 @@ def main() -> int:
             unittest.defaultTestLoader.loadTestsFromTestCase(CleanupTests))
         if not result.wasSuccessful():
             return 1
-    chrome = shutil.which('chromium') or shutil.which('chromium-browser')
+    chrome = system_chrome()
     if not chrome:
-        parser.error('System Chromium required; install it before running regressions')
+        parser.error('System Chromium (macOS: Google Chrome) required; install it before running regressions')
     logs = Path(tempfile.mkdtemp(prefix='jobo-regressions-', dir='/tmp'))
     before = production_fingerprint()
     records = []

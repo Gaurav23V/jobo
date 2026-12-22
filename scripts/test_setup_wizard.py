@@ -68,6 +68,7 @@ class Fakes:
             home=lambda: self.home,
             opencode_problem=lambda b: self.opencode_problem,
             vault_check=self.vault_probe,
+            platform="linux",  # the cron branch; scripts/test_macos_ready.py covers macOS
         )
 
     def vault_probe(self):

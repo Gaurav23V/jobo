@@ -15,15 +15,16 @@
 # invocation, and never this script's own process tree.
 _apply_alive_list() {
   # One "pid<TAB>cmdline" per line. /proc on Linux (unchanged behaviour);
-  # macOS has no /proc, so fall back to ps there.
+  # macOS has no /proc, so fall back to ps there. (JOBO_PROC_DIR is for tests.)
   local pid
-  if [ -d /proc/self ]; then
+  if [ -d "${JOBO_PROC_DIR:-/proc}/self" ]; then
     for pid in /proc/[0-9]*; do
       pid=${pid#/proc/}
       printf '%s\t%s\n' "$pid" "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
     done
   else
-    ps -axo pid=,args= | sed -E 's/^ *([0-9]+) +/\1\t/'
+    # awk, not sed: BSD sed writes a literal "t" for \t.
+    ps -axo pid=,args= | awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); print pid "\t" $0 }'
   fi
 }
 

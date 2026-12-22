@@ -56,6 +56,8 @@ import jobo_setup.doctor as doctor  # noqa: E402
 from module4 import run_status as rs  # noqa: E402
 from module4.outcome_taxonomy import classify_outcome  # noqa: E402
 
+rs._on_macos = lambda: False  # the Linux schedule rules on every machine; test_macos_ready covers macOS
+
 REAL_SQLITE_CONNECT = sqlite3.connect
 REAL_READ_CRONTAB = rs.read_crontab_safely
 results: list[tuple[str, bool, str]] = []
