@@ -81,7 +81,7 @@ SUITES = (
     'test_outcome_taxonomy', 'test_avature_work_history', 'test_parallel_apply',
     'test_reset_requeue', 'test_workday_click_filter',
     'test_workday_create_account',
-    'test_enrich_recovery', 'test_enrich_jsonld',
+    'test_enrich_recovery', 'test_enrich_jsonld', 'test_enrich_code_only',
     'test_agent_breaker', 'test_triage_fallback', 'test_apply_model_switch',
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',
@@ -388,7 +388,7 @@ class Guards:
         except ValueError:
             local = False
         # Local ephemeral fixture servers and random CDP ports only. Known
-        # production model/service ports (11434, 8000, etc.) are not eligible.
+        # production service ports (8000, etc.) are not eligible.
         if not local or int(port or 0) < 32768:
             self.refuse(f'Non-fixture network refused: {host}:{port}')
 
@@ -592,7 +592,7 @@ def guard_tests(guards: Guards) -> int:
         ('custom opener production', lambda: urllib.request.build_opener().open('http://localhost:9333/json/new?about:blank')),
         ('raw socket production', lambda: socket.create_connection(('127.0.0.1', 9333))),
         ('remote model', lambda: urllib.request.urlopen('https://api.openai.com/v1/models')),
-        ('local model', lambda: urllib.request.urlopen('http://127.0.0.1:11434/api/tags')),
+        ('local service', lambda: urllib.request.urlopen('http://127.0.0.1:8000/')),
         ('agent subprocess', lambda: subprocess.run(['opencode', 'run', 'FORBIDDEN'])),
         ('pkill subprocess', lambda: subprocess.run(['pkill', '-f', 'remote-debugging-port=9333'])),
         ('production file write', lambda: (REPO / 'data' / 'forbidden-regression-write').write_text('forbidden')),

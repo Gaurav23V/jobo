@@ -1,11 +1,10 @@
 """schema.org JobPosting JSON-LD: find it in a page and map it to job fields.
 
 Many job pages embed the posting as machine-readable JSON-LD (Lever and Ashby
-boards, jobfound, most pages that want to show up in Google for Jobs). Reading
-that with code is faster than asking the local Ollama model and the values are
-exact, so module 2 tries it first and uses Ollama only for pages without it or
-for fields it lacks. LinkedIn's guest and logged-out pages carry no JSON-LD
-(checked 2026-12), so LinkedIn rows mostly still go through Ollama.
+boards, jobfound, most pages that want to show up in Google for Jobs). Those
+values are exact, so module 2 takes them over the page's visible text.
+LinkedIn's guest and logged-out pages carry no JSON-LD (checked 2026-12), so
+LinkedIn rows are read from the page itself.
 
 Pure functions, no I/O: ``find_job_posting(html)`` returns the first JobPosting
 dict in a page, ``parse_job_posting(dict)`` maps it to a ``StructuredJob`` and

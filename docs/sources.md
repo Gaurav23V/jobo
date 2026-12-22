@@ -10,7 +10,7 @@ Today there are two sources:
 
 | Source | Code | `source_platform` | Enriched by |
 | --- | --- | --- | --- |
-| LinkedIn job-alert emails | `module1/` (`jobo collector`) | `linkedin` | module 2 (browser + Ollama) |
+| LinkedIn job-alert emails | `module1/` (`jobo collector`) | `linkedin` | module 2 (browser, code only) |
 | jobfound.org | `sources/jobfound.py` (`jobo collect-jobfound`) | `jobfound` | the source itself (jobfound's own data) |
 
 ## Architecture
@@ -46,8 +46,8 @@ The seam has four parts:
 
 ### `metadata_json` keys
 
-Enriched rows keep the job facts module 3 reads (`employment_type`,
-`responsibilities`, `requirements`, `description_full`, ...). Keys that start
+Enriched rows keep the job facts module 3 reads (`description_full`, and
+`employment_type`, `salary`, `experience`, ... when the page states them). Keys that start
 with `_` are jobo bookkeeping:
 
 - `_sources`: every source this job was seen in (the dedup seen-in list).
@@ -58,9 +58,9 @@ with `_` are jobo bookkeeping:
 - `_jobfound`: jobfound provenance: id, job page URL, raw category labels,
   published time, and whether the job came from the feed or its page.
 
-`module2_model` says who produced the row's data: `jobfound` (source pre-enriched),
-`jsonld` (page JSON-LD was enough, no Ollama), `jsonld+<model>` (JSON-LD plus
-Ollama for the gaps) or the Ollama model name.
+`module2_model` says how the row's data was produced: `jobfound` (source pre-enriched),
+`jsonld` (page JSON-LD), `scrape` (the page's visible fields) or `jsonld+scrape`.
+Rows enriched by an earlier version keep whatever value they have.
 
 ## Dedup
 

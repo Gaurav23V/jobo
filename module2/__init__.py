@@ -1,1 +1,1 @@
-"""Module 2: job page enrichment (Playwright + Ollama)."""
+"""Module 2: job page enrichment (Playwright + page JSON-LD)."""

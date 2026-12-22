@@ -202,7 +202,7 @@ def probe(base: Path, platform_name: str, tools: dict[str, str], crontab: str | 
     home = base / f"doctor-home-{platform_name}"
     home.mkdir(exist_ok=True)
     return doctor.Probe(
-        which=tools.get, crontab=lambda: crontab, ollama_tags=lambda h: None, home=lambda: home,
+        which=tools.get, crontab=lambda: crontab, home=lambda: home,
         opencode_problem=lambda b: None, platform=platform_name, app_dirs=lambda: [home / "Applications"],
     )
 
@@ -221,8 +221,7 @@ def checks_and_setup(base: Path) -> None:
     for name, brew, apt in (("chromium", "brew install --cask google-chrome", "sudo apt install chromium"),
                             ("latex", "brew install texlive", "sudo apt install latexmk"),
                             ("pandoc (cover letters)", "brew install pandoc", "sudo apt install pandoc"),
-                            ("pdfinfo (one-page check)", "brew install poppler", "sudo apt install poppler-utils"),
-                            ("ollama", "brew install ollama", "ollama.com/install.sh")):
+                            ("pdfinfo (one-page check)", "brew install poppler", "sudo apt install poppler-utils")):
         check(f"macOS hint for {name}", brew in mac[name].hint, mac[name].hint)
         check(f"Linux hint for {name} unchanged", apt in linux[name].hint, linux[name].hint)
     check("no apt hint anywhere on macOS", not [c.hint for c in mac.values() if "apt " in c.hint])

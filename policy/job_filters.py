@@ -202,8 +202,8 @@ def facts_from_row(job_title: Optional[str], metadata_json: Optional[str]) -> Jo
     Structured facts come from ``metadata_json['_facts']`` (written by sources
     that have them, see sources/base.py). For rows without them (LinkedIn
     email rows enriched by module 2), the only extra fact used is an
-    ``employment_type`` that is exactly an internship type: that is the one
-    structured value Ollama copies verbatim from LinkedIn's job criteria.
+    ``employment_type`` that is exactly an internship type: module 2 copies it
+    verbatim from LinkedIn's job criteria.
     Free-text salary and experience are never parsed for these rows.
     """
     try:

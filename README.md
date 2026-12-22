@@ -20,7 +20,7 @@ Gmail job alerts
       │  module1  collect  (Gmail API, read-only use of your mail)
       ▼
 data/jobs.db  (SQLite, one row per job link)
-      │  module2  read     (page JSON-LD or Playwright text, then a local Ollama model)
+      │  module2  read     (page JSON-LD and Playwright text, in code; no model)
       ▼
 structured job fields (title, company, location, description, ...)
       │  module3  sort     (claude CLI)
@@ -51,13 +51,12 @@ The OAuth scope is `gmail.modify`: jobo reads job-alert mail and marks it read;
 it never sends or deletes mail.
 
 **2. Read (`module2/`, `jobo enrich`).** Opens each new LinkedIn job page with
-Playwright (other links get one plain HTTP request, no browser), keeps only the
-page text that matters (title, company, location,
-description). If the page embeds a schema.org JobPosting (JSON-LD), plain code
-reads it and Ollama is skipped; otherwise a small local model in
-[Ollama](https://ollama.com/) (`OLLAMA_MODEL`; `./setup.sh` sets `qwen2.5:3b`)
-turns the text into structured JSON. LinkedIn's public pages carry no JSON-LD, so
-LinkedIn rows mostly still use Ollama. Each row is tried once; `--force` retries.
+Playwright (other links get one plain HTTP request, no browser) and saves what
+plain code reads there: title, company, location, the full description, and
+LinkedIn's "Employment type" entry when the page has one. A page that embeds a
+schema.org JobPosting (JSON-LD) is read from that, field by field, with the
+visible page filling the gaps. No model is involved: triage reads the whole
+description itself. Each row is tried once; `--force` retries.
 
 **3. Sort (`module3/`, `jobo triage`).** For every enriched job:
 
@@ -242,7 +241,6 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - **Chrome or Chromium** (`sudo apt install chromium`, or `uv run playwright
   install chromium`; macOS: `brew install --cask google-chrome`). Brave is never
   picked. `JOBO_CHROME_BIN` names another browser binary.
-- **Ollama** running locally with a small model pulled (`ollama pull qwen2.5:3b`).
 - **Claude Code** (`claude` CLI), signed in, for triage (jobo expects a Claude
   subscription rather than API billing; see "When a model runs out of usage").
 - **OpenCode** (`opencode`, https://opencode.ai), signed in with `opencode auth login`
@@ -261,9 +259,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 ## macOS
 
 ```bash
-brew install uv pandoc poppler ollama bitwarden-cli
+brew install uv pandoc poppler bitwarden-cli
 brew install --cask google-chrome       # skip if Chrome is already installed
-brew services start ollama && ollama pull qwen2.5:3b
 ```
 
 **LaTeX on macOS.** The Homebrew casks (`mactex`, `basictex`) need an
@@ -307,10 +304,10 @@ cd jobo
 through each step. It is safe to re-run: current values are shown as defaults
 and it asks before replacing a file.
 
-1. **`.env`**: copies `.env.example` to `.env` and asks for the Ollama model.
-2. **Software**: checks uv, Chromium, Ollama (offers to pull the model), the
-   `claude` CLI, OpenCode (binary and sign-in; `opencode auth login`)
-   and LaTeX.
+1. **`.env`**: copies `.env.example` to `.env` if there is none (optional: every
+   setting has a default).
+2. **Software**: checks uv, Chromium, the `claude` CLI, OpenCode (binary and
+   sign-in; `opencode auth login`) and LaTeX.
 3. **About you**: name, contact details, links, school, city, education,
    current job and work history, pay, notice period, work authorization, job
    preferences, skills and projects. Written to `personal/`.
@@ -416,7 +413,7 @@ Commands:
   auth-check   Can Claude authenticate?
   collector    Collect job-alert emails from Gmail and store in database
   doctor       Check this machine is ready to run jobo: one line per...
-  enrich       Enrich job rows from LinkedIn pages via Playwright + Ollama.
+  enrich       Enrich job rows by reading their job pages...
   funnel       The apply-rate funnel: of should_apply=1 jobs still open,...
   status       A short plain-language summary of the latest pipeline run.
   triage       Module 3: triage enriched jobs (Claude Code fit +...
@@ -732,13 +729,11 @@ never gets it.
 
 ### `.env`
 
-`./setup.sh` copies `.env.example` to `.env`. Everything is optional except what
-the wizard sets. The main keys:
+`./setup.sh` copies `.env.example` to `.env`. Everything is optional, and jobo
+runs without the file. The main keys:
 
 | Key | Default | What |
 | --- | ------- | ---- |
-| `OLLAMA_HOST`, `OLLAMA_MODEL` | `http://127.0.0.1:11434`, `qwen2.5:3b` in `.env.example` | the local model used by `enrich` |
-| `JOBO_ENRICH_WORKERS` | | parallel Ollama calls in `enrich` |
 | `JOBO_LLM_BACKEND` | `claude` | triage always runs on the `claude` CLI; any other value is an error |
 | `JOBO_CLAUDE_MODEL`, `JOBO_CLAUDE_FIT_MODEL` | `sonnet`, same | triage models (the fit call can use a cheaper one) |
 | `JOBO_TRIAGE_WORKERS` | | parallel fit calls |

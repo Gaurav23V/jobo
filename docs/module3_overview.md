@@ -192,7 +192,7 @@ Paths should be stored **relative to a configurable root** (e.g. `JOBO_ARTIFACTS
 
 ## Why Gemini
 
-Module 2 uses a **local** Ollama JSON workflow for extraction. Module 3 uses **Google Gemini** over HTTP for stronger judgment and prose. Official docs (see references below) recommend:
+Module 2 extracts with code only. Module 3 uses **Google Gemini** over HTTP for stronger judgment and prose. Official docs (see references below) recommend:
 
 - Python package **`google-genai`** ([PyPI](https://pypi.org/project/google-genai/)).
 - Env var **`GEMINI_API_KEY`** picked up automatically by `genai.Client()` when unset explicitly.
@@ -393,7 +393,7 @@ If your installed `google-genai` version does not accept `system_instruction` in
 
 **Materials call** uses a second Pydantic model, e.g. `MaterialsOutput` with `resume_needs_update: bool`, `resume_latex: str`, `cover_letter: str`.
 
-**Retries:** Optional small retry loop on `ValidationError` or empty `response.text` (similar spirit to `module2/ollama_client.py`). **Persist phase 1 as soon as call 1 succeeds** (commit fit columns + `should_apply`); only then start phase 2. If phase 2 fails after commit of phase 1, a **rerun skips call 1** and retries phase 2 only.
+**Retries:** Optional small retry loop on `ValidationError` or empty `response.text`. **Persist phase 1 as soon as call 1 succeeds** (commit fit columns + `should_apply`); only then start phase 2. If phase 2 fails after commit of phase 1, a **rerun skips call 1** and retries phase 2 only.
 
 ---
 

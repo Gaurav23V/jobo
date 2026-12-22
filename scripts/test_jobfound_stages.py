@@ -1,6 +1,6 @@
 """Offline tests for GHO-41 part c: modules 2/3/4 with jobfound rows, and `jobo prefilter`.
 
-  [1] module 2 never scrapes or calls Ollama for a jobfound row (LinkedIn or
+  [1] module 2 never scrapes a jobfound row (LinkedIn or
       direct apply link), under default, --force and --job-id; LinkedIn email
       rows are still selected; a jobfound row's triage bundle has the posting
   [2] prefilter: rules fire only on known inputs; scored, queued, applied,
@@ -46,7 +46,6 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import module2.linkedin_fetch as m2_fetch  # noqa: E402
-import module2.ollama_client as m2_ollama  # noqa: E402
 import module2.runner as m2_runner  # noqa: E402
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
@@ -208,8 +207,7 @@ def t1_module2() -> None:
         for mod in (m2_fetch, m2_runner):
             p.set(mod, "extract_linkedin_job", _boom("LinkedIn scraper"))
             p.set(mod, "playwright_browser_context", _boom("Playwright"))
-        for mod in (m2_ollama, m2_runner):
-            p.set(mod, "generate_json_enrichment_with_retry", _boom("Ollama"))
+        p.set(m2_runner, "extract_job_page", _boom("plain page fetch"))
         with Session() as s:
             # Only jobfound rows are left un-enriched-looking: mark the email row done.
             s.get(JobModel, li_new).module2_attempted = True
@@ -224,7 +222,7 @@ def t1_module2() -> None:
                 ok, err = all(r.attempted == 0 for r in runs), ""
             except AssertionError as e:
                 ok, err = False, str(e)
-            check("run_enrich default / --job-id / --force --job-id never reach scraper or Ollama", ok, err)
+            check("run_enrich default / --job-id / --force --job-id never reach the scraper or the page fetch", ok, err)
         # --force over a DB holding only jobfound rows: nothing to enrich.
         OnlyJf = fresh_db()
         only = seed(OnlyJf, **jobfound(job_url=GH, company_name="Northwind Labs", job_title="Backend Engineer"))

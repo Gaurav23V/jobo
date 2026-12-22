@@ -69,9 +69,7 @@
     }
   ],
   "resume_tex": "",
-  "ollama_model": "qwen2.5:3b",
   "install_playwright_chromium": false,
-  "pull_ollama_model": false,
   "gmail_client_secret": "",
   "install_cron": false,
   "data_repo": "",

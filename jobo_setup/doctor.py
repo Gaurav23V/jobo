@@ -14,8 +14,8 @@ item in memory to prove it exists; it never returns or prints it.
 Hints and the schedule row follow the platform: ``brew`` on macOS, where runs
 are manual for now (no cron is offered or expected).
 
-Everything that touches the machine (PATH lookups, ``crontab -l``, the Ollama
-HTTP API) goes through the injectable ``Probe`` so the regression suite can
+Everything that touches the machine (PATH lookups, ``crontab -l``,
+``opencode``, ``bw``) goes through the injectable ``Probe`` so the regression suite can
 run doctor without spawning processes or opening sockets.
 """
 
@@ -29,7 +29,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -51,8 +50,6 @@ PY_MODULES = (
 )
 REQUIRED_FIELDS = ("full_name", "email", "phone", "location", "linkedin_url")
 RESUME_SECTIONS = (r"\section{Programming Skills}", r"\section{Projects}")
-DEFAULT_OLLAMA_MODEL = "gemma3:4b"  # module2/ollama_client.py
-DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 CRON_MARKER = "scripts/daily_pipeline.sh"
 
 
@@ -70,7 +67,6 @@ class Probe:
 
     which: Callable[[str], str | None] = shutil.which
     crontab: Callable[[], str | None] = None  # type: ignore[assignment]
-    ollama_tags: Callable[[str], list[str] | None] = None  # type: ignore[assignment]
     home: Callable[[], Path] = Path.home
     # opencode binary -> why it cannot run the apply model (not signed in, model not
     # offered), or None when it can.
@@ -102,8 +98,6 @@ class Probe:
             self.vault_check = read_vault_check if real_probe else _vault_not_probed
         if self.crontab is None:
             self.crontab = read_crontab
-        if self.ollama_tags is None:
-            self.ollama_tags = fetch_ollama_tags
         if self.app_dirs is None:
             self.app_dirs = lambda: host.mac_app_dirs(self.home())
 
@@ -169,16 +163,6 @@ def read_opencode_fallback_problem(binary: str) -> str | None:
     return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
 
 
-def fetch_ollama_tags(host: str) -> list[str] | None:
-    """Model names the Ollama server has pulled, None when unreachable."""
-    try:
-        with urllib.request.urlopen(host.rstrip("/") + "/api/tags", timeout=3) as r:
-            data = json.loads(r.read())
-    except (OSError, ValueError):
-        return None
-    return [m.get("name", "") for m in data.get("models", [])]
-
-
 # Hints for the tools jobo shells out to, per platform.
 LATEX_APT = "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended"
 LATEX_BREW = "brew install texlive (large; TinyTeX is much smaller, see README 'LaTeX on macOS')"
@@ -196,23 +180,12 @@ def latex_hint(probe: Probe) -> str:
     return LATEX_BREW if probe.macos else LATEX_APT
 
 
-def ollama_install_hint(probe: Probe) -> str:
-    if probe.macos:
-        return "install: brew install ollama ; then: brew services start ollama"
-    return "install: curl -fsSL https://ollama.com/install.sh | sh ; then: ollama serve"
-
-
 def settings(root: Path) -> dict[str, str]:
     """.env values with the process environment on top (as main.py loads them)."""
     env_file = root / ".env"
     values = {k: v or "" for k, v in dotenv_values(env_file).items()} if env_file.is_file() else {}
     values.update(os.environ)
     return values
-
-
-def model_matches(model: str, tags: list[str]) -> bool:
-    want = model if ":" in model else model + ":latest"
-    return want in tags or model in tags
 
 
 def resume_sections_missing(tex: Path) -> list[str]:
@@ -334,17 +307,7 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     if (root / ".env").is_file():
         add(".env", OK, str(root / ".env"))
     else:
-        add(".env", MISSING, "not found", "cp .env.example .env (./setup.sh does this)")
-
-    ollama_host = cfg.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST
-    model = cfg.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
-    tags = probe.ollama_tags(ollama_host)
-    if tags is None:
-        add("ollama", MISSING, f"not reachable at {ollama_host}", ollama_install_hint(probe))
-    elif not model_matches(model, tags):
-        add("ollama", MISSING, f"reachable, model {model} not pulled", f"ollama pull {model}")
-    else:
-        add("ollama", OK, f"{ollama_host}, model {model} pulled")
+        add(".env", OK, "no .env (optional: no setting is required)")
 
     backend = (cfg.get("JOBO_LLM_BACKEND") or "claude").strip().lower()
     claude = probe.which("claude")

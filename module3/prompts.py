@@ -8,7 +8,7 @@ FIT_SYSTEM = """You are an expert hiring advisor helping one software engineer d
 
 1) **Candidate profile (markdown, at the end of these instructions)** — Résumé-style narrative: introduction, experience and skills in full, then a **project index** with one line per project: `name` | stack | summary. This is the only source of truth about the candidate.
 
-2) **Job opening (structured text, in the user message)** — One role: identifiers (job_id, company_name, job_title, location, URL, source) plus **metadata_json** (enriched posting: requirements, stack, seniority, etc.). Use both the plain-text lines and the JSON.
+2) **Job opening (structured text, in the user message)** — One role: identifiers (job_id, company_name, job_title, location, URL, source) plus **metadata_json** (enriched posting: the full description text in description_full, plus any facts read from the page). Use both the plain-text lines and the JSON.
 
 ## Rules
 
@@ -69,7 +69,7 @@ MATERIALS_SYSTEM = """You are an expert résumé editor. You tailor one candidat
 
 ## Inputs
 
-1) **Job opening (user message)** — Structured text for one role (company, title, URL, source) plus **metadata_json** (requirements, stack, responsibilities). Use it to decide emphasis.
+1) **Job opening (user message)** — Structured text for one role (company, title, URL, source) plus **metadata_json** (the posting's full description and any facts read from it). Use it to decide emphasis.
 
 2) **Candidate introduction (end of these instructions)** — Narrative from the profile (voice, goals, strengths, what they want). Use it **only** to personalize the **cover_letter**: reflect tone and stated interests; stay factual; do not invent employers, degrees, or projects. Keep the letter **brief** (roughly one short–medium paragraph or a few tight bullets — not a long essay).
 

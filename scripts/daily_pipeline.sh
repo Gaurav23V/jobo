@@ -26,7 +26,7 @@ OS=$(uname -s)
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 if [ "$OS" = "Darwin" ]; then
   # A scheduled or bare shell has a short PATH: add Homebrew (pandoc, pdfinfo),
-  # /usr/local/bin (ollama) and the per-user TinyTeX. Appended, so whatever the
+  # /usr/local/bin and the per-user TinyTeX. Appended, so whatever the
   # caller put on PATH (its own uv, a test stub) still comes first.
   export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/Library/TinyTeX/bin/universal-darwin"
 fi

@@ -160,7 +160,7 @@ module 4: APPLICATION & REFERRAL (Future)
 - **Gmail**: Google API Python Client (`google-api-python-client`).
 - **Database**: SQLite with SQLAlchemy ORM.
 - **HTML/MIME parsing**: BeautifulSoup, email standard library, lxml.
-- **LLM**: User's small LLM subscription (OpenAI, Claude, or local via Ollama).
+- **LLM**: User's LLM subscription (OpenAI or Claude).
 - **Testing**: pytest for unit and integration tests.
 - **Logging**: Python logging with file output.
 
