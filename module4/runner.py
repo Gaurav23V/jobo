@@ -134,10 +134,9 @@ _INFRA_FAILURE_MARKERS = (
     "didn't answer after",
 )
 
-# The model account is out of quota: nothing will work until it resets, so
-# the stage stops at the FIRST one of these instead of walking the queue.
-# On 2026-09-26 Claude's session limit hit mid-run and 101 jobs failed
-# against it one after another.
+# The model account is out of usage: the failure is ours, never the job's. A limit
+# the driver reports (outcome.usage_limit) switches models; this wording also marks
+# a limit that only reached the detail text, so it is not charged.
 _USAGE_LIMIT_MARKERS = (
     "hit your session limit",
     "hit your weekly limit",
@@ -1054,7 +1053,13 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
 
         resume = (job.module3_resume_pdf_path or "").strip()
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not resume or not Path(resume).is_file():
+        if not resume:
+            # Triage has not written it yet (both models were out, or the materials call
+            # failed). Nothing about the form: not charged, and the next triage writes it.
+            result.attempted -= 1
+            result.details.append(f"job_id={jid}: SKIPPED (no resume written yet, attempt not counted)")
+            continue
+        if not Path(resume).is_file():
             persist.mark_status(
                 session, job, "failed:missing_resume", dry_run=dry_run, count_as_attempt=True
             )
@@ -1138,13 +1143,11 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             )
         except Exception as e:
             outcome = agent_driver.ApplyOutcome(status="stuck", detail=str(e)[:200])
-        _record_model(session, job, outcome, result, dry_run=dry_run)
 
         # The model ran out of usage AFTER the agent had acted (clicked, pressed a key,
         # used the slider or an upload): the application may already be out. Park the job
         # before anything else decides its fate, so no later run sends it a second time.
-        # The outcome is still an uncharged infrastructure failure below (and still stops
-        # the stage when both models are out).
+        # The attempt is not charged (below), and the stage stops if both models are out.
         if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
             persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
             result.sent_parked += 1
@@ -1153,6 +1156,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 "it may already have been sent (attempt not counted): check the employer's confirmation, "
                 "then re-run with --job-id")
             logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
+        # After the park: nothing is committed between the agent's run and the park.
+        _record_model(session, job, outcome, result, dry_run=dry_run)
 
         # The read-only feed probe for an agent-reported LinkedIn sign-out
         # (not on a form worker, whose browser is never signed in).

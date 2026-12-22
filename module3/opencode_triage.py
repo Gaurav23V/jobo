@@ -96,7 +96,10 @@ def build_prompt(system_instruction: str, user_text: str, schema: dict) -> str:
 
 def build_command(binary: str, model: str) -> list[str]:
     # --archived keeps hundreds of triage sessions out of the user's OpenCode session list.
-    return [binary, "run", "--standalone", "--archived", "--format", "json", "-m", model]
+    # --title stops opencode's extra title-writing request, which would send the job text
+    # a second time and spend Go usage.
+    return [binary, "run", "--standalone", "--archived", "--title", "jobo triage",
+            "--format", "json", "-m", model]
 
 
 def parse_events(stdout: str) -> tuple[str, dict | None]:

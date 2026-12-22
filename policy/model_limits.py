@@ -242,7 +242,8 @@ def reset_from_error(error: dict | None, now: datetime | None = None) -> datetim
 # --- the Sonnet subscription's own wording (`claude -p`) ------------------------------------
 
 _SUBSCRIPTION_LIMIT_RE = re.compile(
-    r"hit your (?:(?:session|weekly|usage|opus|sonnet|monthly|5-hour|five-hour)\s+)*limit"
+    r"hit your (?:(?:session|weekly|usage|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)*limit"
+    r"|reached your (?:(?:session|weekly|monthly|spend|opus|sonnet|haiku|fable|5-hour|five-hour)\s+)+limit"
     r"|usage limit reached"
     r"|(?:session|weekly|monthly|5-hour|five-hour)\s+(?:usage\s+)?limit\s+(?:reached|exceeded)"
     r"|out of (?:extra )?usage"

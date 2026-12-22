@@ -393,6 +393,8 @@ def section_opencode(root: Path) -> None:
     check("command: run --standalone --format json -m <fallback model>",
           argv[:2] == ["run", "--standalone"] and "--format" in argv and argv[argv.index("--format") + 1] == "json"
           and argv[argv.index("-m") + 1] == FALLBACK, " ".join(argv))
+    check("a fixed --title, so opencode makes no second request with the job text to write one",
+          "--title" in argv and argv[argv.index("--title") + 1] == "jobo triage", " ".join(argv))
     check("prompt goes on stdin (system text, user text, schema, JSON-only instruction); none in argv",
           all(x in rec.get("stdin", "") for x in ("SYS PROMPT", "USER TEXT", "fit_score", "ONLY a single JSON object"))
           and "USER TEXT" not in " ".join(argv))

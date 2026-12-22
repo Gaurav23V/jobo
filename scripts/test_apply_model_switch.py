@@ -133,6 +133,13 @@ def test_classification_and_reset() -> None:
           == datetime(2026, 12, 24, 17, 0, tzinfo=ist))
     check("a wall time that only just passed is due now, not in 24 hours",
           at(message="resets 11:28am (Asia/Kolkata)") == now + timedelta(seconds=ml.MIN_BLOCK_SEC))
+    for words in ("You've reached your Sonnet limit · resets 5pm", "You've hit your monthly spend limit",
+                  "You've reached your Fable limit for this week"):
+        check(f"a subscription limit: {words[:45]}", ml.find_subscription_limit(words) is not None
+              and ml.is_limit_notice(words))
+    check("\"reached your limit of applications\" on a site is not the subscription",
+          ml.find_subscription_limit("You have reached your limit of 3 applications") is None)
+
     for garbage in ({}, {"retryAfterMs": "soon"}, {"retryAfterMs": -5}, {"response": {"body": "<html>"}},
                     {"message": "resets whenever"}, {"message": "resets 99pm"}):
         check(f"unreadable reset {json.dumps(garbage)[:45]} -> none", at(garbage) is None, str(at(garbage)))
@@ -144,6 +151,10 @@ def test_classification_and_reset() -> None:
     ml.record_limit(PRIMARY, "again, from a call already running", stage="triage")
     check("a second report of the same outage adds no second switch event", len(ml.read_events()) == 1,
           str(ml.read_events()))
+    reset_files()
+    ml.record_limit(PRIMARY, "weekly limit", stage="apply", until=datetime.now(timezone.utc) + timedelta(hours=30))
+    ml.record_limit(PRIMARY, "a second report that names no reset", stage="triage", until=None)
+    check("a cool-down never shortens a block known to run longer", left(PRIMARY) > 29 * 3600, str(left(PRIMARY)))
     reset_files()
 
 
@@ -160,6 +171,7 @@ def test_switch_and_switch_back() -> None:
           and not out.usage_limit and not out.may_have_been_sent, str(out))
     wall = ml.blocked_until(PRIMARY).astimezone(ZoneInfo("Asia/Kolkata"))
     check("Sonnet is blocked until the reset time its message named", (wall.hour, wall.minute) == (3, 20), str(wall))
+    check("the run cut off by the limit is killed, not waited for", spawner.procs[0].killed)
     spawner = d.Spawner(OK_RUN)
     d.run_job(spawner, job_id=89002)
     check("later jobs start directly on DeepSeek", spawner.models == [FALLBACK], str(spawner.models))
@@ -199,6 +211,13 @@ def test_switch_and_switch_back() -> None:
     out = d.run_job(spawner, job_id=89006)
     check("an answer that only quotes such words is not a limit",
           spawner.models == [PRIMARY] and ml.blocked_until(PRIMARY) is None and not out.usage_limit, out.detail)
+    reset_files()
+    blocker = {"reason": "Bitwarden is locked", "host": "x.example"}
+    spawner = d.Spawner({"lines": sonnet_limit(), "state": {**d.NO_ACTIONS, "bitwarden_blocker": blocker}},
+                        {"lines": go_limit(), "state": {**d.NO_ACTIONS, "bitwarden_blocker": blocker}})
+    out = d.run_job(spawner, job_id=89007)
+    check("a run cut off by a limit stays \"the limit\", not a needs-you password park",
+          out.usage_limit and "needs an account password" not in out.detail, out.detail)
     reset_files()
 
 
@@ -287,6 +306,20 @@ def test_acted_then_limit() -> None:
         session.close()
     reset_files()
 
+    # the park is committed before anything else is written about the job
+    session = make_session("crash", 1)
+    with patch.object(runner.persist, "record_model", side_effect=RuntimeError("database is locked")):
+        try:
+            apply_stage(session, d.Spawner({"lines": sonnet_limit(), "state": d.acted(click_button=1)}))
+        except RuntimeError:
+            pass
+    session.rollback()
+    check("a crash right after the agent run still leaves the acted job parked",
+          sent_park.is_parked(session.get(JobModel, 1).module4_last_status),
+          str(session.get(JobModel, 1).module4_last_status))
+    session.close()
+    reset_files()
+
 
 def test_both_out() -> None:
     print("\n[4] both models out: stop starting jobs, leave them queued, charge nothing")
@@ -368,6 +401,25 @@ def test_other_model_calls() -> None:
     check("no model to write the email: nothing sent, nothing charged, still queued",
           not row.module4_attempts and not row.applied and result.attempted == 0 and result.failed == 0,
           f"{row.module4_attempts} {result}")
+    session.close()
+
+    # triage stopped with both models out after scoring: no resume yet, which is not the job's fault
+    reset_files()
+    session = make_session("noresume", 2)
+    for i in (1, 2):
+        row = session.get(JobModel, i)
+        row.module3_resume_pdf_path = None if i == 1 else str(d.TMP / "deleted.pdf")
+    session.commit()
+    for _ in range(3):
+        spawner = d.Spawner()
+        apply_stage(session, spawner)
+    never, gone = session.get(JobModel, 1), session.get(JobModel, 2)
+    check("a job whose resume triage never wrote stays queued, uncharged, with no agent run",
+          not never.module4_attempts and not never.module4_last_status and never.should_apply and not spawner.procs,
+          f"{never.module4_attempts} {never.module4_last_status} {never.should_apply}")
+    check("... while a recorded resume that has disappeared is still charged, then dropped",
+          gone.module4_attempts >= 1 and gone.module4_last_status == "failed:missing_resume",
+          f"{gone.module4_attempts} {gone.module4_last_status}")
     session.close()
 
     with patch.object(triage_runner, "_verify_with_trims", return_value=(None, "", ["two pages"], "s", "p")), \
