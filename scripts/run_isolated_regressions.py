@@ -147,6 +147,7 @@ SELF_ISOLATED = {
     'test_paylocity_modal_upload',
     'test_opencode_tool_server',
     'test_bitwarden_passwords',
+    'test_macos_ready',  # checks the real profile argument of the launch code; starts no browser
 }
 UNITTEST_SUITES = {'test_clicker', 'test_upload_stability', 'test_field_clear',
                    'test_workday_click_filter', 'test_workday_create_account'}
