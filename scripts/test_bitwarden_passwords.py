@@ -1054,7 +1054,7 @@ def test_focus_and_target():
     open_form(s2, H_ALPHA, "copy")
     err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
     check("a page that copies the password into another box: refused, in plain words",
-          err and text == "refused: the page copied the password into another field; it was cleared again", text)
+          err and text == "refused: the password ended up in another field or the field was replaced; it was cleared again", text)
     check("... the target AND the mirror were cleared again", empty(s2, "cp_pw") and empty(s2, "cp_mirror"))
 
     v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
@@ -1269,15 +1269,15 @@ def test_frame_record():
     s2 = new_server(v2, Env.cdp)
     open_form(s2, H_ALPHA, "signin")
     ref = ref_by(s2, "textbox", "Password")
-    real = s2.browser._frame_of
+    real = s2.browser._locate
     calls = []
 
     def changing(backend):
         calls.append(1)
-        fid, url_ = real(backend)
-        return (fid, "http://" + H_VICTIM + ":1/") if len(calls) > 1 else (fid, url_)
+        fid, url_, closed = real(backend)
+        return (fid, "http://" + H_VICTIM + ":1/", closed) if len(calls) > 1 else (fid, url_, closed)
 
-    with patch.object(s2.browser, "_frame_of", changing):
+    with patch.object(s2.browser, "_locate", changing):
         err, text = call(s2, "fill_password", ref=ref, purpose="sign_in")
     check("the frame's host differing at the moment of setting (second read) is refused: nothing typed",
           err and text == "refused: the page changed under the password field while it was being filled" and empty(s2, "si_pw")
@@ -1374,7 +1374,7 @@ def test_other_fields_rule():
     s2 = new_server(v2, Env.cdp)
     open_form(s2, H_ALPHA, "shadowcopy")
     err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
-    check("a copy into a field inside an OPEN SHADOW ROOT: refused", err and "copied the password into another field" in text, text)
+    check("a copy into a field inside an OPEN SHADOW ROOT: refused", err and "ended up in another field" in text, text)
     check("... both the target and the shadow copy were cleared again",
           empty(s2, "sc_pw") and js(s2, "document.getElementById('sc_host').shadowRoot.getElementById('sc_in').value") == "")
 
@@ -1382,7 +1382,7 @@ def test_other_fields_rule():
     s3 = new_server(v3, Env.cdp)
     open_form(s3, H_ALPHA, "latecopy")
     err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password"), purpose="sign_in")
-    check("a copy made 120 ms LATER is caught too: refused", err and "copied the password into another field" in text, text)
+    check("a copy made 120 ms LATER is caught too: refused", err and "ended up in another field" in text, text)
     time.sleep(0.4)
     check("... target and mirror cleared (and nothing re-copied after the clear)", empty(s3, "lc_pw") and empty(s3, "lc_mirror"))
 
@@ -1437,6 +1437,157 @@ def test_archived_and_folder_ambiguity():
           err and "folders" in text and len(v2.items()) == 2 and len(v2.folders()) == 2, text)
 
 
+# --- round 3 of the review (PR #54): closed shadow roots, frames without a web address, mask scope ---------
+
+ABOUT_ITEM_NAMES = ("about", "about:blank", "about:srcdoc")
+
+
+def test_closed_shadow_root():
+    print("\n[27] a password box inside a CLOSED shadow root is refused before any Bitwarden access")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "closedshadow")
+    _, view = call(s, "view_page")
+    check("control: the closed root's password box IS in the view (the model can ask for it)", 'textbox "Password"' in view, view[:300])
+    n0 = len(v.argv_log())
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("sign_in: refused with a plain reason", err and text == "refused: that password field is inside a closed shadow root, which jobo cannot check or hide", text)
+    check("... before any Bitwarden access (not even a status call)", len(v.argv_log()) == n0 and v.argv_log() == [], str(v.argv_log()))
+    check("... nothing typed into the box, nor into the mirror inside the closed root",
+          js(s, "window.__cs.getElementById('cs_pw').value") == "" and js(s, "window.__cs.getElementById('cs_mirror').value") == "")
+    check("... and nothing was registered as handled", submission_audit._known_passwords() == [])
+    v2 = Vault([std_item()])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_GAMMA, "closedshadow")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="create_account")
+    check("create_account: refused, and no item and no folder content was created", err and "closed shadow root" in text
+          and len(v2.items()) == 1 and v2.argv_log() == [], text)
+    ref = ref_by(s2, "textbox", "Password")
+    got = s2.browser.type_secret(ref, SITE_PW, H_GAMMA)
+    check("the page-side type_secret re-checks it too (a box moved into a closed root after the first check): 'closed_shadow', nothing typed",
+          got == "closed_shadow" and js(s2, "window.__cs.getElementById('cs_pw').value") == "", got)
+    # an OPEN root is still fine (the copy check can see inside it)
+    v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s3 = new_server(v3, Env.cdp)
+    open_form(s3, H_ALPHA, "shadowcopy")
+    err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password"), purpose="sign_in")
+    check("control: an open root is not refused for being a shadow root (its copy is what is refused)", "closed shadow" not in text, text)
+
+
+def test_frames_without_web_address():
+    print("\n[28] frames without an http(s) address have no host: refused before any vault lookup or create")
+    for u in ("about:blank", "about:srcdoc", "data:text/html,x", "blob:https://x.example.test/1", "javascript:void(0)"):
+        check(f"site_host({u!r}) is empty (never 'about' or 'data')", bitwarden.site_host(u) == "" and cdp_browser.web_host(u) == "", u)
+    check("control: a web address still has a host", cdp_browser.web_host("https://WWW.Jobs.Example.test:8443/x") == "jobs.example.test")
+    check("only http(s) counts as a site: an ftp:// or ws:// frame has a host for bw's matching but none for jobo",
+          bitwarden.site_host("ftp://files.example.test/x") == "files.example.test" and cdp_browser.web_host("ftp://files.example.test/x") == ""
+          and cdp_browser.web_host("ws://files.example.test/x") == "")
+    v = Vault([std_item()])
+    s = new_server(v, Env.cdp)
+    s.browser.navigate("about:blank")  # (the open_url tool only opens http(s) URLs)
+    check("control: the page is really about:blank", js(s, "location.href") == "about:blank")
+    js(s, "document.body.innerHTML = '<label for=ab>Password</label><input id=ab type=password>'")
+    n0 = len(v.items())
+    for purpose in ("sign_in", "create_account"):
+        err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose=purpose)
+        check(f"[about:blank page] {purpose}: refused, 'cannot tell which site'", err and text == "refused: cannot tell which site this password field belongs to", text)
+    check("... no Bitwarden call at all, no item named 'about', the box is empty",
+          v.argv_log() == [] and len(v.items()) == n0 and not any(i.get("name") in ABOUT_ITEM_NAMES for i in v.items())
+          and empty(s, "ab"))
+    # the reviewer's case: the element sits in an about:blank / srcdoc iframe
+    vault2 = Vault([std_item()])
+    s2 = new_server(vault2, Env.cdp)
+    open_form(s2, H_ALPHA, "signin")
+    js(s2, "var f=document.createElement('iframe'); f.id='sd'; f.srcdoc='<input id=sdp type=password>'; document.body.appendChild(f)")
+    time.sleep(0.4)
+    root = s2.browser._s().call("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+    stack, found = [root], None
+    while stack:
+        n = stack.pop()
+        attrs = n.get("attributes") or []
+        if "id" in attrs and attrs[attrs.index("id") + 1] == "sdp":
+            found = n["backendNodeId"]
+        stack += (n.get("children") or []) + ([n["contentDocument"]] if n.get("contentDocument") else [])
+    check("control: the srcdoc frame's password box is found in Chrome's DOM tree", found is not None)
+    if found:
+        s2.browser.refs[9998] = {"backend": found, "name": "Password", "role": "textbox"}
+        s2.browser.last_issued = max(s2.browser.last_issued, 9998)
+        info = s2.browser.password_input_info("e9998")
+        check("its host is '' (srcdoc), although its parent page has one", info.get("host") == "", str(info))
+        check("type_secret says 'moved' for any host (nothing to match), nothing typed",
+              s2.browser.type_secret("e9998", SITE_PW, H_ALPHA) == "moved"
+              and s2.browser._call_on(found, "function() { return this.value; }") == "")
+        err, text = call(s2, "fill_password", ref="e9998", purpose="create_account")
+        check("create_account through the tool: refused, and NO item (the old code saved one named 'about')",
+              err and text.startswith("refused: ") and len(vault2.items()) == 1 and vault2.argv_log() == [], text)
+
+
+def test_mask_scope():
+    print("\n[29] the screenshot mask knows only passwords typed on THIS page's host (no oracle for a hostile page)")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("host A: the site's password was typed there", not err and text == "filled" and s.browser.secrets_by_host == {H_ALPHA: {SITE_PW}},
+          str(sorted(s.browser.secrets_by_host)))
+    watch = ("(function(){ window.__muts = 0; new MutationObserver(function(r){ window.__muts += r.length; })"
+             ".observe(document.getElementById('sh_text'), {attributes: true}); })()")
+    # page on host B shows the host-A password as plain text
+    open_form(s, H_BETA, "shows")
+    js(s, f"document.getElementById('sh_text').textContent = {json.dumps(SITE_PW)}")
+    js(s, watch)
+    shot_text = s.browser.screenshot()
+    time.sleep(0.1)
+    check("host B: a span showing the host-A password gets NO style change at all (the mask cannot be used as an oracle)",
+          js(s, "window.__muts") == 0, str(js(s, "window.__muts")))
+    js(s, "document.getElementById('sh_text').textContent = 'placeholder'")
+    shot_other = s.browser.screenshot()
+    check("... and the picture really does show it (documented: a password shown as text on another host's page was never typed there)",
+          shot_text != shot_other)
+    js(s, f"document.getElementById('sh_text').textContent = {json.dumps(STD_PW)}")
+    js(s, watch)
+    s.browser.screenshot()
+    check("host B: the standard password as text is not touched either", js(s, "window.__muts") == 0)
+    # control: the same span on host A IS masked (mutations seen), so the observer can see a mask
+    open_form(s, H_ALPHA, "shows")
+    js(s, f"document.getElementById('sh_text').textContent = {json.dumps(SITE_PW)}")
+    js(s, watch)
+    s.browser.screenshot()
+    time.sleep(0.1)
+    check("control: on host A the same text IS masked (the observer sees the style written and restored)", js(s, "window.__muts") >= 1,
+          str(js(s, "window.__muts")))
+    # the filled element itself is still masked by node id on any page of its host (unchanged)
+    open_form(s, H_ALPHA, "signin")
+    call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    a = s.browser.screenshot()
+    js(s, "document.getElementById('si_pw').value=''")
+    b = s.browser.screenshot()
+    check("a filled password box is still masked (screenshot equals the empty box)", a == b)
+
+
+def test_mask_props():
+    print("\n[30] the mask also closes text-stroke and background-clip:text")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "stroke")
+    call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    seen: dict = {}
+    real_call = s.browser._s().call
+
+    def watching(method, params=None, timeout=None):
+        if method == "Page.captureScreenshot":
+            seen.update(js(s, "(function(){var c=getComputedStyle(document.getElementById('sk_pw'));"
+                              "return {stroke:c.webkitTextStrokeWidth, clip:c.webkitBackgroundClip, fill:c.webkitTextFillColor}})()"))
+        return real_call(method, params, timeout)
+
+    with patch.object(s.browser._s(), "call", watching):
+        s.browser.screenshot()
+    check("at capture time: no text stroke, background-clip is not text, fill is transparent",
+          seen.get("stroke") == "0px" and seen.get("clip") == "border-box" and seen.get("fill") == "rgba(0, 0, 0, 0)", str(seen))
+    after = js(s, "(function(){var c=getComputedStyle(document.getElementById('sk_pw'));return {stroke:c.webkitTextStrokeWidth, clip:c.webkitBackgroundClip}})()")
+    check("afterwards the page's own stroke and clip are back", after.get("stroke") == "2px" and after.get("clip") == "text", str(after))
+
+
 def main() -> int:
     test_tool_surface()
     test_account_guard_and_audit()
@@ -1452,7 +1603,8 @@ def main() -> int:
                        test_views_never_show_passwords, test_sentinel_leak, test_registry_invariants, test_folder_scope,
                        test_reset_gate, test_toggle_views, test_marker_survives_toggle, test_screenshot_masking, test_length_limit, test_focus_and_target, test_target_contract,
                        test_blocker_cleared, test_spoofed_host, test_frame_record, test_toggle_new_element,
-                       test_other_fields_rule, test_mask_restores_only_its_own, test_archived_and_folder_ambiguity):
+                       test_other_fields_rule, test_mask_restores_only_its_own, test_archived_and_folder_ambiguity,
+                       test_closed_shadow_root, test_frames_without_web_address, test_mask_scope, test_mask_props):
                 fn()
             test_concurrent_workers()
     finally:

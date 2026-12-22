@@ -662,6 +662,25 @@ in a subfolder such as `jobo/work` are invisible too.
 - *Cross-origin iframes.* A password box inside an iframe from another site (some
   embedded sign-in widgets) is not reachable for `fill_password`; the job ends
   stuck and needs you.
+- *Closed shadow roots and frames without an address.* A password box inside a
+  **closed** shadow root is refused (jobo can neither check what else the page does
+  with it nor hide it in a screenshot), and so is one in a frame that has no web
+  address (`about:blank`, `about:srcdoc`, `data:`): jobo cannot tell which site it
+  belongs to. Both are refused before Bitwarden is touched, and the job needs you.
+- *Refusals that are not attacks.* After typing, jobo refuses (and clears the field)
+  when another field holds the password. A few honest sites do exactly that: a
+  hidden input that mirrors the password, a confirm box the page pre-fills, a first
+  box the page re-renders before the confirm box is filled. The reply then says the
+  password "ended up in another field or the field was replaced"; the job needs
+  you.
+- *What the screenshot mask does not catch.* It hides password boxes, fields jobo
+  filled, and inputs or leaf text that contain **a password jobo typed on a page of
+  this same host**. It does not catch a password split across several elements, one
+  shown as a placeholder or a `::after` pseudo-element, in SVG text, or drawn on a
+  canvas. A password shown as text on a page of a *different* host is not masked
+  either: jobo never typed it there, and masking only known strings per host keeps a
+  hostile page from learning, by what disappears, which of its strings equal
+  another site's password.
 
 The apply process passes `JOBO_BW_BIN`, `JOBO_BW_FOLDER`, `JOBO_BW_STANDARD_ITEM`,
 `JOBO_BW_LOCK_FILE` and `JOBO_BW_TIMEOUT_SEC` on to its tool server, so both sides

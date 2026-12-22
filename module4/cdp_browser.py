@@ -34,6 +34,17 @@ from dataclasses import dataclass, field
 
 from module4 import submission_audit
 from module4.bitwarden import site_host as bitwarden_site_host
+from urllib.parse import urlsplit
+
+
+def web_host(url: str) -> str:
+    """The site host of an http(s) URL, '' for anything else (about:blank, about:srcdoc, data:, blob:, ...)."""
+    try:
+        if urlsplit(str(url or "").strip()).scheme.lower() not in ("http", "https"):
+            return ""
+    except ValueError:
+        return ""
+    return bitwarden_site_host(url)
 
 try:  # websocket-client is a project dependency
     import websocket
@@ -312,7 +323,15 @@ _READ_JS = "function() { return this.value !== undefined ? String(this.value) : 
 # is not read from the page at all: it comes from Chrome's own frame record (Page.getFrameTree), matched
 # to the element through Chrome's DOM tree (Browser._frame_of).
 _WORLD_NAME = "jobo-secrets"
-_MASK_PROPS = ("-webkit-text-fill-color", "color", "text-shadow", "caret-color", "transition")
+# (property, value) set on a masked element, !important. Glyphs are made transparent and every other way the
+# glyph shapes could still show is closed: a text stroke, an outline-only text shadow, a gradient clipped to the
+# text (background-clip: text) and a colour transition that would still be running at capture time.
+_MASK_PROPS = (("-webkit-text-fill-color", "transparent"), ("color", "transparent"), ("text-shadow", "none"),
+               ("caret-color", "transparent"), ("-webkit-text-stroke", "0"), ("transition", "none"))
+# Only for an element whose background is clipped to its text: there a gradient shows through the glyph shapes.
+# (Not set on every element: forcing a background-clip on a plain input makes Chrome repaint it differently from
+# one capture to the next.)
+_MASK_CLIP_PROPS = (("-webkit-background-clip", "border-box"), ("background-clip", "border-box"))
 _ROOTS_JS = """
   const gather = () => {
     const roots = [], seen = new Set();
@@ -393,7 +412,7 @@ _CLEAR_SECRET_JS = """function() {
 # element, or swaps outerHTML, is caught by its value), and every leaf element whose text contains one. Only
 # the properties it sets are touched, and put back one by one (a style attribute that did not exist does not
 # come back empty). Reports how many it masked and how many it could not confirm (computed style).
-_MASK_JS = """function(mask, passwords, props) {
+_MASK_JS = """function(mask, passwords, baseProps, clipProps) {
   const G = globalThis;
   G.__joboMasked = G.__joboMasked || new Map();
   __ROOTS__
@@ -423,13 +442,15 @@ _MASK_JS = """function(mask, passwords, props) {
   let bad = 0;
   for (const el of targets) {
     if (!G.__joboMasked.has(el)) {
+      const cs0 = el.ownerDocument.defaultView.getComputedStyle(el);
+      const props = (cs0.webkitBackgroundClip === 'text' || cs0.backgroundClip === 'text') ? baseProps.concat(clipProps) : baseProps;
       G.__joboMasked.set(el, {hadStyle: el.hasAttribute('style'),
-        props: props.map(p => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)])});
-      for (const p of props) el.style.setProperty(p, p === 'transition' ? 'none' : (p === 'text-shadow' ? 'none' : 'transparent'), 'important');
+        props: props.map(([p]) => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)])});
+      for (const [p, v] of props) el.style.setProperty(p, v, 'important');
     }
     const cs = el.ownerDocument.defaultView.getComputedStyle(el);
     const clear = (v) => /^rgba[(][^)]*,\\s*0[)]$/.test(v) || v === 'transparent';
-    if (!(clear(cs.color) && clear(cs.webkitTextFillColor))) bad++;
+    if (!(clear(cs.color) && clear(cs.webkitTextFillColor)) || parseFloat(cs.webkitTextStrokeWidth) !== 0) bad++;
   }
   return {masked: targets.size, bad};
 }""".replace("__ROOTS__", _ROOTS_JS)
@@ -454,6 +475,7 @@ class Browser:
         self.refs: dict[int, dict] = {}
         self.last_issued = 0
         self.dialog_notes: list[str] = []
+        self.secrets_by_host: dict[str, set[str]] = {}  # host -> passwords jobo typed on a page of that host (mask scope)
         self.secret_backends: set[int] = set()  # elements fill_password has filled (never shown, never typed into by the model)
 
     # -- targets -----------------------------------------------------------
@@ -741,31 +763,37 @@ class Browser:
         flat(tree)
         return tree["frame"]["id"], frames
 
-    def _frame_of(self, backend: int) -> tuple[str, str]:
-        """(frame id, the frame's URL) of the document that owns the node, from Chrome's records only:
-        the DOM tree (an iframe element names its child frame; documentURL is the DOM agent's record) and
-        the frame tree. Nothing here asks the page. Raises CdpError when the node is not found (it is in
-        a cross-process frame, or it is gone) or when Chrome's two records disagree."""
+    def _locate(self, backend: int) -> tuple[str, str, bool]:
+        """(frame id, the frame's URL, inside a CLOSED shadow root) of the node, from Chrome's records only:
+        the DOM tree (an iframe element names its child frame; documentURL is the DOM agent's record; a shadow
+        root says whether it is open or closed) and the frame tree. Nothing here asks the page. Raises CdpError
+        when the node is not found (it is in a cross-process frame, or it is gone) or when Chrome's two records
+        disagree."""
         s = self._s()
         main_id, frames = self._frames()
         root = s.call("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
-        stack = [(root, main_id, str(root.get("documentURL") or ""))]
+        stack = [(root, main_id, str(root.get("documentURL") or ""), False)]
         while stack:
-            node, frame_id, doc_url = stack.pop()
+            node, frame_id, doc_url, closed = stack.pop()
             if node.get("backendNodeId") == backend:
                 record = frames.get(frame_id)
                 if record is None:
                     raise CdpError("the frame of that element is not known to the browser")
-                if bitwarden_site_host(record.get("url", "")) != bitwarden_site_host(doc_url):
+                if web_host(record.get("url", "")) != web_host(doc_url):
                     raise CdpError("the frame's address changed while it was being read")
-                return frame_id, str(record.get("url") or "")
-            for key in ("children", "shadowRoots"):
-                for child in node.get(key) or []:
-                    stack.append((child, frame_id, doc_url))
+                return frame_id, str(record.get("url") or ""), closed
+            for child in node.get("children") or []:
+                stack.append((child, frame_id, doc_url, closed))
+            for child in node.get("shadowRoots") or []:
+                stack.append((child, frame_id, doc_url, closed or str(child.get("shadowRootType") or "") == "closed"))
             content = node.get("contentDocument")
-            if content is not None:
-                stack.append((content, str(node.get("frameId") or ""), str(content.get("documentURL") or "")))
+            if content is not None:  # a frame has its own tree: a closed root above the iframe does not carry over
+                stack.append((content, str(node.get("frameId") or ""), str(content.get("documentURL") or ""), False))
         raise CdpError("that element is not in a frame this browser session can reach")
+
+    def _frame_of(self, backend: int) -> tuple[str, str]:
+        frame_id, url, _closed = self._locate(backend)
+        return frame_id, url
 
     def _iso_context(self, frame_id: str) -> int:
         return int(self._s().call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": _WORLD_NAME,
@@ -792,9 +820,9 @@ class Browser:
         isolated world), plus `host` and `frame_id` from Chrome's frame record. `host` is '' when the
         frame has no usable address (about:blank, srcdoc, data:)."""
         backend = self.ref_info(ref)["backend"]
-        frame_id, frame_url = self._frame_of(backend)
+        frame_id, frame_url, closed = self._locate(backend)
         info = dict(self._iso_call(backend, frame_id, _PASSWORD_INFO_JS) or {})
-        info.update(host=bitwarden_site_host(frame_url), frame_id=frame_id)
+        info.update(host=web_host(frame_url), frame_id=frame_id, closed_shadow=closed)
         return info
 
     def is_secret(self, ref) -> bool:
@@ -816,10 +844,12 @@ class Browser:
         backend = self.ref_info(ref)["backend"]
         self.secret_backends.add(backend)  # from now on never shown, even if the call below fails half way
         try:
-            frame_id, frame_url = self._frame_of(backend)
+            frame_id, frame_url, closed = self._locate(backend)
         except CdpError:
             return "gone"
-        if bitwarden_site_host(frame_url) != bitwarden_site_host(expected_host):
+        if closed:
+            return "closed_shadow"  # the mask and the copy check cannot see inside a closed shadow root
+        if not web_host(frame_url) or web_host(frame_url) != bitwarden_site_host(expected_host):
             return "moved"
         try:
             res = self._iso_call(backend, frame_id, _SET_SECRET_JS, (text, expected_host)) or {}
@@ -830,6 +860,11 @@ class Browser:
             logger.info("fill_password: %s other field(s) changed while the password was set (not refused: "
                         "none of them holds it)", res.get("otherChanged"))
         return status
+
+    def note_secret(self, host: str, password: str) -> None:
+        """Remember that `password` was typed on a page of `host` (the screenshot mask uses only those)."""
+        if host and password:
+            self.secrets_by_host.setdefault(host, set()).add(password)
 
     def clear_secret(self, ref) -> None:
         """Best effort: empty the element behind `ref` (after a failure that may have left a password in it)."""
@@ -875,12 +910,17 @@ class Browser:
         style back (mask=False). Masking RAISES CdpError when it cannot be confirmed (the computed style of
         every masked element is transparent); un-masking never raises."""
         try:
-            main_id, _ = self._frames()
+            main_id, frames = self._frames()
             ctx = self._iso_context(main_id)
-            pws = [p for p in submission_audit._known_passwords() if len(p) >= 4]
+            # Only passwords jobo typed on a page of THIS page's host: a page must not be able to learn, from what gets
+            # masked, which of its own strings equal another site's password or the standard one. (A password shown
+            # as text on a page of another host was never typed there and is not masked.)
+            page_host = web_host(str((frames.get(main_id) or {}).get("url") or ""))
+            pws = sorted(p for p in self.secrets_by_host.get(page_host, ()) if len(p) >= 4) if page_host else []
             r = self._s().call("Runtime.callFunctionOn", {
                 "executionContextId": ctx, "functionDeclaration": _MASK_JS,
-                "arguments": [{"value": bool(mask)}, {"value": pws}, {"value": list(_MASK_PROPS)}],
+                "arguments": [{"value": bool(mask)}, {"value": pws}, {"value": [list(p) for p in _MASK_PROPS]},
+                              {"value": [list(p) for p in _MASK_CLIP_PROPS]}],
                 "returnByValue": True, "awaitPromise": True})
             if r.get("exceptionDetails"):
                 raise CdpError("mask script failed")

@@ -117,10 +117,13 @@ def folder_name(env: Mapping | None = None) -> str:
     return raw or DEFAULT_FOLDER
 
 
+_NON_WEB_SCHEME = re.compile(r"^(about|data|blob|javascript|file|chrome|chrome-extension|chrome-error|view-source|devtools):", re.I)
+
+
 def site_host(value: str) -> str:
     """The host of a URL or a bare host, lowercased, `www.` stripped, no port. "" if none."""
     text = str(value or "").strip()
-    if not text:
+    if not text or _NON_WEB_SCHEME.match(text):  # about:blank, data:..., blob:... have no site: never "about"
         return ""
     try:
         host = urlsplit(text if "://" in text else "https://" + text).hostname or ""

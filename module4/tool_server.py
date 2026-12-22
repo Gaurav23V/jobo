@@ -1023,7 +1023,8 @@ class ToolServer:
         "not_password": "that field is not a password field (any more), disabled or read-only",
         "too_long": "the password does not fit this field's length limit",
         "not_kept": "the page did not keep the typed password (the field changed or cleared it)",
-        "other_changed": "the page copied the password into another field; it was cleared again",
+        "closed_shadow": "that password field is inside a closed shadow root, which jobo cannot check or hide",
+        "other_changed": "the password ended up in another field or the field was replaced; it was cleared again",
     }
 
     def t_fill_password(self, a: dict) -> dict:
@@ -1044,10 +1045,13 @@ class ToolServer:
             return self._refused("that field is not a password field")
         if info.get("disabled") or info.get("readOnly") or not info.get("visible"):
             return self._refused("that password field is disabled or hidden")
-        # The host comes from Chrome's own frame record (cdp_browser._frame_of), never from page JavaScript.
+        # The host comes from Chrome's own frame record (cdp_browser._locate), never from page JavaScript, and
+        # only for http(s) frames: about:blank / srcdoc / data: have none. Refused before ANY Bitwarden access.
         host = bitwarden.site_host(str(info.get("host") or ""))
         if not host:
             return self._refused("cannot tell which site this password field belongs to")
+        if info.get("closed_shadow"):
+            return self._refused("that password field is inside a closed shadow root, which jobo cannot check or hide")
         if account_guard._is_protected_host(host):
             return self._refused("passwords are never typed on LinkedIn or Google pages (the candidate's own accounts)")
         if purpose == "reset" and host not in self.reset_hosts:
@@ -1066,6 +1070,7 @@ class ToolServer:
         except _FieldRefusal as e:
             return self._refused(str(e))
         submission_audit.register_secret(password)
+        self.browser.note_secret(host, password)
         try:
             status = self.browser.type_secret(ref, password, host)
         except cdp_browser.CdpError as e:
