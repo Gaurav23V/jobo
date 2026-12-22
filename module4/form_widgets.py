@@ -10,6 +10,16 @@ from policy import host
 
 WIDGET_TIMEOUT_SEC = 35
 
+def select_all_events() -> tuple[dict, dict]:
+    """Ctrl+A as CDP key events. macOS Chrome does not map it to select-all (the
+    next Backspace would remove one character), so there the editing command is named."""
+    key = {'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}
+    down = {**key, 'type': 'keyDown'}
+    if host.is_macos():
+        down['commands'] = ['selectAll']
+    return down, {**key, 'type': 'keyUp'}
+
+
 WIDGET_JS = r"""
 (function(state) {
   const {el, want, out, kind} = state;
@@ -546,11 +556,9 @@ def drive_widget(cdp, token, data):
                 # Trusted text entry into the focused search box, then Enter
                 # (Workday prompts search on Enter).
                 if step.get('clear'):
-                    sel_all = {'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}
-                    # macOS Chrome does not map Ctrl+A to select-all: name the editing command.
-                    mac = {'commands': ['selectAll']} if host.is_macos() else {}
-                    call('Input.dispatchKeyEvent', {**sel_all, **mac, 'type': 'keyDown'})
-                    release_input('Input.dispatchKeyEvent', {**sel_all, 'type': 'keyUp'})
+                    down, up = select_all_events()
+                    call('Input.dispatchKeyEvent', down)
+                    release_input('Input.dispatchKeyEvent', up)
                     bksp = {'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8}
                     call('Input.dispatchKeyEvent', {**bksp, 'type': 'keyDown'})
                     release_input('Input.dispatchKeyEvent', {**bksp, 'type': 'keyUp'})

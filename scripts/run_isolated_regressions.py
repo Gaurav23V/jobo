@@ -656,6 +656,7 @@ def environment(root: Path, port: int, chrome: str, platform: str = sys.platform
         'XDG_CACHE_HOME': str(root / 'cache'), 'XDG_CONFIG_HOME': str(root / 'config'),
         'XDG_RUNTIME_DIR': str(root / 'runtime'), 'PYTHONDONTWRITEBYTECODE': '1',
         'PYTHONUNBUFFERED': '1', 'PYTHONNOUSERSITE': '1',
+        'PYTHON_DOTENV_DISABLED': '1',  # no suite may load a .env from a parent folder
         'JOBO_BROWSER_CDP_PORT': str(port), 'JOBO_BROWSER_PROFILE': str(root / 'profile'),
         'JOBO_CHROME_BIN': str(launcher), 'BROWSER_CDP_URL': f'http://127.0.0.1:{port}',
         # Suites stub the agent and never run opencode. A path that does not
