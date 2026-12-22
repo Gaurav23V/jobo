@@ -103,7 +103,7 @@ Build a deterministic, reliable job collector that:
 ## module 2–4 (Roadmap – aligned with the repo)
 
 - **module 1**: Gmail ingest → parse → SQLite `jobs` (collector); see `main.py` command `collector`.
-- **module 2**: **Job page enrichment** – open `job_url`, extract posting text, local LLM → structured JSON; updates `metadata_json`, core columns, and Module 2 provenance fields; see `main.py` command `enrich` and `docs/module2_implementation.md`. This is **not** the same as “filtering”; it prepares rich job text for downstream steps.
+- **module 2**: **Job page enrichment** – open `job_url`, extract posting text and read its fields in code; updates `metadata_json`, core columns, and Module 2 provenance fields; see `main.py` command `enrich` and `docs/module2_implementation.md`. This is **not** the same as “filtering”; it prepares rich job text for downstream steps.
 - **module 3**: **Fit decision and application packet** – user context file + remote LLM (planned: Gemini) to set a **should-apply** style flag, optional tailored resume LaTeX, cover letter, local PDFs and paths for Module 4; CLI **`jobo triage`**; see `docs/module3_overview.md`.
 - **module 4**: Browser automation for submissions – fill ATS forms, upload files, answer questions, submit applications; LinkedIn/referral assistance as scoped later.
 
@@ -132,7 +132,7 @@ module 1: COLLECTOR (This Release)
 module 2: ENRICH (LinkedIn / posting page)
 ┌──────────────┐      ┌──────────────┐      ┌──────────────┐
 │  jobs rows   │─────▶│  Playwright  │─────▶│  Structured  │
-│  + job_url   │      │  + local LLM │      │  metadata    │
+│  + job_url   │      │  (code only) │      │  metadata    │
 └──────────────┘      └──────────────┘      └──────────────┘
 
 module 3: FIT + MATERIALS (Future)

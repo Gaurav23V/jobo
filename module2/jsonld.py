@@ -140,7 +140,7 @@ class StructuredJob:
         return bool(self.title and self.company and self.description)
 
     def to_enrichment(self) -> EnrichmentOutput:
-        """Module 2 output. ``description_full`` is added by the runner (one 8000-char cap)."""
+        """Module 2 output. ``description_full`` is added by the runner (one length cap)."""
         types = [t for t in (self.employment_type or "").split(", ") if t]
         # "internship" next to other types is ambiguous: do not let it drop the job.
         job_type = None if ("internship" in types and len(types) > 1) else (self.employment_type or None)

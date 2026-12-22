@@ -202,7 +202,10 @@ def _linkedin_location_text(page: Page) -> Optional[str]:
         ],
     )
     if t:
-        return re.sub(r"\s+", " ", t).split("\n")[0].strip()
+        # The logged-in line is "Place · 3 weeks ago · 100 applicants": keep the place.
+        place = t.split("·")[0].strip()
+        if place:
+            return place
 
     try:
         cands = page.locator("p").filter(

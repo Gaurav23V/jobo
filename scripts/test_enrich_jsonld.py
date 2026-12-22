@@ -290,7 +290,9 @@ def test_fetch() -> None:
 
     page = _Page(fx("lever_posting.html"))
     ctx = type("C", (), {"new_page": lambda self: page})()
-    saved = (linkedin_fetch._linkedin_title_text, linkedin_fetch._linkedin_description_text)
+    readers = ("_linkedin_title_text", "_linkedin_company_text", "_linkedin_location_text",
+               "_linkedin_description_text")
+    saved = [getattr(linkedin_fetch, n) for n in readers]
     try:
         out = linkedin_fetch.extract_linkedin_job(ctx, page.url)
         check("complete JSON-LD in the browser page: returned without the CSS scrape or retries",
@@ -310,7 +312,8 @@ def test_fetch() -> None:
               out2.error is None and out2.title == "Backend Engineer" and out2.company == "Scraped Co"
               and out2.description and out2.structured is not None and not out2.structured.is_complete(), repr(out2))
     finally:
-        linkedin_fetch._linkedin_title_text, linkedin_fetch._linkedin_description_text = saved
+        for n, fn in zip(readers, saved):
+            setattr(linkedin_fetch, n, fn)
 
     # content() failing must not break the old path (fake page of test_enrich_recovery has none).
     check("content() raising -> no JSON-LD or criteria, no exception",
@@ -439,6 +442,35 @@ def test_criteria() -> None:
         "https://www.linkedin.com/jobs/view/1/", "T", None, None, None, fetch=lambda u: g)
     check("guest fallback supplies the criterion when the browser page had none",
           filled.employment_type == "Internship", repr(filled))
+
+    # the browser saw the criteria list but no location, and the guest page has no list
+    bare = linkedin_guest.GuestPosting(title="T", company="C", location="Pune", description="d" * 300)
+    saved = [getattr(linkedin_fetch, n) for n in names], linkedin_guest.fetch_guest_posting
+    for n, value in zip(names, ("Backend Developer", "Scraped Co", None, "x" * 300)):
+        setattr(linkedin_fetch, n, lambda p, value=value: value)
+    linkedin_guest.fetch_guest_posting = lambda url: bare
+    try:
+        out = linkedin_fetch.extract_linkedin_job(
+            type("C", (), {"new_page": lambda self: page})(), page.url)
+    finally:
+        for n, fn in zip(names, saved[0]):
+            setattr(linkedin_fetch, n, fn)
+        linkedin_guest.fetch_guest_posting = saved[1]
+    check("the browser's criterion survives the guest fallback",
+          out.error is None and out.location == "Pune" and out.employment_type == "Internship", repr(out))
+
+    both = _Page(fx("lever_posting.html") + view[view.index('<ul class="description__job-criteria-list">'):])
+    out = linkedin_fetch.extract_linkedin_job(type("C", (), {"new_page": lambda self: both})(), both.url)
+    check("a page with complete JSON-LD still carries the criterion",
+          out.structured is not None and out.employment_type == "Internship", repr(out.employment_type))
+
+    real_first = linkedin_fetch._first_text
+    linkedin_fetch._first_text = lambda p, sels: "Pune, Maharashtra, India · 3 weeks ago · Over 100 applicants"
+    try:
+        place = linkedin_fetch._linkedin_location_text(object())
+    finally:
+        linkedin_fetch._first_text = real_first
+    check("the logged-in metadata line is cut to the place", place == "Pune, Maharashtra, India", repr(place))
 
 
 class _Db:

@@ -26,7 +26,7 @@ Separating “decide” from “generate materials” keeps costs predictable (n
 ## Prerequisites in the pipeline
 
 - **Module 1** has created or updated job rows (at minimum `job_url` and whatever email parsing could fill).
-- **Module 2** has **successfully** enriched the row: in the codebase, **`module2_enriched_at` is non-null** and `metadata_json` holds posting-derived content from the LLM (`job_metadata`).
+- **Module 2** has **successfully** enriched the row: in the codebase, **`module2_enriched_at` is non-null** and `metadata_json` holds posting-derived content read from the page.
 
 Module 3 **only** processes rows that satisfy that enrichment-success criterion. The pipeline is assumed not to rely on “enrichment failed but email-only metadata remains” as an input shape.
 
