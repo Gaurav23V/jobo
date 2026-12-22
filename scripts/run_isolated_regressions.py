@@ -644,9 +644,11 @@ def environment(root: Path, port: int, chrome: str, platform: str = sys.platform
     # No inherited JOBO_CHROME_BIN; discover the system executable ourselves.
     # The suites' HOME is empty, so without the mock keychain macOS Chrome shows a
     # "Keychain Not Found" dialog on the user's screen at every launch.
-    mock_keychain = ' --use-mock-keychain' if platform == 'darwin' else ''
-    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(chrome) + mock_keychain +
-                        ' --headless=new --disable-gpu --disable-background-networking'
+    # --disable-gpu stays Linux-only: with macOS software rendering two captures of the
+    # same page differ by a few levels, which fails the screenshot-masking checks at random.
+    per_platform = ' --use-mock-keychain' if platform == 'darwin' else ' --disable-gpu'
+    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(chrome) + per_platform +
+                        ' --headless=new --disable-background-networking'
                         ' --disable-component-update --no-first-run --no-default-browser-check'
                         ' --disable-sync --no-proxy-server'
                         " --host-resolver-rules='MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'"

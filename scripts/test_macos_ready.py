@@ -329,6 +329,7 @@ def runner(base: Path) -> None:
         launcher = (suite / "headless-chromium").read_text()
         check(f"{name}: the runner's browser is headless", "--headless=new" in launcher)
         check(f"{name}: mock keychain only on macOS", ("--use-mock-keychain" in launcher) == (name == "darwin"))
+        check(f"{name}: software rendering only on Linux", ("--disable-gpu" in launcher) == (name == "linux"))
         check(f"{name}: self-started test browsers get the launcher only on macOS",
               (values.get("JOBO_TEST_CHROMIUM") == str(suite / "headless-chromium")) == (name == "darwin"))
         check(f"{name}: suites load no .env", values.get("PYTHON_DOTENV_DISABLED") == "1")
