@@ -487,7 +487,7 @@ def _attach_mismatch_reason(outcome, signout_confirmed) -> str:
 
 _JOB_STATE_FIELDS = (
     "applied", "should_apply", "module4_attempts", "module4_last_status",
-    "module4_closed_at", "module4_submitted_at", "module4_outcome",
+    "module4_closed_at", "module4_submitted_at", "module4_outcome", "module4_model",
 )
 
 

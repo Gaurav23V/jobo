@@ -119,6 +119,13 @@ def lines(data: dict | None, now: datetime | None = None) -> list[str]:
             out.append(head)
             continue
         back = _when(event["until"], run_start)
+        other_out = any(
+            model_limits.short_name(e["model"]) != name and e["until"]
+            and datetime.fromisoformat(e["at"]) <= datetime.fromisoformat(event["at"]) < datetime.fromisoformat(e["until"])
+            for e in data["switches"])
+        if other_out:
+            out.append(f"{head}, until {back}; {_other(event['model'])} was out too, so no model was left")
+            continue
         passed = datetime.fromisoformat(event["until"]) <= now
         out.append(f"{head}: switched to {_other(event['model'])} until {back}"
                    + (f", then back to {name}" if not passed else f"; {name} usable again from then"))

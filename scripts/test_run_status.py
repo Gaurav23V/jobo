@@ -1087,8 +1087,18 @@ def section_models() -> None:
     check("when jobo switched, and until when (one line per stretch)",
           "Sonnet ran out of usage at 10:02 (triage): switched to DeepSeek until 15:00" in out
           and out.count("Sonnet ran out of usage") == 1 and "at 06:00" not in out, out)
-    check("... and DeepSeek's own limit the other way round",
-          "DeepSeek ran out of usage at 10:18 (apply): switched to Sonnet until 11:30" in out, out)
+    check("DeepSeek running out while Sonnet is still out does not claim a switch back to Sonnet",
+          "DeepSeek ran out of usage at 10:18 (apply), until 11:30; Sonnet was out too, so no model was left" in out
+          and "switched to Sonnet" not in out, out)
+    only = {"jobs": {}, "out": {}, "started": datetime(2026, 12, 21, 10, 0).astimezone().isoformat(), "switches": [
+        {"model": "opencode-go/deepseek-v4.1-flash", "stage": "apply",
+         "at": datetime(2026, 12, 21, 10, 18).astimezone().isoformat(),
+         "until": datetime(2026, 12, 21, 11, 30).astimezone().isoformat()}]}
+    from module4 import model_usage
+    said = model_usage.lines(only, now=datetime(2026, 12, 21, 10, 30))
+    check("... and with Sonnet available, DeepSeek's limit switches to Sonnet, then back",
+          said == ["DeepSeek ran out of usage at 10:18 (apply): switched to Sonnet until 11:30, then back to DeepSeek"],
+          str(said))
     both = [p for p in st.problems if "Both models are out of usage (Sonnet until 15:00, DeepSeek until 11:30)" in p]
     check("both out is one problem line that says the jobs stay queued",
           len(both) == 1 and both[0].startswith("apply: stopped") and "stay queued" in both[0]
