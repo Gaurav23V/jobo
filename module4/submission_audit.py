@@ -33,8 +33,6 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from policy import personal
-
 logger = logging.getLogger(__name__)
 
 AUDIT_DIR = Path(__file__).parent.parent / "data" / "logs" / "apply_audit"
@@ -44,24 +42,47 @@ _PASSWORD_KEY = re.compile(r"pass\s*word|passcode|\bpwd\b", re.I)
 REDACTED = "[redacted]"
 
 
-def _known_passwords() -> list[str]:
-    try:
-        from module4 import password_reset
+# Passwords THIS PROCESS fetched from Bitwarden or generated (tool_server.fill_password). The set lives
+# only in the tool-server process: it makes the scrubbers below redact them in what that process
+# returns to the model (replies, page views, field listings), writes to its call log, state file and
+# finish result. The driver process never learns a password (the tool server does not send one back),
+# so its own scrub_passwords calls are a no-op for them: the guarantee there is that no password ever
+# reaches the driver, not that the driver scrubs one. Memory only, for the life of the process.
+_SECRETS: set[str] = set()
 
-        known = [password_reset.STANDARD_PASSWORD or ""]
-    except Exception:  # pragma: no cover - personal data missing
-        known = []
-    return [pw for pw in known + list(personal.site_passwords().values()) if pw]
+
+def register_secret(pw: str) -> None:
+    """Add a password to the in-memory scrub set. Empty values are ignored."""
+    if isinstance(pw, str) and pw:
+        _SECRETS.add(pw)
+
+
+def forget_secrets() -> None:
+    _SECRETS.clear()
+
+
+def _known_passwords() -> list[str]:
+    """Every password this process has handled, longest first (so a shorter one that is a
+    substring of a longer one cannot cut it)."""
+    return sorted(_SECRETS, key=len, reverse=True)
 
 
 def _password_variants(pw: str) -> list[str]:
     """The ways a password shows up in text: as is, URL-encoded (a mailto or query
-    string), HTML- and JSON-escaped, longest first so a variant is not cut by a shorter one."""
+    string), HTML- and JSON-escaped, base64 (standard and URL-safe, with and without padding),
+    longest first so a variant is not cut by a shorter one."""
+    import base64
     import html
     from urllib.parse import quote, quote_plus
 
-    found = {pw, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
+    # the cleaned-up forms a page view or listing can show: quotes swapped, whitespace collapsed
+    squashed = re.sub(r"\s+", " ", pw).strip().replace('"', "'")
+    found = {pw, squashed, quote(pw, safe=""), quote(pw), quote_plus(pw), html.escape(pw), html.escape(pw, quote=False),
              json.dumps(pw)[1:-1], json.dumps(pw, ensure_ascii=False)[1:-1]}
+    raw = pw.encode("utf-8", "replace")
+    for enc in (base64.b64encode, base64.urlsafe_b64encode):
+        text = enc(raw).decode("ascii")
+        found.update((text, text.rstrip("=")))
     return sorted((v for v in found if v), key=len, reverse=True)
 
 

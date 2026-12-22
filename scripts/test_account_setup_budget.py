@@ -134,7 +134,10 @@ def test_reset_without_mail_steers_to_new_account():
     check("still reports the failure", msg.startswith("PASSWORD_RESET_FAILED:"), msg[:80])
     check("explains no account is the likely cause", "no account" in msg, msg)
     check("tells it not to reset again", "do not request another reset" in msg, msg)
-    check("gives the standard password for the new account", password_reset.STANDARD_PASSWORD in msg, msg)
+    check("points at fill_password for the new account's password fields",
+          "fill_password(ref, 'create_account')" in msg, msg)
+    check("the reply names no password value (the module has none to give)",
+          not hasattr(password_reset, "STANDARD_PASSWORD") and "Passw0rd" not in msg, msg)
 
 
 def main() -> int:

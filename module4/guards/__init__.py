@@ -2,8 +2,8 @@
 
   * snapshot_filter.py - page views cut to form controls and status text
   * tab_keeper.py      - one tab once the agent leaves the job listing
-  * account_guard.py   - vetoes cookie/storage wipes of the shared profile,
-                         LinkedIn/Google sign-in flows, and invented passwords
+  * account_guard.py   - vetoes cookie/storage wipes of the shared profile and
+                         LinkedIn/Google sign-in flows; password-shape detection
   * captcha_guard.py   - DataDome bot walls (stop fast), job-board click
                          trackers (no loops), jigsaw sliders (-> solve_slider)
   * resume_guard.py    - no LinkedIn Easy Apply Submit unless this job's own
@@ -53,8 +53,9 @@ def ref_name(ref) -> str:
 def pre_call(tool_name: str, args: dict | None, ref_name_fn=None, *, include_account: bool = True) -> str | None:
     """Run the pre-call guards in their fixed order; the first block message wins.
 
-    `include_account=False` skips account_guard: its reply to a password-shaped
-    value names the standard password, which the tool server never shows a model.
+    `include_account=False` skips account_guard (the tool server refuses password
+    inputs and password-shaped values itself, before any guard; account_guard keeps
+    only the LinkedIn/Google and cookie rules).
     Fails open: a guard bug must not break every tool call (a rule that matches
     fails closed inside its own module).
     """

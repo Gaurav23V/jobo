@@ -22,6 +22,13 @@ How a job runs
     events count model steps against the job's budget (agent_driver's constants,
     plus the extras the tool server grants), a wall-clock deadline covers the rest,
     and either one kills the whole process group.
+  * Job-site passwords: opencode (and so the model's process) never gets vault
+    access. Its environment is ours minus STRIPPED_ENV (BW_SESSION and friends, other
+    secret-bearing variables). The tool server gets the Bitwarden session through a
+    0600 file (JOBO_BW_SESSION_FILE in its MCP `environment`, a path, never the key),
+    written in a private dir under the job's work dir and deleted with it. A
+    `bitwarden_blocker` in the tool server's state turns the outcome into the
+    needs-an-account-password park (see outcome_from_report).
 
 Models
   JOBO_APPLY_MODEL           default claude-agent/sonnet (the Claude subscription)
@@ -47,8 +54,10 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,7 +67,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from module4 import agent_driver, captcha_walls, submission_audit
+from module4 import agent_driver, bitwarden, captcha_walls, submission_audit
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +94,25 @@ RUNNER_REMOVED_NOTE = (
     f"history); OpenCode is the only apply runner. Unset JOBO_APPLY_RUNNER, or set it to opencode"
 )
 CLI_TIMEOUT_SEC = 15
+
+# What the opencode process must never inherit. The model's process gets no vault access and
+# no secret of jobo's own; model-provider credentials (ANTHROPIC_*, OPENAI_*, OPENCODE_* ...)
+# are NOT here: opencode needs them. Names listed here plus any JOBO_* variable whose name
+# says PASSWORD / SECRET / TOKEN (SECRET_JOBO_ENV_RE) are dropped by process_environment.
+STRIPPED_ENV = frozenset(bitwarden.SECRET_ENV_NAMES) | {
+    bitwarden.SESSION_FILE_ENV,
+    "JOBO_ACCOUNT_PASSWORD",       # retired, but a leftover export must not reach the model
+    "JOBO_LINKEDIN_PASSWORD",
+    "JOBO_REVIEW_WEBHOOK_SECRET",
+}
+SECRET_JOBO_ENV_RE = re.compile(r"^JOBO_.*(PASSWORD|SECRET|TOKEN)", re.I)
+# Non-secret Bitwarden settings the tool server needs (it does the vault work). Every other *_ENV
+# name in module4/bitwarden.py must be here: the tool server builds its Client from this environment,
+# so a setting left out silently falls back to the default (JOBO_BW_FOLDER once did).
+# The session file path is the exception: it is set per job (bw_session_file) and never copied from ours.
+BW_TOOL_SETTINGS = (bitwarden.BIN_ENV, bitwarden.STANDARD_ITEM_ENV, bitwarden.LOCK_FILE_ENV,
+                    bitwarden.TIMEOUT_ENV, bitwarden.FOLDER_ENV)
+PRIVATE_DIR = "private"
 
 
 def runner_setting_error() -> str | None:
@@ -316,7 +344,8 @@ def build_config(*, tool_env: dict[str, str], command: list[str] | None = None) 
 
 def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path: str | None,
                      result_path: Path, state_path: Path, log_path: Path, guard_file: str,
-                     source_url: str, company: str, stop_path: Path | None = None) -> dict[str, str]:
+                     source_url: str, company: str, stop_path: Path | None = None,
+                     bw_session_file: str = "") -> dict[str, str]:
     env = {
         "JOBO_TOOL_CDP_URL": cdp_url, "JOBO_TOOL_JOB_ID": str(int(job_id)),
         "JOBO_TOOL_RESUME": resume_path or "", "JOBO_TOOL_RESULT": str(result_path),
@@ -329,15 +358,102 @@ def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path:
     if stop_path:
         env["JOBO_TOOL_STOP"] = str(stop_path)
     # Settings the tool server must see exactly as the driver does.
-    for name in ("JOBO_PERSONAL_DIR", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS"):
+    for name in ("JOBO_PERSONAL_DIR", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS",
+                 *BW_TOOL_SETTINGS):
         if os.environ.get(name, "").strip():
             env[name] = os.environ[name].strip()
+    # Vault access: the PATH of a 0600 session file, never the key itself (this dict is
+    # written into OPENCODE_CONFIG_CONTENT).
+    if bw_session_file:
+        env[bitwarden.SESSION_FILE_ENV] = str(bw_session_file)
     return env
 
 
+def bw_session_file_for_job(work_dir: Path) -> str:
+    """The session file the tool server reads, or "" (no session, or an unsafe session file:
+    the tool server then reports Bitwarden as unavailable and the job goes on the needs-you
+    list). A BW_SESSION key is written to a 0600 file in a private 0700 dir under the job's
+    work dir, which run_once and _run_job delete."""
+    private = Path(work_dir) / PRIVATE_DIR
+    try:
+        private.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(private, 0o700)
+        return bitwarden.child_session_file(private, dict(os.environ))
+    except bitwarden.BitwardenUnavailable as e:
+        logger.warning("Bitwarden session not handed to the tool server: %s", e.reason)
+    except OSError as e:
+        logger.warning("Bitwarden session not handed to the tool server: could not write the "
+                       "private session file (%s)", type(e).__name__)
+    return ""
+
+
+WORK_DIR_PREFIX = "jobo-opencode-"
+# A job runs at most ~30 minutes plus grants (agent_driver.AGENT_TIMEOUT_*), so a work dir
+# untouched for an hour belongs to a run that was killed.
+STALE_PRIVATE_SEC = 3600
+
+
+def clean_stale_private_dirs(root: Path | str | None = None, *, max_age_sec: int = STALE_PRIVATE_SEC,
+                             now: float | None = None) -> int:
+    """Delete the `private` dir (the session key file) of work dirs that a killed run left behind.
+
+    Looks only at `<root>/jobo-opencode-*` (default root: the temp dir), real directories we own
+    (never a symlink), whose own mtime AND private dir's mtime are older than `max_age_sec`
+    (a live job wrote its session file at its start, which is well inside the hour).
+    The rest of the work dir is left alone. A symlink named `private` is removed as a link,
+    never followed. Returns how many private dirs were removed; never raises."""
+    removed = 0
+    try:
+        root = Path(root) if root else Path(tempfile.gettempdir())
+        cutoff = (time.time() if now is None else now) - max_age_sec
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        with os.scandir(root) as it:
+            entries = [e for e in it if e.name.startswith(WORK_DIR_PREFIX)]
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or (uid is not None and st.st_uid != uid) or st.st_mtime > cutoff:
+                continue
+            private = os.path.join(entry.path, PRIVATE_DIR)
+            pst = os.lstat(private)
+            if pst.st_mtime > cutoff:
+                continue
+            if stat.S_ISLNK(pst.st_mode):
+                os.unlink(private)  # the link itself; its target is not ours
+            elif stat.S_ISDIR(pst.st_mode):
+                shutil.rmtree(private, ignore_errors=True)  # rmtree never follows a symlink inside
+            else:
+                continue
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info("Removed %d stale private session dir(s) left by killed runs.", removed)
+    return removed
+
+
+def _drop_session_file(work_dir: Path, session_file: str) -> None:
+    """Delete the session file this driver wrote (never a user's own session file)."""
+    if not session_file:
+        return
+    private = Path(work_dir) / PRIVATE_DIR
+    try:
+        if Path(session_file).parent == private:
+            Path(session_file).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def process_environment(config: dict, config_dir: Path) -> dict[str, str]:
-    """The opencode process's environment: ours, plus per-job config and isolation."""
-    env = dict(os.environ)
+    """The opencode process's environment: ours minus every vault/secret variable
+    (STRIPPED_ENV, SECRET_JOBO_ENV_RE; the key reaches only the tool server, as a file),
+    plus per-job config and isolation."""
+    env = bitwarden.child_environment(dict(os.environ))
+    for name in list(env):
+        if name in STRIPPED_ENV or SECRET_JOBO_ENV_RE.match(name):
+            env.pop(name, None)
     for stale in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"):
         env.pop(stale, None)
     env.update({
@@ -587,10 +703,12 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
     stop_path = work_dir / f"{tag}.stop"
     for stale in (result_path, state_path, stop_path):
         stale.unlink(missing_ok=True)
+    bw_session_file = bw_session_file_for_job(work_dir)
     tool_env = tool_environment(
         cdp_url=cdp_url, job_id=job_id, resume_path=resume_path, cover_path=cover_path,
         result_path=result_path, state_path=state_path, log_path=work_dir / f"{tag}.tools.log",
-        guard_file=guard_file, source_url=source_url, company=company, stop_path=stop_path)
+        guard_file=guard_file, source_url=source_url, company=company, stop_path=stop_path,
+        bw_session_file=bw_session_file)
     config = build_config(tool_env=tool_env)
     events_dir = event_log_dir()
     events_dir.mkdir(parents=True, exist_ok=True)
@@ -656,6 +774,7 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
         proc.close()
         pid = (_read_json(state_path) or {}).get("pid")
         kill_tool_server(pid if isinstance(pid, int) else None, state_path)
+        _drop_session_file(work_dir, bw_session_file)
     report.result = _read_json(result_path)
     report.state = _read_json(state_path) or {}
     try:  # keep the tool server's call log next to the event log (the work dir is deleted)
@@ -716,6 +835,19 @@ def _budget_detail(base_budget: int, state: dict) -> str:
         f" (plus {extra} granted for account setup / a long form)" if extra else "")
 
 
+def _bitwarden_blocker(state: dict | None) -> tuple[str, str] | None:
+    """(host, reason) from the tool server's `bitwarden_blocker`, as plain one-line text, or None."""
+    raw = (state or {}).get("bitwarden_blocker")
+    if not isinstance(raw, dict):
+        return None
+
+    def clean(value, limit: int) -> str:
+        return " ".join(str(value or "").split())[:limit]
+
+    reason = clean(raw.get("reason"), 80) or bitwarden.NO_ANSWER
+    return clean(raw.get("host"), 100) or "this site", reason
+
+
 def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int,
                         quota_from: str = "") -> agent_driver.ApplyOutcome:
     """Turn a finished run into the ApplyOutcome the runner expects."""
@@ -745,6 +877,18 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
             "stuck", (f"agent produced no verdict; last output: {tail}" if tail
                       else "agent produced no output and no verdict") + note)
     # Storable text only: a lone surrogate here would raise in persist/audit and end the stage.
+    blocker = _bitwarden_blocker(report.state)
+    # The tool server clears `bitwarden_blocker` when a later fill_password succeeds, so a
+    # blocker still in the state means the LAST password attempt failed. Even so it only
+    # explains a job that did not get anywhere: it may replace a `stuck` verdict (the model's
+    # own, or the budget / deadline / error outcomes above, which are all `stuck`). Every other
+    # status is a verdict about the page that the blocker does not contradict (submitted,
+    # closed, already_applied, blocked_employer, captcha_*, paused_site, email_apply, ...), so
+    # it stands: overriding it would re-queue or mis-park a job whose outcome is already known.
+    if blocker and outcome.status == "stuck":
+        # Bitwarden could not supply a password: this job needs the user (needs_you lists
+        # "needs an account password" as a sign-in need).
+        outcome.detail = f"needs an account password: {blocker[0]} ({blocker[1]})" + note
     outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
     outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
     outcome.email_mailto = submission_audit.safe_text(outcome.email_mailto)
@@ -813,7 +957,8 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
         logger.info("[%s] %s is blocked until %s; this job runs on %s.", job_id, quota_from,
                     blocked_until(), model)
     steps_used = 0
-    work_root = Path(tempfile.mkdtemp(prefix=f"jobo-opencode-{int(job_id)}-"))
+    clean_stale_private_dirs()
+    work_root = Path(tempfile.mkdtemp(prefix=f"{WORK_DIR_PREFIX}{int(job_id)}-"))
     try:
         for attempt in (1, 2):
             logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, attempt, model,

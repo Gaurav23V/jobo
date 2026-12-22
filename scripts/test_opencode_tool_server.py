@@ -29,10 +29,12 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 os.environ["JOBO_PERSONAL_DIR"] = "personal.example"
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "scripts"))
 
 TMP = Path(tempfile.mkdtemp(prefix="jobo_oc_tools_"))
 os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
+import bw_test_support  # noqa: E402,F401  (stub bw only; must come before any module that could run bw)
 from module4 import (  # noqa: E402
     agent_driver, browser_session, form_filler, otp_lookup, submission_audit, tool_server, uploader, upload_names)
 from module4.guards import account_guard, captcha_guard  # noqa: E402
@@ -47,7 +49,11 @@ def _never_launch_a_browser(*args, **kwargs):
 browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 PASS = FAIL = SKIP = 0
-PASSWORDS = [pw for pw in (personal.account_password(), account_guard.STANDARD_PASSWORD) if pw]
+# A password the process "handled" (fetched from the vault / generated): in production
+# tool_server.fill_password registers it; here it stands in for one.
+PASSWORDS = ["Sentinel-Pw-7Kq!x9Zr"]
+for _pw in PASSWORDS:
+    submission_audit.register_secret(_pw)
 
 
 def check(label: str, cond: bool, extra: str = "") -> None:
@@ -126,13 +132,17 @@ def test_tool_list():
     s = new_server()
     names = [t["name"] for t in rpc(s, "tools/list")["result"]["tools"]]
     expected = {"open_url", "view_page", "click", "type_text", "press_key", "scroll", "screenshot", "list_fields",
-                "set_field", "upload_file", "click_button", "solve_slider", "finish", "get_email_code"}
+                "set_field", "upload_file", "click_button", "solve_slider", "finish", "get_email_code",
+                "fill_password", "open_reset_link"}
     check("the browser, helper, email-code and finish tools are offered", set(names) == expected, str(names))
     check("get_email_code is offered by default (JOBO_MAIL_TOOLS unset)", "get_email_code" in names)
-    check("reset_password is never offered", not any("reset" in n or "password" in n for n in names))
+    check("no tool hands the model a password (only fill_password and open_reset_link exist)",
+          [n for n in names if "reset" in n or "password" in n] == ["fill_password", "open_reset_link"])
     for off in ("0", "false", "off"):
         names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS=off), "tools/list")["result"]["tools"]]
-        check(f"JOBO_MAIL_TOOLS={off} turns get_email_code off", "get_email_code" not in names and len(names) == len(expected) - 1)
+        check(f"JOBO_MAIL_TOOLS={off} turns get_email_code and open_reset_link off, fill_password stays",
+              "get_email_code" not in names and "open_reset_link" not in names and "fill_password" in names
+              and len(names) == len(expected) - 2)
     names = [t["name"] for t in rpc(new_server(JOBO_MAIL_TOOLS="1"), "tools/list")["result"]["tools"]]
     check("JOBO_MAIL_TOOLS=1 still offers it", "get_email_code" in names)
     tools = rpc(s, "tools/list")["result"]["tools"]

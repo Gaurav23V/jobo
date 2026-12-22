@@ -21,6 +21,7 @@ from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from policy import employer_blocklist as bl  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []

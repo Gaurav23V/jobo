@@ -2,14 +2,15 @@
 """Create personal/ from a pre-public jobo checkout's hard-coded values.
 
 Before jobo went public, the candidate's details were written into the code
-(module4/prompts.py, module4/password_reset.py, module4/upload_names.py,
+(module4/prompts.py, module4/upload_names.py,
 module4/answer_book.py, policy/employer_blocklist.py) and into tracked files (module3/context/profile.md,
 module3/templates/resume.tex/.pdf). The public code reads them from the
 gitignored personal/ directory instead (policy/personal.py).
 
 This helper reads those values out of an OLD git revision (they are never
 copied into this script) and writes them to personal/, so an existing install
-keeps behaving exactly as before:
+keeps behaving exactly as before (except the job-site password, which is not
+copied: it belongs in Bitwarden, see README):
 
     scripts/migrate_local_config.py --repo /path/to/old/jobo --ref main \\
         --out /path/to/old/jobo/personal
@@ -167,9 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     # the old triple-quoted string carried (prompts.py adds those back).
     write("candidate_facts.md", facts.strip("\n") + "\n")
 
-    password = module_constant(_text(repo, ref, "module4/password_reset.py"), "STANDARD_PASSWORD")
-    if password:
-        write("secrets.json", json.dumps({"account_password": password}, indent=2) + "\n")
+    # Job-site passwords live only in Bitwarden now: the old revision's password is NOT
+    # copied anywhere. secrets.json is written empty so the personal config stays complete.
+    write("secrets.json", "{}\n")
 
     for name, path, binary in (
         ("profile.md", "module3/context/profile.md", False),

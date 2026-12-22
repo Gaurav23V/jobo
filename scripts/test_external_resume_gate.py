@@ -318,15 +318,17 @@ def test_rule():
 
 
 def test_audit_redaction():
-    from module4 import password_reset, submission_audit
+    from module4 import submission_audit
 
-    secret = password_reset.STANDARD_PASSWORD or "Example@123"
+    secret = "Sentinel@Pw-4821"  # a made-up password registered the way tool_server does for a fetched one
+    submission_audit.register_secret(secret)
     out = submission_audit._redact_passwords({
         "Email (sign in)": "a@example.com", "Password": secret, "Verify New Password": "x",
         "Account": f"created with {secret}", "Resume": "Alex_Example_Resume_1_abc123.pdf"})
     check("audit: the account password is redacted, other fields kept",
           out["Password"] == out["Verify New Password"] == "[redacted]" and secret not in out["Account"]
           and out["Email (sign in)"] == "a@example.com" and out["Resume"].endswith(".pdf"), str(out))
+    submission_audit.forget_secrets()
 
 
 def test_stored_evidence():

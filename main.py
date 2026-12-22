@@ -954,6 +954,26 @@ def needs_check(limit: int | None):
             click.echo("  closed: " + ", ".join(f"job {i}" for i in r.closed))
 
 
+@cli.group("passwords")
+def passwords():
+    """Job-site passwords live only in Bitwarden (see README: Job-site passwords)."""
+
+
+@passwords.command("import")
+@click.option("--yes", is_flag=True, help="Write to Bitwarden (the default is a dry run that writes nothing)")
+@click.pass_context
+def passwords_import(ctx: click.Context, yes: bool):
+    """Copy the old passwords in secrets.json (account_password, site_passwords) into Bitwarden.
+
+    Dry run by default: prints which items it would create or skip (hosts only, never a password)
+    and writes nothing. --yes writes. Safe to run twice: existing items are skipped. Bitwarden must
+    be unlocked (BW_SESSION or the session file).
+    """
+    from module4 import passwords_import as importer
+
+    ctx.exit(importer.run(yes=yes, echo=click.echo))
+
+
 @cli.command("budget-gate")
 @click.option(
     "--stage",

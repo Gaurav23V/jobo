@@ -7,7 +7,9 @@ tests and fresh-clone checks) the items that need a real login - the Gmail
 OAuth client and token, the LinkedIn session and OpenCode's sign-in (made with
 `opencode auth login`) - report ``SKIP (needs login)`` instead of failing.
 
-Never prints the account password, only whether one is set.
+Job-site passwords live only in Bitwarden: the Bitwarden row checks that `bw` is
+usable and the standard item exists in the jobo folder. `check_vault` reads the standard
+item in memory to prove it exists; it never returns or prints it.
 
 Everything that touches the machine (PATH lookups, ``crontab -l``, the Ollama
 HTTP API) goes through the injectable ``Probe`` so the regression suite can
@@ -75,6 +77,8 @@ class Probe:
     opencode_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
     # opencode binary -> why the fallback model cannot be used (a warning: the fallback is optional).
     opencode_fallback_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
+    # () -> module4.bitwarden.VaultCheck: is Bitwarden usable (bw installed, unlocked, standard item present).
+    vault_check: Callable[[], object] = None  # type: ignore[assignment]
 
     def __post_init__(self):
         real_probe = self.opencode_problem is None
@@ -83,6 +87,9 @@ class Probe:
         if self.opencode_fallback_problem is None:
             # A probe with its own opencode answer never runs the real CLI for the fallback either.
             self.opencode_fallback_problem = read_opencode_fallback_problem if real_probe else (lambda binary: None)
+        if self.vault_check is None:
+            # Like the opencode probe: a probe with its own answers never runs the real `bw`.
+            self.vault_check = read_vault_check if real_probe else _vault_not_probed
         if self.crontab is None:
             self.crontab = read_crontab
         if self.ollama_tags is None:
@@ -98,6 +105,40 @@ def read_crontab(timeout: float | None = None) -> str | None:
         return None
     proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=timeout)
     return proc.stdout if proc.returncode == 0 else ""
+
+
+def read_vault_check():
+    """The real Bitwarden check (runs `bw status` and one `bw list items`)."""
+    from module4 import bitwarden
+
+    return bitwarden.check_vault()
+
+
+def _vault_not_probed():
+    from module4 import bitwarden
+
+    return bitwarden.VaultCheck(True, "ready", "not probed")
+
+
+BITWARDEN_UNLOCK_COMMAND = "mkdir -p -m 700 ~/.config/jobo && (umask 077; bw unlock --raw > ~/.config/jobo/bw_session)"
+BITWARDEN_FIXES = {
+    "locked": f"unlock once: {BITWARDEN_UNLOCK_COMMAND} (or export BW_SESSION), see README 'Job-site passwords (Bitwarden)'",
+    "not_logged_in": "log in once: bw login",
+    "not_installed": "install the Bitwarden CLI (https://bitwarden.com/help/cli/) or set JOBO_BW_BIN",
+    "unsafe_session": "keep the session file outside the repo, a regular file, mode 600: chmod 600 ~/.config/jobo/bw_session",
+    "no_answer": "run `bw status` yourself to see why it does not answer",
+    "folder_ambiguous": "two Bitwarden folders have the jobo name: rename or delete one (JOBO_BW_FOLDER names the folder jobo uses)",
+}
+
+
+def bitwarden_hint(state: str) -> str:
+    if state == "no_standard_item":
+        from module4 import bitwarden
+
+        return (f"the item {bitwarden.standard_item_name()!r} must be in the Bitwarden folder "
+                f"{bitwarden.folder_name()!r} (JOBO_BW_FOLDER): create it there or move it there "
+                "(see README), or run `jobo passwords import`")
+    return BITWARDEN_FIXES.get(state, "see README 'Job-site passwords (Bitwarden)'")
 
 
 def read_opencode_problem(binary: str) -> str | None:
@@ -213,15 +254,22 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add("candidate_facts.md", OK, f"{len(personal.candidate_facts().splitlines())} lines")
 
-    secrets = personal.path(personal.SECRETS_FILE)
-    if not personal.account_password():
-        add("account password", MISSING, "not set", "run ./setup.sh (stored in personal/secrets.json, mode 600)")
+    if offline:
+        add("Bitwarden", NEEDS_LOGIN, "not checked offline", "see README 'Job-site passwords (Bitwarden)'")
     else:
-        src = "env JOBO_ACCOUNT_PASSWORD" if os.environ.get(personal.PASSWORD_ENV) else "secrets.json"
-        if secrets.is_file() and stat.S_IMODE(secrets.stat().st_mode) & 0o077:
-            add("account password", WARN, f"set ({src}); secrets.json is readable by others", f"chmod 600 {secrets}")
+        vault = probe.vault_check()
+        if vault.ok:
+            add("Bitwarden", OK, vault.detail)
         else:
-            add("account password", OK, f"set ({src}, hidden)")
+            # A warning only: jobs that need no password still run; a job that hits a
+            # password field goes on the needs-you list.
+            add("Bitwarden", WARN, vault.detail, bitwarden_hint(vault.state))
+    if personal.has_legacy_passwords():
+        secrets = personal.path(personal.SECRETS_FILE)
+        hint = "run `jobo passwords import`, then delete the old keys from secrets.json"
+        if secrets.is_file() and stat.S_IMODE(secrets.stat().st_mode) & 0o077:
+            hint += f"; until then chmod 600 {secrets}"
+        add("old passwords", WARN, "old passwords in secrets.json are ignored; run `jobo passwords import`", hint)
 
     tex, pdf = personal.resume_tex_path(), personal.resume_pdf_path()
     if not tex.is_file():

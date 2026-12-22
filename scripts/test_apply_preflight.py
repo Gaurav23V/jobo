@@ -12,6 +12,10 @@ binary, the sign-in for the model's provider, the model being offered. A problem
   [4] `jobo apply` with JOBO_APPLY_RUNNER=hermes is a usage error (exit 2) before any work
   [5] a healthy opencode (stubbed: no process is started) passes, and the job is applied
   [6] --dry-run skips the preflight like it skips the agent (nothing to charge there)
+  [7] Bitwarden unusable (locked, not logged in, no bw, a crashing check): a WARNING with the
+      plain reason, the stage starts anyway and returns what it returns when Bitwarden is fine
+      (jobs without a password field still run; one that hits a password field goes on the
+      needs-you list at that point, uncharged); the real `bw` is never run (stub vault only)
 
 No real opencode, no browser, no network, no model.
 
@@ -29,6 +33,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import logging  # noqa: E402
 from datetime import datetime  # noqa: E402
 
 from click.testing import CliRunner  # noqa: E402
@@ -36,8 +41,11 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
+import bw_test_support  # noqa: E402  (stub bw only; a tripwire aborts on the real one)
 from module4.outcome_taxonomy import classify_outcome  # noqa: E402
-from module4 import agent_driver, apply_queue, browser_session, budget_guard, opencode_driver as od, parallel, runner  # noqa: E402
+from module4 import agent_driver, apply_queue, bitwarden, browser_session, budget_guard, opencode_driver as od, parallel, runner  # noqa: E402
+
+bw_test_support.guard_environment()
 
 TMP = Path(tempfile.mkdtemp(prefix="jobo-apply-preflight-"))
 results: list[tuple[str, bool]] = []
@@ -190,9 +198,20 @@ def t4_cli_refuses() -> None:
     check("no AssertionError from init_db/run_module4: nothing ran", not isinstance(res.exception, AssertionError))
 
 
+VAULT_OK = bitwarden.VaultCheck(True, "ready", "Bitwarden is unlocked and the standard job-site password item exists")
+VAULT_LOCKED = bitwarden.VaultCheck(False, "locked", bitwarden.LOCKED)
+
+
 def t5_healthy_passes() -> None:
     print("[5] a healthy opencode starts the stage and the job is applied")
-    Session = make_db("healthy", 1)
+    with patch.object(bitwarden, "check_vault", return_value=VAULT_OK) as probe:
+        _healthy_stage("healthy")
+    check("Bitwarden was asked by each preflight (the direct call and run_module4's)", probe.call_count == 2,
+          str(probe.call_count))
+
+
+def _healthy_stage(tag: str) -> tuple[bool, "runner.Module4Result", "runner.Module4Result"]:
+    Session = make_db(tag, 1)
     seen = []
 
     def fake_agent(**kw):
@@ -221,11 +240,84 @@ def t5_healthy_passes() -> None:
         st.enter_context(patch.object(od, "run_apply_agent", side_effect=fake_agent))
         s = st.enter_context(Session())
         r0 = runner.Module4Result()
-        check("apply_preflight: True, nothing recorded", runner.apply_preflight(r0) is True
+        check(f"[{tag}] apply_preflight: True, nothing recorded", runner.apply_preflight(r0) is True
               and not r0.apply_unusable and not r0.details)
         result = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
-    check("the stage ran the job", seen == [1] and result.attempted == 1 and not result.apply_unusable, str(result.details))
-    check("health does not say the agent was unusable", all("did not start" not in r for r in runner.health_verdict(result).reasons))
+    check(f"[{tag}] the stage ran the job", seen == [1] and result.attempted == 1 and not result.apply_unusable, str(result.details))
+    check(f"[{tag}] health does not say the agent was unusable",
+          all("did not start" not in r for r in runner.health_verdict(result).reasons))
+    return seen == [1], r0, result
+
+
+class _Capture(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def _preflight(check_vault, *, kv=None):
+    """(return value, result, warnings logged by runner) with opencode healthy and Bitwarden as given."""
+    handler = _Capture()
+    runner.logger.addHandler(handler)
+    try:
+        with env(**{"JOBO_OPENCODE_BIN": stub_binary(), **(kv or {})}), patch.object(od, "_cli", side_effect=healthy_cli), \
+                patch.object(bitwarden, "check_vault", **check_vault):
+            r = runner.Module4Result()
+            ok = runner.apply_preflight(r)
+    finally:
+        runner.logger.removeHandler(handler)
+    return ok, r, [rec.getMessage() for rec in handler.records if rec.levelno == logging.WARNING]
+
+
+def t7_bitwarden_warns_only() -> None:
+    print("[7] Bitwarden unusable: a warning, the stage still starts")
+    ok0, r0, w0 = _preflight({"return_value": VAULT_OK})
+    check("Bitwarden fine: True, no warning", ok0 is True and not [w for w in w0 if "Bitwarden" in w], str(w0))
+    for label, vc in (("locked", VAULT_LOCKED),
+                      ("not logged in", bitwarden.VaultCheck(False, "not_logged_in", bitwarden.NOT_LOGGED_IN)),
+                      ("bw missing", bitwarden.VaultCheck(False, "not_installed", bitwarden.NOT_INSTALLED)),
+                      ("no standard item", bitwarden.VaultCheck(False, "no_standard_item", bitwarden.NO_STANDARD)),
+                      ("unsafe session file", bitwarden.VaultCheck(False, "unsafe_session", bitwarden.UNSAFE_SESSION))):
+        ok, r, warns = _preflight({"return_value": vc})
+        mine = [w for w in warns if vc.detail in w]
+        check(f"{label}: the stage goes on (True) exactly as when Bitwarden is fine",
+              ok is True and vars(r) == vars(r0), f"{ok} {vars(r)}")
+        check(f"{label}: one warning with the plain reason and what happens to password jobs",
+              len(mine) == 1 and "needs-you list" in mine[0], str(warns))
+        check(f"{label}: nothing recorded as unusable, no ABORTED line", not r.apply_unusable and not r.details)
+    ok, r, warns = _preflight({"side_effect": RuntimeError("secret-looking: hunter2-sentinel")})
+    check("a crashing check is a warning too, never a stop", ok is True and not r.apply_unusable
+          and any("Bitwarden check failed" in w for w in warns), str(warns))
+    check("... and the exception text is not logged", not any("hunter2-sentinel" in w for w in warns), str(warns))
+
+    # an unusable opencode still wins: that stops the stage, Bitwarden is not consulted
+    ok, r, _ = _preflight({"side_effect": AssertionError("not asked")}, kv=BROKEN["binary missing"])
+    check("a broken opencode still refuses to start (Bitwarden irrelevant)", ok is False and bool(r.apply_unusable))
+
+    # against the stub vault (the real check_vault code path; the stub is the only bw that can run)
+    vault = bw_test_support.Vault([], state="locked")
+    try:
+        handler = _Capture()
+        runner.logger.addHandler(handler)
+        with env(JOBO_OPENCODE_BIN=stub_binary()), patch.object(od, "_cli", side_effect=healthy_cli), \
+                patch.dict(os.environ, vault.env(session=False)):
+            r = runner.Module4Result()
+            ok = runner.apply_preflight(r)
+        runner.logger.removeHandler(handler)
+        warns = [rec.getMessage() for rec in handler.records if rec.levelno == logging.WARNING]
+        check("stub vault, locked: True and the warning says Bitwarden is locked",
+              ok is True and any(bitwarden.LOCKED in w for w in warns), str(warns))
+        check("... only the stub bw was run (argv log has status calls)", bool(vault.argv_log()))
+    finally:
+        runner.logger.removeHandler(handler)
+
+    # a whole stage with Bitwarden locked runs its job exactly like one with Bitwarden fine
+    with patch.object(bitwarden, "check_vault", return_value=VAULT_LOCKED):
+        ran, _, result = _healthy_stage("locked")
+    check("run_module4 with a locked vault still applies to the job", ran and result.attempted == 1)
 
 
 def t6_dry_run_skips() -> None:
@@ -242,9 +334,9 @@ def t6_dry_run_skips() -> None:
           not result.apply_unusable and any("browser startup failed" in d for d in result.details), str(result.details))
 
 
-def main_() -> int:
+def main() -> int:
     for t in (t1_runner_refuses, t2_worker_stops_the_run, t3_parallel_refuses, t4_cli_refuses,
-              t5_healthy_passes, t6_dry_run_skips):
+              t5_healthy_passes, t6_dry_run_skips, t7_bitwarden_warns_only):
         t()
     failed = [label for label, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")
@@ -255,8 +347,9 @@ def main_() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main_())
+        sys.exit(main())
     finally:
         import shutil
 
         shutil.rmtree(TMP, ignore_errors=True)
+        bw_test_support.cleanup()

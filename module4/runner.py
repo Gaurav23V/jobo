@@ -29,6 +29,7 @@ from module4 import (
     address_wall,
     agent_driver,
     application_caps,
+    bitwarden,
     blockers,
     browser_session,
     budget_guard,
@@ -456,15 +457,32 @@ def apply_preflight(result: "Module4Result") -> bool:
 
     There is no per-worker attach check: the tool server is attached to the worker's browser
     by its CDP port, so the agent cannot end up driving another browser.
+
+    Bitwarden is only a WARNING: a locked or missing vault stops no job that needs no password.
+    A job that reaches a password field goes on the needs-you list instead (never charged).
     """
     unusable = opencode_driver.preflight_problem()
     if not unusable:
+        _warn_if_vault_unusable()
         return True
     unusable = unusable.rstrip(". ") + ". The apply stage did not start and no job was charged"
     logger.error("Apply stage not started: %s", unusable)
     result.apply_unusable = unusable
     result.details.append(f"ABORTED: {unusable[:200]}")
     return False
+
+
+def _warn_if_vault_unusable() -> None:
+    """Log (never raise, never stop the stage) when Bitwarden cannot supply a password."""
+    try:
+        check = bitwarden.check_vault(standard_item=False)  # `bw status` only: no vault listing here
+    except Exception as e:  # noqa: BLE001 - a broken check must not stop jobs that need no password
+        logger.warning("Bitwarden check failed (%s): jobs that hit a password field will go on "
+                       "the needs-you list", type(e).__name__)
+        return
+    if not check.ok:
+        logger.warning("%s: jobs that hit a password field will go on the needs-you list "
+                       "(jobs without one still run)", check.detail)
 
 
 def _attach_mismatch_reason(outcome, signout_confirmed) -> str:

@@ -24,11 +24,12 @@ result), so the destructive call never reaches the browser:
   * Once a navigate/snapshot result shows a LinkedIn sign-in page or LinkedIn's
     signed-out guest view, clicks/typing/console on that page are refused and
     the agent is told to report STATUS: linkedin_signed_out.
-  * browser_type: a password-shaped value that is not the pipeline's standard
-    account password is refused (Wingtip job 818 typed three invented passwords).
-    On a host listed in secrets.json `site_passwords` the expected password is
-    the one recorded there (Wingtip 929 set a variant on 2026-09-18 that the
-    portal will not let us change back).
+  * Passwords: the model never types one. Job-site passwords live only in
+    Bitwarden and jobo itself types them (tool_server fill_password); type_text
+    and set_field refuse every password input before any guard runs. What is
+    left here for passwords is the shape/label detection the tool server uses
+    to spot a made-up password value (Wingtip job 818 typed three invented
+    passwords) and to tell a password field from any other textbox.
 
 Everything fails OPEN on unexpected input (a guard bug must not break every
 tool call), but every rule that matches fails CLOSED.
@@ -40,56 +41,6 @@ import json
 import re
 from urllib.parse import urlsplit
 
-import os
-from pathlib import Path
-
-
-def _load_secrets() -> dict:
-    """secrets.json from the candidate's local config.
-
-    Same lookup as policy/personal.py (asserted equal by
-    scripts/test_linkedin_session.py): JOBO_PERSONAL_DIR or <repo>/personal/.
-    Stdlib only, and the repo is found from this file's real (symlink-resolved)
-    location, so the lookup does not depend on how the package was imported.
-    """
-    repo = Path(__file__).resolve().parents[2]
-    raw = os.environ.get("JOBO_PERSONAL_DIR", "").strip()
-    if raw:
-        pdir = Path(raw).expanduser()
-        pdir = pdir if pdir.is_absolute() else repo / pdir
-    elif (repo / "personal").is_dir():
-        pdir = repo / "personal"
-    else:
-        pdir = repo / "personal.example"
-    try:
-        data = json.loads((pdir / "secrets.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _load_standard_password() -> str:
-    """The pipeline's one job-site password: JOBO_ACCOUNT_PASSWORD, else secrets.json."""
-    return os.environ.get("JOBO_ACCOUNT_PASSWORD", "") or str(
-        _load_secrets().get("account_password") or ""
-    )
-
-
-def _load_site_passwords() -> dict[str, str]:
-    """Same as policy.personal.site_passwords()."""
-    raw = _load_secrets().get("site_passwords")
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        str(host).lower().strip(" ."): str(pw)
-        for host, pw in raw.items()
-        if "." in str(host).strip(" .") and pw
-    }
-
-
-# Keep equal to module4.password_reset.STANDARD_PASSWORD. Never log it.
-STANDARD_PASSWORD = _load_standard_password()
-SITE_PASSWORDS = _load_site_passwords()
 
 SIGNED_OUT_STATUS = "linkedin_signed_out"
 
@@ -224,50 +175,6 @@ def _msg_signed_out(where: str) -> str:
     )
 
 
-def site_password(host: str) -> str:
-    """Same match as policy.personal.site_password()."""
-    host = (host or "").lower().strip(" .")
-    if "." not in host:
-        return ""
-    for site, pw in SITE_PASSWORDS.items():
-        if host == site or host.endswith("." + site) or site.endswith("." + host):
-            return pw
-    return ""
-
-
-def expected_password() -> str:
-    """The password a password field on the current page should get."""
-    return site_password(_state["host"]) or STANDARD_PASSWORD
-
-
-def _known_password(text: str) -> bool:
-    """`text` is the password this page expects. Before the first
-    navigate/snapshot of a job the host is unknown, and any recorded site
-    password counts as known too."""
-    if not text:
-        return False
-    if text == expected_password():
-        return True
-    return not _state["host"] and text in SITE_PASSWORDS.values()
-
-
-def _msg_password() -> str:
-    if site_password(_state["host"]):
-        return (
-            f"BLOCKED by jobo: the account on {_state['host']} already exists and an "
-            f"earlier run set its password to {expected_password()}. Sign in with "
-            f"exactly that password; do not invent another or reset it."
-        )
-    return (
-        "BLOCKED by jobo: that looks like a made-up password. Account passwords are "
-        f"never invented: type exactly {STANDARD_PASSWORD} in BOTH the password and "
-        "confirm-password fields (it is the one password this pipeline uses, so a "
-        "later run can sign in). If the portal's rules reject it, report "
-        "STATUS: stuck quoting the rule - do not try another password. If this was "
-        "not a password field, type the value from the candidate facts instead."
-    )
-
-
 def check_tool_call(tool_name: str, args: dict | None) -> str | None:
     """Return a block message, or None to let the call through."""
     a = args if isinstance(args, dict) else {}
@@ -310,12 +217,6 @@ def check_tool_call(tool_name: str, args: dict | None) -> str | None:
     if name in ("browser_click", "browser_type", "browser_press") and _state["linkedin_signed_out"]:
         return _msg_signed_out(_state["where"])
 
-    if name == "browser_type":
-        text = str(a.get("text") or "")
-        if text == STANDARD_PASSWORD or _known_password(text) or is_password_ref(a.get("ref")):
-            return None  # a known password: never blocked (typing it is the caller's job)
-        if _looks_invented_password(text):
-            return _msg_password()
     return None
 
 

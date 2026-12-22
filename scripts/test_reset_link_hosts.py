@@ -147,10 +147,10 @@ def unit_cases() -> list[tuple[str, object, object]]:
 
 
 def account_flow_cases() -> list[tuple[str, object, object]]:
-    # The tool prompt carries no password (PR B adds Bitwarden typing), so a locked-out account ends
-    # 'needs an account password' and never goes through "Forgot password": there is no reset tool.
+    # The apply agent types no password: fill_password does (Bitwarden). On an existing account it signs
+    # in first (the vault may hold the password); a reset goes through open_reset_link + fill_password.
     sp = " ".join(prompts_tools.system_prompt().split())
-    section = sp[sp.index("## Sign-in and account walls"):][:600]
+    section = sp[sp.index("## Sign-in and account walls"):][:900]
     hit = pr.ResetLinkResult(url="https://careers.hazelton.com/reset?token=abcdefghijklmnop",
                              subject="Password activation", sender="careers.hazelton.com")
     with patch.object(agent_driver.time, "sleep"), \
@@ -159,12 +159,13 @@ def account_flow_cases() -> list[tuple[str, object, object]]:
         reply = agent_driver._resolve_password_reset(
             "NEED_PASSWORD_RESET: careers.hazelton.com", job_id=1708)
     return [
-        ("prompt_locked_out_account_is_stuck_needs_password", True,
-         "locked-out accounts" in section and "needs an account password: <site>" in section),
-        ("prompt_never_forgot_password", True, 'Do not click "Forgot password"' in section),
+        ("prompt_existing_account_signs_in_first", True,
+         "fill_password" in section and "sign in first" in section),
+        ("prompt_reset_goes_through_open_reset_link", True, "open_reset_link" in sp),
         ("reset_reply_still_gives_link", True, reply.startswith("PASSWORD_RESET_LINK: ")),
-        ("reset_reply_reused_password_hint", True,
-         "used before" in reply and "normal sign-in page" in reply),
+        ("reset_reply_has_no_password_and_points_at_fill_password", True,
+         "PASSWORD_TO_SET" not in reply and "fill_password(ref, 'reset')" in reply
+         and "normal sign-in page" in reply),
     ]
 
 

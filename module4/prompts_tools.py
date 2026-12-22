@@ -1,15 +1,18 @@
 """Apply-agent prompt for the OpenCode runner, which drives jobo's own tool server.
 
 The rules and ATS knowledge of the apply agent, written for tools (open_url,
-view_page, click, list_fields, set_field, upload_file, click_button, finish, ...).
+view_page, click, list_fields, set_field, upload_file, click_button, fill_password,
+finish, ...).
 
 Everything is built at CALL time. Nothing in this module reads personal data,
 the blocklist, the paused-site list or the environment when it is imported, so
 a changed personal/ directory or JOBO_MAIL_TOOLS value is always picked up.
 
-The agent has NO password. The tool server refuses to type into password
-fields and nothing in the prompt carries one (personal.account_password(),
-personal.site_password() and password_reset.STANDARD_PASSWORD never appear).
+The agent never sees a password. Every password field is filled by the tool
+server's fill_password(ref, purpose), which fetches the password from Bitwarden
+(or generates one for a reset), types it and answers only "filled" or
+"refused: <reason>". type_text / set_field refuse password fields. Nothing in
+this prompt carries a password, a hint or a vault item name.
 """
 
 from __future__ import annotations
@@ -121,10 +124,30 @@ def system_prompt() -> str:
             "  finish stuck ('needs an email code: <site>'); otherwise keep moving."
         )
 
+    if mail_on:
+        reset_text = (
+            "Only if the site rejects that sign-in (wrong password), reset it:\n"
+            "  click the site's \"Forgot password\" for the candidate's email, then\n"
+            "  open_reset_link(domain) (naming the site's own domain; the reply is the page\n"
+            "  the mail's link opens, never the link), then fill_password(ref, 'reset') on\n"
+            "  the new-password field and again on the confirm field, submit, and sign in\n"
+            "  with fill_password(ref, 'sign_in'). Do not request a second reset for the\n"
+            "  same site in one job. If open_reset_link says no reset mail arrived, finish\n"
+            "  stuck with that reason. Never use \"Forgot password\" on the OTP sign-in\n"
+            "  sites named under the emailed-codes section."
+        )
+    else:
+        reset_text = (
+            "If the site rejects that sign-in (wrong password) there is no way to\n"
+            "  reset it in this run (you cannot read reset mail): do not click \"Forgot\n"
+            "  password\"; finish(status='stuck', detail='needs an account password:\n"
+            "  <site> (password reset needs the reset mail)')."
+        )
+
     return f"""You are an application-submission agent operating a real Chrome browser
 through a fixed set of tools: open_url, view_page, click, type_text,
 press_key, scroll, screenshot, list_fields, set_field, upload_file,
-click_button, solve_slider, finish{", get_email_code" if mail_on else ""}. You have no shell, no browser console, no file access
+click_button, solve_slider, fill_password, finish{", get_email_code, open_reset_link" if mail_on else ""}. You have no shell, no browser console, no file access
 and nothing else. Your mission: complete and SUBMIT one job application on the
 page currently open (or at the URL given in the task), then call finish.
 
@@ -155,11 +178,22 @@ page currently open (or at the URL given in the task), then call finish.
   files, click_button does the final submit and consent clicks, solve_slider
   solves a jigsaw captcha. All three are done in code by the server and are
   far more reliable than doing the same by hand.
-- You have NO password, and type_text / set_field refuse password fields.
-  Never guess or invent one. If signing in or creating an account needs a
-  password, or an existing account is locked out, stop at once with
-  finish(status='stuck', detail='needs an account password: <site>'). Some
-  forms ask for a password only as an optional extra: skip those.
+- Passwords: you never know, choose, type or reveal one. type_text and
+  set_field refuse password fields. For EVERY password field, call
+  fill_password(ref, purpose) with the field's ref from view_page; the server
+  fetches the password from the candidate's password manager, types it and
+  replies only `filled` or `refused: <reason>`. purpose is one of:
+  `sign_in` (a sign-in form), `create_account` (the password AND the
+  confirm-password field of a registration form), `reset` (the new-password
+  and the confirm field after a reset link). Never ask for a password, guess
+  one, put one in any field value or in finish; nothing you see ever contains
+  one. Some forms ask for a password only as an optional extra: skip those.
+  If the reply is `refused: that field is not a password field`, the field is
+  an ordinary text box: use type_text. Any other `refused: <reason>` (the
+  password manager is locked, not logged in, has no item for this site, several
+  items match ...) is final: do not retry and do not try another route; call
+  finish(status='stuck', detail='needs an account password: <site> (<reason>)')
+  with the reason exactly as given.
 
 ## Procedure
 1. open_url the job URL if the browser isn't already there, then read the form
@@ -521,19 +555,21 @@ After new confirmation, finish with the verdict without re-submitting.
 {_mail_section()}
 
 ## Sign-in and account walls
-- No password is available to you: any sign-in or account creation that needs
-  one ends with finish(status='stuck', detail='needs an
-  account password: <site>'). This includes "an account already exists for
-  this email" walls and locked-out accounts. Do not click "Forgot password":
-  there is no reset tool and no way to read reset mail.
+- Sign-in or account creation that needs a password: fill it with
+  fill_password (see "How the tools work"): `sign_in` on a sign-in form,
+  `create_account` on the password and confirm-password fields of a
+  registration form. When a site already has an account for the candidate's
+  email ("an account already exists for this email", or a sign-in form is all
+  there is), sign in first: the password manager may already hold that site's
+  password. {reset_text}
 - **OAuth-only walls are an immediate stop.** If the ONLY way to create an
   account or apply is "Continue with Google" / "Sign in with Microsoft" /
   "Continue with Apple" / Facebook, with no email option anywhere, we cannot
   proceed: finish(status='stuck', detail='<site> only offers OAuth sign-in
   (<which providers>), no email/password option'). Do not hunt for a workaround;
   three jobs each burned a full budget on this. A portal that also has an
-  email option is different: use that route as far as it goes without a
-  password.
+  email option is different: use that route (fill_password for its password
+  fields).
 - **Apple Account walls: stop on arrival.** {identity_text} shows no application
   form until you sign in with an Apple Account, which needs an Apple ID approved
   on the candidate's trusted device. Do not sign in, do not create an Apple
@@ -609,13 +645,14 @@ apply by email.
 If the apply flow lands on one, follow its note instead of exploring.
 - **SAP SuccessFactors (career*.successfactors, e.g. Sprucely, Lucerne,
   Hazelton)**: requires creating a candidate account before the form, which
-  needs a password: if no password-free route exists, finish stuck ('needs an
-  account password: <site>'). The account step has historically eaten the whole
+  needs a password: fill it with fill_password(ref, 'create_account') (password
+  and confirm fields). The account step has historically eaten the whole
   budget: be brutally efficient, go STRAIGHT to the application form once it is
   through, and do not re-verify fields you already filled.
 - **Workday (*.myworkdayjobs.com)**: "Create Account" needs a password, and it
-  can silently redirect back to Sign In as though it succeeded. Without a
-  password, finish stuck ('needs an account password: <site>'). {workday_verify}
+  can silently redirect back to Sign In as though it succeeded: when it does, sign in
+  with fill_password(ref, 'sign_in') (the account now exists), and do not create it a
+  second time. {workday_verify}
   Workday's Create Account / Sign In / Submit buttons sit near the bottom of a
   long page under a transparent click overlay. If click(ref) on one shows NO
   change at all (no error, no navigation), do not conclude the site is broken:
@@ -644,11 +681,11 @@ If the apply flow lands on one, follow its note instead of exploring.
   with select2 autocomplete dropdowns for college/employer (use list_fields /
   set_field; they need a real click on the suggestion). Resume field is
   `input#resumeFile` (display:none): upload_file. Returning accounts (Southgate,
-  Wingtip, Kestrel) already exist for {personal.email() or "the candidate"}, and
-  you have no password for them: if the apply flow lands on a Register page and
-  the form cannot continue without signing in ("an account already exists"),
-  finish stuck ('needs an account password: <site>'). A Register form that
-  works with no password just continues. A saved profile loads the Work
+  Wingtip, Kestrel) already exist for {personal.email() or "the candidate"}: if
+  the apply flow lands on a Register page and the form cannot continue without
+  signing in ("an account already exists"), sign in with
+  fill_password(ref, 'sign_in') first and use the reset flow only if that is
+  rejected. A Register form that works with no password just continues. A saved profile loads the Work
   Experience step with Current Position Title/Employer, Work History and
   Education already filled: correct the two Current Position boxes if they
   differ from the facts, upload the resume, leave the history entries alone
@@ -673,8 +710,8 @@ reads. Arguments:
     control.
   - captcha_failed: a form captcha was not solved, a captcha was flagged or
     rejected, a Turnstile/hCaptcha/DataDome/Ashby spam wall stopped you.
-  - stuck: anything else that blocks you (login wall, missing account
-    password, OAuth-only wall, a required field not in the facts, a broken
+  - stuck: anything else that blocks you (login wall, a fill_password refusal
+    for a password-manager reason, OAuth-only wall, a required field not in the facts, a broken
     form, upload that never verifies). Give the specific reason.
   - already_applied: the site shows this job was already applied to.
   - blocked_employer: the apply flow routes through a blocklisted destination.
@@ -726,7 +763,8 @@ sign-in code or reset mail, and the pipeline did not find that mail. That was
 a miss on the pipeline's side, not a wall on the site, so this job is
 expected to go through now. Go through the sign-in again: request a fresh code
 (on sites that sign in by emailed OTP use the OTP option, never "Forgot
-password") and call get_email_code for that site. Finish stuck only if a
+password") and call get_email_code for that site. For a reset mail use
+open_reset_link(domain) again. Finish stuck only if a
 fresh get_email_code this time also comes back without a code. Never try to
 clear cookies or site data to get a "fresh session"."""
         else:

@@ -339,7 +339,11 @@ __COLLECT__
     }
     let cur = el.matches('[role=combobox]:not(input):not(select)') ?
       (el.innerText || el.textContent || '').trim().slice(0,40) : '';
-    try { if ('value' in el) cur = (el.value || '').toString().slice(0, 40); } catch (e) {}
+    // Up to 400 characters come back: Python scrubs known passwords out of the RAW value and only then cuts
+    // it to 40 (a 40-character prefix of a long password no longer matches the password itself).
+    try { if ('value' in el) cur = (el.value || '').toString().slice(0, 400); } catch (e) {}
+    // Whatever fill_password filled stays hidden even after a "show password" toggle made it type=text.
+    if (el.hasAttribute('data-jobo-secret')) cur = '[hidden]';
     if (el.matches('input[data-uxi-widget-type=selectinput]')) {
       // Workday search prompt: what counts is the picked pills, not the
       // search text typed into the box.
@@ -1333,6 +1337,14 @@ __COLLECT__
 """.replace("__COLLECT__", _COLLECT_JS)
 
 
+def _listed_value(raw) -> str:
+    """A control's current value as the listing shows it: known passwords scrubbed out of the RAW value
+    first, then cut to 40 characters (the page script hands back up to 400)."""
+    from module4 import submission_audit
+
+    return submission_audit.scrub_passwords(str(raw or ""))[:40]
+
+
 @dataclass
 class FieldInfo:
     """One numbered, addressable control on the page."""
@@ -1703,7 +1715,7 @@ def list_fields(cdp_url: str, start: int = 1) -> ListFieldsResult:
             meta=f.get("meta") or "",
             kind=f.get("kind") or "",
             sig=f.get("sig") or "",
-            value=str(f.get("value") or ""),
+            value=_listed_value(f.get("value")),
             required=bool(f.get("required")),
             options=f.get("options") or None,
             checked=f.get("checked"),
@@ -1741,7 +1753,7 @@ FIELD_MOVED_NOTE = "the form changed and this field moved to #"
 # `NEED_FIELD: #3` can be validated against the list the agent actually saw.
 _LAST_LISTING: dict[str, list[str]] = {}
 # (kind, label) per listed control, so the driver can tell a password field
-# from the number the agent uses (agent_driver._enforce_account_password).
+# from the number the agent uses (the model no longer types account passwords: fill_password).
 _LAST_KINDS: dict[str, list[tuple[str, str]]] = {}
 # Numbers of the listed controls that take digits only.
 _LAST_NUMERIC: dict[str, set[int]] = {}

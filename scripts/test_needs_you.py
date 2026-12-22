@@ -53,6 +53,7 @@ os.environ.pop("JOBO_EMAIL_APPLY", None)
 
 from click.testing import CliRunner  # noqa: E402
 
+import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 import main as jobo_main  # noqa: E402
 from db import database  # noqa: E402
 from db.models import JobModel  # noqa: E402
@@ -96,6 +97,7 @@ Q_POSTAL = ("Northwind AI's Greenhouse form requires a Zip Code/Postal Code fiel
             "candidate facts and the hard rules forbid inventing")
 Q_ESSAY = 'Litware application requires "Describe a time you led a migration at a regulated bank", which is not in the candidate facts'
 SIGNIN_PW = "needs an account password: careers.fabrikam.example"
+SIGNIN_BW = "needs an account password: careers.fabrikam.example (Bitwarden is locked)"
 SIGNIN_OAUTH = "Contoso careers only offers Continue with Google sign-in"
 SIGNIN_ACCOUNT = "Account for Adatum already exists and the password reset email never arrived"
 SIGNIN_WALL = "No account could be created: Create Account does nothing on the Workday tenant"
@@ -203,6 +205,7 @@ def test_classification():
         ("a question with no true option", Q_NO_TRUE, needs_you.QUESTION),
         ("a postal code", Q_POSTAL, needs_you.QUESTION), ("an essay the facts cannot answer", Q_ESSAY, needs_you.QUESTION),
         ("the agent's own 'needs an account password'", SIGNIN_PW, needs_you.SIGNIN),
+        ("a password the vault could not give (Bitwarden locked)", SIGNIN_BW, needs_you.SIGNIN),
         ("sign-in only via Google", SIGNIN_OAUTH, needs_you.SIGNIN),
         ("existing account that cannot be recovered", SIGNIN_ACCOUNT, needs_you.SIGNIN),
         ("an account wall", SIGNIN_WALL, needs_you.SIGNIN), ("an undeliverable code", SIGNIN_CODE, needs_you.SIGNIN),
@@ -355,6 +358,7 @@ def test_runner_fresh():
             14: ("captcha_failed", "captcha_failed", CAPTCHA_FAILED, "captcha"),
             15: ("bot wall", "stuck", BOT_WALL, "captcha"),
             16: ("password wording", "stuck", SIGNIN_PW, "signin"),
+            18: ("Bitwarden locked", "stuck", SIGNIN_BW + " [model: m]", "signin"),
             17: ("external identity", "stuck", SIGNIN_OAUTH, "signin"),
         }
         outcomes = {}
@@ -368,12 +372,15 @@ def test_runner_fresh():
             check(f"{label}: listed as {kind}, nothing charged, should_apply kept",
                   r["status"].startswith("needs_you:") and n and n.kind == kind and r["attempts"] == 0
                   and r["should_apply"] is True and not r["applied"], str(r))
-        check("the run counts them as needs_you, not failed", result.needs_you == 7 and result.failed == 0 and result.dropped == 0,
+        n18 = needs_you.need_for_status(row(18)["status"])
+        check("the Bitwarden-locked job keeps its plain reason in the stored status",
+              n18 is not None and "Bitwarden is locked" in n18.reason and "Bitwarden" in n18.needed, str(row(18)))
+        check("the run counts them as needs_you, not failed", result.needs_you == 8 and result.failed == 0 and result.dropped == 0,
               f"needs_you={result.needs_you} failed={result.failed} dropped={result.dropped}")
         check("the breaker is told about the captcha / bot-wall verdicts (host failures) and about nothing else",
               sorted(a[1] for a in result.breaker_failures) == [14, 15], str(result.breaker_failures))
         check("the run details say NEEDS YOU with the reason",
-              sum("NEEDS YOU" in d for d in result.details) == 7 and any("Preferred pronouns" in d for d in result.details))
+              sum("NEEDS YOU" in d for d in result.details) == 8 and any("Preferred pronouns" in d for d in result.details))
         check("a listed job is not in the next queue", not ({j.id for j in query.list_jobs_to_apply(s)} & set(specs)))
 
         print("  -- a second run never gives them to an agent")
@@ -1262,13 +1269,45 @@ def test_save_answer_file():
         FACTS.chmod(0o644)
 
 
+def test_bitwarden_reasons():
+    print("\n[19] every Bitwarden reason survives the stored needs-you status")
+    from module4 import bitwarden
+
+    # status_for keeps the hint (need.why) cut at 60 characters; a longer reason lost its advice once
+    check("every Bitwarden reason is <= 55 characters (the stored hint is cut at 60)",
+          all(len(r) <= 55 for r in bitwarden.REASONS), str([r for r in bitwarden.REASONS if len(r) > 55]))
+    check("the Bitwarden reasons are not empty and distinct",
+          all(bitwarden.REASONS) and len(set(bitwarden.REASONS)) == len(bitwarden.REASONS))
+    for reason in bitwarden.REASONS:
+        detail = f"needs an account password: x.example.test ({reason}) [model: m]"
+        need = needs_you.need_for_outcome("stuck", detail)
+        check(f"{reason!r}: a stuck verdict is a sign-in need with that reason",
+              need is not None and need.kind == needs_you.SIGNIN and need.why == reason, str(need))
+        if need is None:
+            continue
+        check(f"{reason!r}: the advice is the Bitwarden one",
+              "Bitwarden" in need.needed and need.needed.startswith("Fix Bitwarden for jobo") and reason in need.needed,
+              need.needed)
+        stored = needs_you.status_for(need, detail)
+        back = needs_you.need_for_status(stored)
+        check(f"{reason!r}: the stored status gives the same reason and the Bitwarden advice back",
+              back is not None and back.kind == needs_you.SIGNIN and back.why == reason and "Bitwarden" in back.needed
+              and back.needed.startswith("Fix Bitwarden for jobo") and reason in back.reason, f"{stored!r} -> {back}")
+        check(f"{reason!r}: stored status survives a second round trip unchanged",
+              back is not None and needs_you.status_for(back, detail) == stored)
+    check("a sign-in need with no Bitwarden reason keeps the generic advice",
+          (needs_you.need_for_outcome("stuck", "needs an account password: x.example.test (made up)") or needs_you.Need("", "", "")).needed
+          .startswith("Sign in or create the account yourself"))
+
+
 def main() -> int:
     """Entrypoint. The isolated regression runner imports this module and calls main()."""
     print("the needs-you list")
     for t in (test_classification, test_queue_and_plan, test_runner_fresh, test_runner_stored, test_answers, test_cli,
               test_check, test_misc,
               test_run_wide_and_breaker, test_health, test_skip_is_final, test_triage_null_status, test_detail_and_hints, test_answer_values,
-              test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file):
+              test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file,
+              test_bitwarden_reasons):
         t()
     total = PASS + FAIL
     print(f"\n{PASS}/{total} passed, {FAIL} failed")
