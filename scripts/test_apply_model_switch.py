@@ -96,7 +96,7 @@ def test_classification_and_reset() -> None:
     print("\n[1] what is a usage limit, and when it resets")
     for kind in ("provider.quota", "provider.go-limit", "provider.free-limit"):
         report = od.RunReport(model=PRIMARY)
-        od.apply_event(report, json.loads(error_line(kind)))
+        od.apply_event(report, json.loads(error_line(kind, "refused")))  # by its type, whatever it says
         check(f"{kind} is a usage limit", report.limit_hit, report.error_type)
     for kind in ("provider.auth", "provider.unknown", "provider.rate-limit"):
         report = od.RunReport(model=PRIMARY)
