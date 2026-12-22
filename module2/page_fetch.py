@@ -3,7 +3,7 @@
 Today every row module 1 creates is a LinkedIn link, so this is the path for
 the company job boards planned as sources: one plain GET (no cookies, no
 login), then the page's schema.org JobPosting JSON-LD if it has one, otherwise
-the visible text of the page for the Ollama step.
+the visible text of the page.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ _USER_AGENT = (
     "Chrome/126.0 Safari/537.36"
 )
 MIN_BODY_CHARS = 200  # less visible text than this is a JS shell or an error page
-MAX_BODY_CHARS = 20_000  # bounds the Ollama prompt for long pages
+MAX_BODY_CHARS = 20_000  # bounds the stored text of long pages
 
 
 def is_linkedin_url(job_url: str) -> bool:

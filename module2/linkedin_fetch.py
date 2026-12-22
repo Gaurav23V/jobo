@@ -7,9 +7,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
+from bs4 import BeautifulSoup
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from module2.jsonld import StructuredJob, structured_from_html
+from module2.linkedin_guest import criteria_employment_type
 from policy import host
 
 logger = logging.getLogger(__name__)
@@ -33,7 +35,7 @@ def _suppress_node_dep0169_for_playwright() -> None:
 
 @dataclass
 class ExtractedPageText:
-    """Plain-text slices from a job posting (for the LLM) plus any JSON-LD the page embeds."""
+    """What code read from a job posting page: plain-text fields plus any JSON-LD it embeds."""
 
     title: Optional[str] = None
     company: Optional[str] = None
@@ -42,20 +44,8 @@ class ExtractedPageText:
     error: Optional[str] = None
     # Parsed schema.org JobPosting from the page HTML, when it has one (module2/jsonld.py).
     structured: Optional[StructuredJob] = None
-
-    def to_llm_blob(self) -> str:
-        if self.error:
-            return f"(extraction_error: {self.error})"
-        parts = []
-        if self.title:
-            parts.append(f"Title: {self.title}")
-        if self.company:
-            parts.append(f"Company: {self.company}")
-        if self.location:
-            parts.append(f"Location: {self.location}")
-        if self.description:
-            parts.append(f"Description:\n{self.description}")
-        return "\n".join(parts) if parts else "(empty extraction)"
+    # LinkedIn's "Employment type" job criterion, verbatim; None on pages without it.
+    employment_type: Optional[str] = None
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -212,7 +202,10 @@ def _linkedin_location_text(page: Page) -> Optional[str]:
         ],
     )
     if t:
-        return re.sub(r"\s+", " ", t).split("\n")[0].strip()
+        # The logged-in line is "Place · 3 weeks ago · 100 applicants": keep the place.
+        place = t.split("·")[0].strip()
+        if place:
+            return place
 
     try:
         cands = page.locator("p").filter(
@@ -259,21 +252,31 @@ def _missing_scrape_fields(
     return missing
 
 
-def _page_structured(page: Page) -> Optional[StructuredJob]:
-    """JSON-LD JobPosting in the rendered page HTML; None if absent or the HTML is unreadable."""
+def _page_facts(page: Page) -> tuple[Optional[StructuredJob], Optional[str]]:
+    """(JSON-LD JobPosting, employment-type criterion) from the rendered HTML.
+
+    Either is None when the page does not carry it or the HTML is unreadable.
+    """
     try:
-        return structured_from_html(page.content())
+        html = page.content()
+        return (
+            structured_from_html(html),
+            criteria_employment_type(BeautifulSoup(html, "html.parser")),
+        )
     except Exception:
-        return None
+        return None, None
 
 
-def _from_structured(sj: StructuredJob) -> ExtractedPageText:
+def _from_structured(
+    sj: StructuredJob, employment_type: Optional[str] = None
+) -> ExtractedPageText:
     return ExtractedPageText(
         title=sj.title,
         company=sj.company,
         location=sj.location,
         description=sj.description,
         structured=sj,
+        employment_type=employment_type,
     )
 
 
@@ -286,6 +289,7 @@ def _fill_from_guest(
     *,
     fetch=None,
     structured: Optional[StructuredJob] = None,
+    employment_type: Optional[str] = None,
 ) -> Optional[ExtractedPageText]:
     """Complete a partial browser scrape from LinkedIn's guest endpoint.
 
@@ -313,7 +317,11 @@ def _fill_from_guest(
         logger.info("LinkedIn guest page also missing %s url=%s", ",".join(still), job_url)
         return None
     logger.info("LinkedIn scrape completed from the guest page url=%s", job_url)
-    return ExtractedPageText(**merged, structured=structured)
+    return ExtractedPageText(
+        **merged,
+        structured=structured,
+        employment_type=employment_type or getattr(guest, "employment_type", None),
+    )
 
 
 def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPageText:
@@ -342,10 +350,10 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
 
         for attempt in range(1, _SCRAPE_COMPLETE_MAX_ATTEMPTS + 1):
             # A JobPosting embedded in the page beats the CSS scrape: exact values, no waiting.
-            sj = _page_structured(page)
+            sj, employment_type = _page_facts(page)
             if sj is not None and sj.is_complete():
                 logger.info("LinkedIn page carries complete JSON-LD url=%s", job_url)
-                return _from_structured(sj)
+                return _from_structured(sj, employment_type)
             title = _linkedin_title_text(page) or (sj.title if sj else None)
             company = _linkedin_company_text(page) or (sj.company if sj else None)
             location = _linkedin_location_text(page) or (sj.location if sj else None)
@@ -365,12 +373,19 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
                     location=location,
                     description=description,
                     structured=sj,
+                    employment_type=employment_type,
                 )
 
             miss = ",".join(missing)
             if attempt >= _SCRAPE_COMPLETE_MAX_ATTEMPTS:
                 filled = _fill_from_guest(
-                    job_url, title, company, location, description, structured=sj
+                    job_url,
+                    title,
+                    company,
+                    location,
+                    description,
+                    structured=sj,
+                    employment_type=employment_type,
                 )
                 if filled is not None:
                     return filled

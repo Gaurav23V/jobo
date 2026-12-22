@@ -33,7 +33,7 @@ was tested.
 
 **Today:** jobs come only from LinkedIn alert emails and jobfound.org. LinkedIn emails
 only some jobs, often late, with few details, so each LinkedIn page is opened and its
-details pulled out by a local model (slow, fragile, and visible to LinkedIn).
+details read off the page (slow, fragile, and visible to LinkedIn).
 
 **Change:** keep a list of companies in `personal/`. For those on Greenhouse, Lever or
 Ashby, read the free public list of open jobs each site publishes, and add new jobs as

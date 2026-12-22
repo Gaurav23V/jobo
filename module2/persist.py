@@ -31,16 +31,8 @@ def _apply_column_rule(current: Optional[str], incoming: Optional[str]) -> Optio
     return inc
 
 
-def _format_module2_last_error(
-    message: str,
-    raw_response_preview: Optional[str] = None,
-) -> str:
-    message = (message or "").strip()
-    preview = (raw_response_preview or "").strip()
-    if preview:
-        text = f"{message}\n\n---\n\n{preview}"
-    else:
-        text = message
+def _format_module2_last_error(message: str) -> str:
+    text = (message or "").strip()
     if len(text) > _MODULE2_LAST_ERROR_MAX_LEN:
         return text[: _MODULE2_LAST_ERROR_MAX_LEN] + "…"
     return text
@@ -64,7 +56,6 @@ def save_enrichment_result(
     enrichment: Optional[EnrichmentOutput],
     model_name: Optional[str] = None,
     error_message: Optional[str] = None,
-    raw_response_preview: Optional[str] = None,
 ) -> None:
     """Persist Module 2 outcome.
 
@@ -82,9 +73,7 @@ def save_enrichment_result(
 
     if enrichment is None:
         if error_message:
-            job.module2_last_error = _format_module2_last_error(
-                error_message, raw_response_preview
-            )
+            job.module2_last_error = _format_module2_last_error(error_message)
         session.add(job)
         session.commit()
         return

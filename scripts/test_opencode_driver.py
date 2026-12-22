@@ -1230,7 +1230,7 @@ def test_doctor():
         fallback_seen.append(binary)
         return problem_holder["fallback"]
 
-    probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", ollama_tags=lambda host: [], home=lambda: home,
+    probe = doctor.Probe(which=lambda n: None, crontab=lambda: "", home=lambda: home,
                          opencode_problem=opencode_problem, opencode_fallback_problem=fallback_problem)
 
     def names(*, offline=True, **env):

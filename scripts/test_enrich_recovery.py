@@ -5,8 +5,7 @@
     used to end as `incomplete_extraction` and the job never reached triage
     (1687, 1727, 1738). The guest endpoint now fills the gaps; a guest page
     that says the job is closed becomes `posting_closed`.
-  * The 3B enrichment model drops up to half of a long description, so the
-    scraped text is kept verbatim as job_metadata["description_full"].
+  * The scraped text is kept verbatim as job_metadata["description_full"].
   * `jobo enrich --job-id N --force` re-enriches one row.
 
 Offline: guest pages come from saved fixtures, the DB is a temp SQLite file,
@@ -176,7 +175,7 @@ def test_full_description():
     desc = "Line one of the posting.\nRequirement: Go and Kafka.\n" + "Detail. " * 50
     m2runner.attach_full_description(meta, desc)
     check("description_full stored verbatim", meta[m2runner.FULL_DESCRIPTION_KEY] == desc.strip())
-    check("model fields kept", meta["responsibilities"] == ["short summary"])
+    check("other fields kept", meta["responsibilities"] == ["short summary"])
     big = {}
     m2runner.attach_full_description(big, "y" * (m2runner.FULL_DESCRIPTION_MAX_CHARS + 500))
     check("long description capped and marked",

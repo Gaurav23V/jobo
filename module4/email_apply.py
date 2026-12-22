@@ -63,6 +63,8 @@ _DRAFT_ID_RE = re.compile(r"draft_id=(\S+)")
 # "Answer:" line: the body is not finished and must not go out.
 _PLACEHOLDER_RE = re.compile(r"\[[^\]\n]{1,40}\]|<[A-Za-z ]{2,30}>|^\s*Answer:\s*$", re.M)
 MAX_BODY_CHARS = 6000
+# Room for the whole stored posting (module2/runner.py caps its description at 25k).
+JOB_DETAILS_MAX_CHARS = 30_000
 COMPOSE_ATTEMPTS = 3
 # A body template's numbered questions ("1. Describe ...") and its fields
 # ("Name:", "Expected CTC (INR per annum) ...:"): each must come back filled.
@@ -151,7 +153,7 @@ def _job_text(job, mailto: Mailto, note: str) -> str:
         f"Today: {datetime.date.today().isoformat()}\n"
         f"Company: {job.company_name}\nJob title: {job.job_title}\n"
         f"Location: {job.location or ''}\nPosting: {job.job_url}\n"
-        f"Job details (JSON): {(job.metadata_json or '')[:6000]}\n"
+        f"Job details (JSON): {(job.metadata_json or '')[:JOB_DETAILS_MAX_CHARS]}\n"
         f"Why the candidate fits (triage notes): {(job.module3_fit_reasoning or '')[:1500]}\n\n"
         f"How the posting asks to apply: {note[:600]}\n"
         f"Send to: {mailto.to}\n"

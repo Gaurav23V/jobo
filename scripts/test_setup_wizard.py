@@ -10,7 +10,7 @@ account_password answer or secrets.json key is ignored, never saved or printed, 
 the doctor), and the doctor verdicts (including the Bitwarden row, through an injected probe:
 the real bw is never run).
 
-Nothing real is touched: PATH lookups, crontab, Ollama and subprocesses go
+Nothing real is touched: PATH lookups, crontab and subprocesses go
 through fakes (the regression harness refuses real ones anyway).
 
 Run: bash scripts/run_regression_tests.sh test_setup_wizard
@@ -52,7 +52,7 @@ class Fakes:
         bins = base / "bin"
         bins.mkdir()
         self.bins = {}
-        for name in ("uv", "claude", "opencode", "ollama", "crontab", "chromium", "latexmk"):
+        for name in ("uv", "claude", "opencode", "crontab", "chromium", "latexmk"):
             p = bins / name
             p.write_text("#!/bin/sh\nexit 0\n")
             self.bins[name] = str(p)
@@ -64,7 +64,6 @@ class Fakes:
         self.probe = doctor.Probe(
             which=lambda n: self.bins.get(n),
             crontab=lambda: self.crontab_text,
-            ollama_tags=lambda host: ["qwen2.5:3b", "gemma3:4b"],
             home=lambda: self.home,
             opencode_problem=lambda b: self.opencode_problem,
             vault_check=self.vault_probe,
@@ -162,8 +161,9 @@ def main() -> int:
                   st.get("answers file") == "IGNORED" and PASSWORD not in out)
             check("no 'password' step is reported any more", "password" not in st)
             env = (root / ".env").read_text()
-            check(".env from .env.example + model",
-                  "OLLAMA_MODEL=qwen2.5:3b" in env and "# Module 4" in env)
+            check(".env is a copy of .env.example", env == (REPO / ".env.example").read_text())
+            check(".env.example has no required setting: every KEY= line is commented out",
+                  not [ln for ln in env.splitlines() if ln.strip() and not ln.startswith("#")])
             check("no usage threshold is asked, written or reported",
                   "THRESHOLD" not in env and "usage limit" not in out.lower()
                   and not any("THRESHOLD" in str(k) for k in st))
@@ -270,6 +270,19 @@ def main() -> int:
             ex = {c.name: c.status for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}
             check("example dir in use -> personal config MISSING", ex["personal config"] == doctor.MISSING)
             os.environ["JOBO_PERSONAL_DIR"] = str(pdir)
+
+            print("2b. jobo runs without a .env file")
+            saved_dotenv = (root / ".env").read_bytes()
+            (root / ".env").unlink()
+            bare = doctor.run_checks(root, offline=True, probe=fakes.probe)
+            row = next(c for c in bare if c.name == ".env")
+            check("no .env: the row is OK and says it is optional",
+                  row.status == doctor.OK and "optional" in row.detail, str(row))
+            check("no .env: doctor is READY (nothing is MISSING, exit 0)",
+                  doctor.exit_code(bare) == 0 and "NOT READY" not in doctor.render(bare, offline=True),
+                  str([c.name for c in bare if c.status == doctor.MISSING]))
+            (root / ".env").write_bytes(saved_dotenv)
+            (root / ".env").chmod(0o600)
 
             print("3. re-run is idempotent")
             before = {p.name: p.read_bytes() for p in pdir.iterdir()}

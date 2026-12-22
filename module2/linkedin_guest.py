@@ -36,6 +36,7 @@ class GuestPosting:
     company: Optional[str] = None
     location: Optional[str] = None
     description: Optional[str] = None
+    employment_type: Optional[str] = None  # LinkedIn's own job criterion, verbatim
     closed: bool = False
     structured: Optional[StructuredJob] = None  # JSON-LD JobPosting, if the page has one
 
@@ -55,8 +56,20 @@ def _text(soup: BeautifulSoup, *selectors: str, sep: str = " ") -> Optional[str]
     return None
 
 
+def criteria_employment_type(soup: BeautifulSoup) -> Optional[str]:
+    """The "Employment type" entry of LinkedIn's job-criteria list, verbatim.
+
+    None when the page has no such list or entry; never read from the description.
+    """
+    for item in soup.select(".description__job-criteria-item"):
+        head = item.select_one(".description__job-criteria-subheader")
+        if head is not None and head.get_text(" ", strip=True).lower() == "employment type":
+            return _text(item, ".description__job-criteria-text")
+    return None
+
+
 def parse_guest_posting(html: str) -> GuestPosting:
-    """Pull the four fields (and the closed flag, and any JSON-LD) out of a guest fragment."""
+    """Pull the four fields (and the employment type, the closed flag and any JSON-LD) out of a guest fragment."""
     soup = BeautifulSoup(html or "", "html.parser")
     closed = bool(
         soup.select_one(".closed-job__flavor--closed")
@@ -67,6 +80,7 @@ def parse_guest_posting(html: str) -> GuestPosting:
         company=_text(soup, ".topcard__org-name-link", ".topcard__flavor"),
         location=_text(soup, ".topcard__flavor--bullet"),
         description=_text(soup, ".show-more-less-html__markup", ".description__text", sep="\n"),
+        employment_type=criteria_employment_type(soup),
         closed=closed,
         structured=structured_from_html(html),
     )

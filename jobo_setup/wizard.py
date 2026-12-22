@@ -16,7 +16,7 @@ with ``"install_cron": true`` (never on macOS, where runs are manual for now
 and ``install_cron`` is ignored). Existing files that would change are kept
 unless ``"overwrite": true``.
 
-Machine access (PATH lookups, crontab, Ollama, subprocesses, prompts) is
+Machine access (PATH lookups, crontab, subprocesses, prompts) is
 injected so scripts/test_setup_wizard.py can run the whole wizard offline.
 """
 
@@ -40,7 +40,6 @@ from policy import host, personal
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_DIR = personal.EXAMPLE_DIR
 SAVED_ANSWERS = "setup_answers.json"
-DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"  # .env.example: small model is enough
 CRON_TIMES = ("0 10", "0 22")
 # Old answers files may still carry these. Job-site passwords live only in Bitwarden now;
 # the keys are ignored (with a note) and never saved.
@@ -383,10 +382,6 @@ class Wizard:
             self.note(".env", "WROTE", "from .env.example")
         else:
             self.note(".env", "UNCHANGED", "exists")
-        model = self.ask("ollama_model", "Ollama model for enrichment",
-                         env_value(self.env_path, "OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL)
-        changed = set_env_key(self.env_path, "OLLAMA_MODEL", model)
-        self.note("OLLAMA_MODEL", "SET" if changed else "UNCHANGED", model)
 
     def step_tools(self) -> None:
         self.out("\n== Software ==")
@@ -416,20 +411,6 @@ class Wizard:
                 self.note("chromium", "FAIL", "playwright install chromium failed")
         else:
             self.note("chromium", "TODO", "sudo apt install chromium")
-
-        model = env_value(self.env_path, "OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
-        ollama_host = env_value(self.env_path, "OLLAMA_HOST") or doctor.DEFAULT_OLLAMA_HOST
-        tags = self.probe.ollama_tags(ollama_host)
-        if not which("ollama") and tags is None:
-            self.note("ollama", "TODO", doctor.ollama_install_hint(self.probe))
-        elif tags is None:
-            self.note("ollama", "TODO", f"not running at {ollama_host}: ollama serve")
-        elif doctor.model_matches(model, tags):
-            self.note("ollama", "OK", f"model {model} pulled")
-        elif self.skip_installs or not self.yes("pull_ollama_model", f"Pull Ollama model {model} now?", True):
-            self.note("ollama", "TODO", f"ollama pull {model}")
-        else:
-            self.note("ollama", "DONE" if self.sh(["ollama", "pull", model]) else "FAIL", f"ollama pull {model}")
 
         claude = which("claude")
         self.note("claude CLI", "OK" if claude else "TODO",

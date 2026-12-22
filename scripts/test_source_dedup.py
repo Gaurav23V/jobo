@@ -165,7 +165,7 @@ def test_existing_state_untouched() -> None:
     row = seed(s, job_url="https://www.linkedin.com/jobs/view/4000000501/", company_name="Wingtip Toys",
                job_title="Backend Engineer", location="Springfield", applied=True, should_apply=True,
                metadata_json=json.dumps(job_meta), module2_attempted=True, module2_enriched_at=NOW - timedelta(days=2),
-               module2_model="ollama-test", module3_fit_score=8, module3_fit_reasoning="fits",
+               module2_model="scrape", module3_fit_score=8, module3_fit_reasoning="fits",
                module3_resume_pdf_path="/tmp/r.pdf", module4_last_status="submitted",
                module4_submitted_at=NOW - timedelta(days=1), module4_attempts=1, module4_outcome="submitted")
     cols = [c.name for c in JobModel.__table__.columns if c.name not in ("last_seen_at", "metadata_json")]
@@ -259,7 +259,7 @@ def test_enrichment_keeps_sources() -> None:
                metadata_json=json.dumps({"_sources": ["linkedin", "jobfound"], "stale_job_key": 1}))
     save_enrichment_result(s, row, enrichment=EnrichmentOutput(
         company_name="Alpine Ski House", job_title="Data Engineer",
-        job_metadata={"employment_type": "Full-time"}), model_name="ollama-test")
+        job_metadata={"employment_type": "Full-time"}), model_name="scrape")
     m = meta(s, row.id)
     check("_sources survives, job keys replaced",
           m == {"employment_type": "Full-time", "_sources": ["linkedin", "jobfound"]}, str(m))

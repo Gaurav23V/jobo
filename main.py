@@ -144,7 +144,7 @@ def collect_jobfound(dry_run: bool, quiet: bool, since_hours: int, no_gap_fill: 
     help="Restrict to a single job ID (add --force to retry a failed scrape)",
 )
 def enrich(quiet: bool, dry_run: bool, force: bool, job_id: int | None = None):
-    """Enrich job rows from LinkedIn pages via Playwright + Ollama."""
+    """Enrich job rows by reading their job pages (Playwright for LinkedIn)."""
 
     if quiet:
         logging.basicConfig(level=logging.WARNING)
