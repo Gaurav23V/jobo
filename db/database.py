@@ -79,6 +79,8 @@ def _ensure_jobs_module3_columns() -> None:
         alters.append("ALTER TABLE jobs ADD COLUMN module3_resume_pdf_path TEXT")
     if "module3_cover_pdf_path" not in columns:
         alters.append("ALTER TABLE jobs ADD COLUMN module3_cover_pdf_path TEXT")
+    if "module3_model" not in columns:
+        alters.append("ALTER TABLE jobs ADD COLUMN module3_model VARCHAR")
     if not alters:
         return
     with engine.begin() as conn:
@@ -105,6 +107,8 @@ def _ensure_jobs_module4_columns() -> None:
         alters.append("ALTER TABLE jobs ADD COLUMN module4_closed_at DATETIME")
     if "module4_outcome" not in columns:
         alters.append("ALTER TABLE jobs ADD COLUMN module4_outcome VARCHAR")
+    if "module4_model" not in columns:
+        alters.append("ALTER TABLE jobs ADD COLUMN module4_model VARCHAR")
     if not alters:
         return
     with engine.begin() as conn:

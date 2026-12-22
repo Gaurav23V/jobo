@@ -375,7 +375,7 @@ class Wizard:
     # ---- steps -------------------------------------------------------------
 
     def step_env(self) -> None:
-        self.out("\n== .env and usage limits ==")
+        self.out("\n== .env ==")
         if not self.env_path.is_file():
             example = self.root / ".env.example"
             _write_private(self.env_path, example.read_text() if example.is_file() else "")
@@ -384,26 +384,8 @@ class Wizard:
             self.note(".env", "UNCHANGED", "exists")
         model = self.ask("ollama_model", "Ollama model for enrichment",
                          env_value(self.env_path, "OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL)
-        from module4 import budget_guard
-        session = self.ask("usage_limits.session",
-                           "Stop runs at this share of the 5-hour Claude session (0-1)",
-                           env_value(self.env_path, "JOBO_SESSION_THRESHOLD")
-                           or f"{budget_guard.DEFAULT_SESSION_THRESHOLD:.2f}")
-        weekly = self.ask("usage_limits.weekly",
-                          "Stop runs at this share of the weekly Claude allowance (0-1)",
-                          env_value(self.env_path, "JOBO_BUDGET_THRESHOLD")
-                          or f"{budget_guard.DEFAULT_THRESHOLD:.2f}")
-        for key, value in (("OLLAMA_MODEL", model), ("JOBO_SESSION_THRESHOLD", session),
-                           ("JOBO_BUDGET_THRESHOLD", weekly)):
-            if key != "OLLAMA_MODEL":
-                try:
-                    if not 0 < float(value) <= 1:
-                        raise ValueError
-                except ValueError:
-                    self.note(key, "FAIL", f"{value!r} is not a fraction between 0 and 1")
-                    continue
-            changed = set_env_key(self.env_path, key, value)
-            self.note(key, "SET" if changed else "UNCHANGED", value)
+        changed = set_env_key(self.env_path, "OLLAMA_MODEL", model)
+        self.note("OLLAMA_MODEL", "SET" if changed else "UNCHANGED", model)
 
     def step_tools(self) -> None:
         self.out("\n== Software ==")

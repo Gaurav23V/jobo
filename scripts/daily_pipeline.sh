@@ -3,27 +3,22 @@
 # Runs via cron at 10:00 and 22:00 IST. All state lives in data/jobs.db;
 # every stage is idempotent so reruns never duplicate work.
 #
-# Claude budget gate (the user's rule): if 50% or more of the weekly Claude
-# allowance, or 30% or more of the 5-hour session, is used, the run is
-# skipped (checked again before triage, and
-# between apply jobs). It resumes on its own once the weekly window resets.
-# To force ONE run because the user explicitly asked for it:
-#   bash scripts/daily_pipeline.sh --budget-override
-#   (or JOBO_BUDGET_OVERRIDE=1 bash scripts/daily_pipeline.sh)
-# Never put the override in cron's environment.
+# No usage gate. Nothing here looks at how much of the Claude allowance is used: a stage runs
+# on the subscription model until that model says it is out, then switches to DeepSeek
+# (OpenCode Go) and goes back once the limit's reset time has passed. Only when BOTH are out
+# does a stage stop: triage and apply exit 6, the verdict says MODELS_OUT, the jobs they did
+# not reach stay queued and uncharged for the next slot.
 #
-# Claude login gate (GHO-77): the same gates first check Claude can
+# Claude login gate (GHO-77): the gates (`jobo auth-check`) check Claude can
 # authenticate at all. If the host's login expired and can't be refreshed, the
 # run stops there (verdict FAILED_CLAUDE_AUTH, exit 2) instead of spending
 # triage on calls that all fail. The fix is `claude /login` on the host.
 
 set -u
-for arg in "$@"; do
-  case "$arg" in
-    --budget-override) export JOBO_BUDGET_OVERRIDE=1 ;;
-    *) echo "usage: $0 [--budget-override]" >&2; exit 64 ;;
-  esac
-done
+if [ "$#" -gt 0 ]; then
+  echo "usage: $0 (no arguments)" >&2
+  exit 64
+fi
 # Works on Linux (cron) and macOS. Paths are
 # derived from $HOME and this script's location, never hardcoded.
 OS=$(uname -s)
@@ -66,8 +61,8 @@ STAGE_VERDICTS=()
 VERDICT_LOG="$LOG_DIR/pipeline_verdicts.jsonl"
 write_verdict() {
   local overall="$1"
-  # The latest budget gate result (JSON object), recorded as "budget".
-  local budget="${2:-${BUDGET_JSON:-}}"
+  # The latest sign-in gate result (JSON object), recorded as "auth".
+  local auth="${2:-${AUTH_JSON:-}}"
   local stages_json="["
   local first=1
   for entry in "${STAGE_VERDICTS[@]+"${STAGE_VERDICTS[@]}"}"; do
@@ -77,16 +72,16 @@ write_verdict() {
     stages_json+="{\"stage\":\"$stage_name\",\"verdict\":\"$stage_verdict\"}"
   done
   stages_json+="]"
-  local budget_json=""
-  if [ -n "$budget" ]; then budget_json=",\"budget\":$budget"; fi
+  local auth_json=""
+  if [ -n "$auth" ]; then auth_json=",\"auth\":$auth"; fi
   VERDICT_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
   printf '{"ts":"%s","overall":"%s","stages":%s%s,"log":"%s"}\n' \
-    "$VERDICT_TS" "$overall" "$stages_json" "$budget_json" "$LOG" >> "$VERDICT_LOG"
+    "$VERDICT_TS" "$overall" "$stages_json" "$auth_json" "$LOG" >> "$VERDICT_LOG"
 }
 
 # After every run that ran a stage, a signed POST opens the post-run review
-# task (GHO-44, scripts/lib_review_webhook.sh). Not on SKIPPED_OVERLAP or
-# SKIPPED_BUDGET: no stage ran, there is nothing to review. It never changes
+# task (GHO-44, scripts/lib_review_webhook.sh). Not on SKIPPED_OVERLAP:
+# no stage ran, there is nothing to review. It never changes
 # the exit code or the verdict.
 VERDICT_TS=""
 if [ -f "$REPO/scripts/lib_review_webhook.sh" ]; then
@@ -99,7 +94,7 @@ fi
 # Overlap guard: never run two pipelines concurrently. A long apply stage
 # used to survive into the next cron slot, so 10:00/22:00 runs stacked up
 # (three instances observed 2026-08-26) and fought over one browser profile.
-# JOBO_PIPELINE_LOCK exists only so scripts/test_pipeline_budget_gate.sh can
+# JOBO_PIPELINE_LOCK exists only so scripts/test_pipeline_auth_gate.sh can
 # exercise this script without contending for the real lock.
 LOCK="${JOBO_PIPELINE_LOCK:-/tmp/jobo_pipeline.lock}"
 if command -v flock >/dev/null 2>&1; then
@@ -129,6 +124,7 @@ else
 fi
 
 STAGE_RC=0
+MODELS_OUT=0
 run_stage() {
   local name="$1"; shift
   log "=== $name starting ==="
@@ -148,6 +144,12 @@ run_stage() {
     if [ "$rc" -eq 3 ]; then
       log "!!! $name COMPLETED BUT DEGRADED - see the HEALTH lines above !!!"
       STAGE_VERDICTS+=("$name:DEGRADED")
+    elif [ "$rc" -eq 6 ]; then
+      # Both models are out of usage: not a failure, nothing was charged; the jobs the stage did
+      # not reach wait for the next slot (the stage's own log lines say who is back when).
+      log "!!! $name STOPPED: both models are out of usage - jobs left queued for the next run !!!"
+      STAGE_VERDICTS+=("$name:MODELS_OUT")
+      MODELS_OUT=1
     elif [ "$rc" -eq 77 ]; then
       log "!!! $name FAILED: Claude can't authenticate (claude_auth) - see the HEALTH lines above !!!"
       STAGE_VERDICTS+=("$name:FAILED_CLAUDE_AUTH")
@@ -159,32 +161,29 @@ run_stage() {
   fi
 }
 
-# Weekly Claude budget gate (module4/budget_guard.py via `jobo budget-gate`).
-# Returns 1 when usage is at/over the threshold and no override is set (GATE_RC
-# 75), or when Claude can't authenticate (GATE_RC 77, module3/claude_auth.py);
-# leaves the gate's JSON in BUDGET_JSON, which write_verdict records. An unreadable
-# usage read, or the gate command itself breaking, proceeds as before (apply
-# still re-checks between jobs) - but says so loudly in the log.
-BUDGET_JSON=""
+# Claude sign-in gate (`jobo auth-check`, module3/claude_auth.py). Returns 1 when Claude can't
+# authenticate (GATE_RC 77); leaves the gate's JSON in AUTH_JSON, which write_verdict records.
+# The gate command itself breaking proceeds - but says so loudly in the log.
+AUTH_JSON=""
 GATE_RC=0
-budget_gate() {
+auth_gate() {
   local stage="$1" err rc line
   err=$(mktemp)
-  BUDGET_JSON=$(uv run jobo budget-gate --stage "$stage" 2>"$err")
+  AUTH_JSON=$(uv run jobo auth-check --stage "$stage" 2>"$err")
   rc=$?
   GATE_RC=$rc
   while IFS= read -r line; do log "$line"; done < "$err"
   rm -f "$err"
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ] && [ "$rc" -ne 77 ]; then
-    log "BUDGET GATE ($stage): the gate command itself failed (exit $rc); weekly usage unknown - proceeding as before."
-    BUDGET_JSON=""
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
+    log "AUTH GATE ($stage): the gate command itself failed (exit $rc); sign-in unknown - proceeding."
+    AUTH_JSON=""
   fi
   # Only ever embed a single JSON object in the verdict line.
-  case "$BUDGET_JSON" in
+  case "$AUTH_JSON" in
     "{"*"}") ;;
-    *) BUDGET_JSON="{\"gate\":\"$stage\",\"decision\":\"GATE_ERROR\",\"exit\":$rc}" ;;
+    *) AUTH_JSON="{\"gate\":\"$stage\",\"decision\":\"GATE_ERROR\",\"exit\":$rc}" ;;
   esac
-  [ "$rc" -ne 75 ] && [ "$rc" -ne 77 ]
+  [ "$rc" -ne 77 ]
 }
 
 # Claude can't authenticate (GHO-77): stop with a claude_auth verdict. The
@@ -197,11 +196,8 @@ stop_claude_auth() {
   exit 2
 }
 
-if ! budget_gate "pipeline"; then
-  [ "$GATE_RC" -eq 77 ] && stop_claude_auth "claude_auth:FAILED"
-  log "=== run skipped: Claude budget line reached (50% weekly or 30% of the 5h session) - no stage ran ==="
-  write_verdict "SKIPPED_BUDGET"
-  exit 0
+if ! auth_gate "pipeline"; then
+  stop_claude_auth "claude_auth:FAILED"
 fi
 
 FAILED=0
@@ -264,21 +260,17 @@ if ! run_stage "enrich" enrich; then FAILED=1; fi
 # they cost no Claude. No Claude here, so it runs before the triage gate.
 if ! run_stage "prefilter" prefilter --quiet; then FAILED=1; fi
 
-# Re-check before triage: collector/enrich can take a while, and triage is the
-# first stage that spends Claude (`claude -p`). Apply re-checks between jobs.
-if ! budget_gate "triage"; then
-  [ "$GATE_RC" -eq 77 ] && stop_claude_auth "claude_auth:FAILED" "triage:SKIPPED_CLAUDE_AUTH" "apply:SKIPPED_CLAUDE_AUTH"
-  STAGE_VERDICTS+=("triage:SKIPPED_BUDGET" "apply:SKIPPED_BUDGET")
-  log "=== run stopped before triage: Claude budget line reached (50% weekly or 30% of the 5h session) ==="
-  write_verdict "STOPPED_BUDGET"
-  notify_review "STOPPED_BUDGET"
-  exit $FAILED
+# Re-check the Claude sign-in before triage: collector/enrich can take a while, and triage is
+# the first stage that spends Claude (`claude -p`).
+if ! auth_gate "triage"; then
+  stop_claude_auth "claude_auth:FAILED" "triage:SKIPPED_CLAUDE_AUTH" "apply:SKIPPED_CLAUDE_AUTH"
 fi
 
 # Stage 3: triage rows with module2_enriched_at set that lack fit scores.
 # Phase-1 skip rule makes this a no-op for already-scored jobs.
 if ! run_stage "triage" triage --quiet; then
-  FAILED=1
+  # Exit 6 (both models out of usage) is not a failure: the unscored jobs wait for the next run.
+  [ "$STAGE_RC" -ne 6 ] && FAILED=1
   # The login died after the gate: apply's agents need it too.
   [ "$STAGE_RC" -eq 77 ] && stop_claude_auth "apply:SKIPPED_CLAUDE_AUTH"
 fi
@@ -298,9 +290,15 @@ fi
 # form workers (own Chromium + LinkedIn-free profile each, CDP 9342+) apply on
 # employers' own sites. JOBO_APPLY_FORM_WORKERS=0 is the old single worker.
 FORM_WORKERS="${JOBO_APPLY_FORM_WORKERS:-3}"
-if ! run_stage "apply" apply --form-workers "$FORM_WORKERS"; then FAILED=1; fi
+if ! run_stage "apply" apply --form-workers "$FORM_WORKERS"; then
+  [ "$STAGE_RC" -ne 6 ] && FAILED=1
+fi
 
-if [ "$FAILED" -eq 0 ]; then
+if [ "$FAILED" -eq 0 ] && [ "$MODELS_OUT" -eq 1 ]; then
+  log "=== run complete, failed=0, but both models ran out of usage - jobs left queued for the next run ==="
+  write_verdict "STOPPED_MODELS_OUT"
+  notify_review "STOPPED_MODELS_OUT"
+elif [ "$FAILED" -eq 0 ]; then
   log "=== run complete, failed=0 ==="
   write_verdict "OK"
   notify_review "OK"

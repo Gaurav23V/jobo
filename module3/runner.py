@@ -34,6 +34,7 @@ from module3 import (
     resume_splice,
 )
 from module3.claude_auth import AUTH_EXIT, FIX_HINT, ClaudeAuthError
+from module3.llm import ModelsOutOfUsage
 from module3.schema import FitDecisionOutput, MaterialsOutput, ResumeSectionsOutput
 from module4 import persist as apply_persist
 from module4 import preflight
@@ -49,6 +50,9 @@ MAX_MATERIALS_ATTEMPTS = 2
 # Stop the stage after this many Claude authentication failures (GHO-77): the
 # login is gone and every further call fails the same way.
 AUTH_FAILURE_LIMIT = 3
+
+# `jobo triage` exit status when both models are out of usage and the stage stopped early.
+MODELS_OUT_EXIT = 6
 
 
 @dataclass
@@ -67,6 +71,13 @@ class Module3Result:
     auth_failures: int = 0
     auth_skipped: int = 0
     auth_error: str = ""
+    # Both the Sonnet subscription and the fallback model are out of usage: the stage stopped
+    # early, `models_out` says who is blocked until when, `limit_skipped` jobs stay unscored
+    # (or without materials) for the next run.
+    limit_skipped: int = 0
+    models_out: str = ""
+    # Jobs scored this run per model ("claude/sonnet", "opencode-go/deepseek-v4.1-flash").
+    model_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def succeeded(self) -> int:
@@ -75,8 +86,8 @@ class Module3Result:
 
 @dataclass
 class TriageHealth:
-    label: str  # OK, FAILED, FAILED (claude_auth)
-    exit_code: int  # 0, 4, claude_auth.AUTH_EXIT
+    label: str  # OK, FAILED, FAILED (claude_auth), STOPPED (models out of usage)
+    exit_code: int  # 0, 4, claude_auth.AUTH_EXIT, MODELS_OUT_EXIT
     reasons: list[str] = field(default_factory=list)
 
 
@@ -88,6 +99,11 @@ def triage_health(result: Module3Result) -> TriageHealth:
             f"Claude can't authenticate: {result.auth_error[:300]}",
             f"stopped after {result.auth_failures} auth failure(s); {result.auth_skipped} job(s) "
             f"left for the next run; {FIX_HINT}",
+        ])
+    if result.models_out:
+        return TriageHealth("STOPPED (models out of usage)", MODELS_OUT_EXIT, [
+            result.models_out[:300],
+            f"{result.limit_skipped} job(s) left unscored for the next run",
         ])
     if result.failed and not result.succeeded:
         return TriageHealth("FAILED", 4, [
@@ -332,6 +348,8 @@ def _compile_verified_resume(
             # An empty field means "use the base block", which is always valid.
             skills = fix.skills_section or ""
             projects = fix.projects_section or ""
+        except ModelsOutOfUsage:
+            raise  # not a broken resume: the job keeps its score and gets materials next run
         except Exception as e:
             logger.warning("job_id=%s: retry materials call failed: %s", job_id, e)
             break
@@ -449,13 +467,13 @@ def run_module3(
             # Worker threads only touch the LLM; all DB access stays in the
             # main thread (SQLite session is not thread-safe).
             jid, company, url, bundle = task
-            fit = llm.generate_structured(
+            fit, fit_model = llm.structured_call(
                 system_instruction=fit_system,
                 user_text=prompts.fit_user_prompt(job_bundle=bundle),
                 response_model=FitDecisionOutput,
                 model=llm.fit_model(),
             )
-            return jid, company, url, fit
+            return jid, company, url, fit, fit_model
 
         done = 0
         with ThreadPoolExecutor(max_workers=_workers()) as ex:
@@ -467,26 +485,47 @@ def run_module3(
             futures = {}
             submitted = 0
             warm_auth_failures = 0
+            warm_models_out = False
             while submitted < len(tasks):
                 warm = ex.submit(do_fit, tasks[submitted])
                 futures[warm] = tasks[submitted][0]
                 submitted += 1
                 wait([warm])
+                if isinstance(warm.exception(), ModelsOutOfUsage):
+                    warm_models_out = True  # both models are out: nothing else is started
+                    break
                 if not isinstance(warm.exception(), ClaudeAuthError):
                     break
                 warm_auth_failures += 1
                 if warm_auth_failures >= AUTH_FAILURE_LIMIT:
                     break
-            if warm_auth_failures < AUTH_FAILURE_LIMIT:
+            if warm_models_out:
+                result.limit_skipped += len(tasks) - submitted
+            elif warm_auth_failures < AUTH_FAILURE_LIMIT:
                 futures.update({ex.submit(do_fit, task): task[0] for task in tasks[submitted:]})
                 submitted = len(tasks)
-            result.auth_skipped += len(tasks) - submitted
+            if not warm_models_out:
+                result.auth_skipped += len(tasks) - submitted
             for fut in as_completed(futures):
                 jid = futures[fut]
                 try:
-                    _jid, company, url, fit = fut.result()
+                    _jid, company, url, fit, fit_model = fut.result()
                 except CancelledError:
-                    result.auth_skipped += 1
+                    if result.models_out:
+                        result.limit_skipped += 1
+                    else:
+                        result.auth_skipped += 1
+                    continue
+                except ModelsOutOfUsage as e:
+                    # Both models are out of usage: stop the stage. Calls already running
+                    # finish, queued ones never start, every job without a score stays
+                    # unscored for the next run.
+                    session.rollback()
+                    result.limit_skipped += 1
+                    if not result.models_out:
+                        result.models_out = e.reason
+                        for other in futures:
+                            other.cancel()
                     continue
                 except Exception as e:
                     if isinstance(e, ClaudeAuthError):
@@ -524,6 +563,7 @@ def run_module3(
                         highlighted_projects_json=hl_json,
                         should_apply=should_apply,
                         dry_run=dry_run,
+                        model=fit_model,
                     )
                 except Exception as e:
                     session.rollback()
@@ -534,6 +574,8 @@ def run_module3(
                 if should_apply:
                     apply_jobs.append(job.id)
                 done += 1
+                key = fit_model or "unrecorded"
+                result.model_counts[key] = result.model_counts.get(key, 0) + 1
                 if done % 20 == 0:
                     logger.info("Phase 1 progress: %s/%s", done, len(to_fit))
 
@@ -546,6 +588,12 @@ def run_module3(
         )
         result.auth_skipped += len(set(apply_jobs))
         apply_jobs = []
+    if result.models_out and apply_jobs:
+        logger.warning(
+            "Both models are out of usage; skipping materials for %s job(s).", len(set(apply_jobs))
+        )
+        result.limit_skipped += len(set(apply_jobs))
+        apply_jobs = []
     seen = set()
     for jid in apply_jobs:
         if jid in seen:
@@ -553,6 +601,9 @@ def run_module3(
         seen.add(jid)
         if result.auth_error:
             result.auth_skipped += 1
+            continue
+        if result.models_out:
+            result.limit_skipped += 1
             continue
 
         fresh = session.get(JobModel, jid)
@@ -592,7 +643,7 @@ def run_module3(
         )
 
         try:
-            mats = llm.generate_structured(
+            mats, mats_model = llm.structured_call(
                 system_instruction=materials_system,
                 user_text=prompts.materials_user_prompt(
                     job_bundle=bundle,
@@ -600,6 +651,11 @@ def run_module3(
                 ),
                 response_model=MaterialsOutput,
             )
+        except ModelsOutOfUsage as e:
+            # Stop the stage: this job keeps its fit score and gets its materials next run.
+            result.models_out = e.reason
+            result.limit_skipped += 1
+            continue
         except ClaudeAuthError as e:
             result.failed += 1
             result.auth_failures += 1
@@ -615,6 +671,11 @@ def run_module3(
             logger.exception("Materials failed for job_id=%s", jid)
             continue
 
+        # module3_model stays the model that wrote the fit score; the materials model is logged.
+        logger.info(
+            "job_id=%s: materials written by %s (fit score by %s).", jid, mats_model or "unrecorded",
+            fresh.module3_model or "unrecorded",
+        )
         art_dir = constants.artifacts_dir() / str(jid)
         skills = (mats.skills_section or "").strip()
         projects = (mats.projects_section or "").strip()
@@ -643,6 +704,10 @@ def run_module3(
             cover_text = (mats.cover_letter or "").replace("—", ", ").replace("–", "-")
             pdf.cover_to_pdf(cover_text, cover_pdf)
             cover_path_str = str(cover_pdf.resolve())
+        except ModelsOutOfUsage as e:
+            result.models_out = e.reason
+            result.limit_skipped += 1
+            continue
         except Exception as e:
             result.failed += 1
             result.errors.append(f"job_id={jid} url={fresh.job_url}: pdf: {e}")
@@ -680,6 +745,17 @@ def run_module3(
         logger.error(
             "Claude can't authenticate (claude_auth): stopped after %s auth failure(s), "
             "%s job(s) left for the next run.", result.auth_failures, result.auth_skipped,
+        )
+
+    if result.models_out:
+        logger.error(
+            "Triage stopped early: %s; %s job(s) left unscored for the next run.",
+            result.models_out, result.limit_skipped,
+        )
+    if result.model_counts:
+        logger.info(
+            "Module 3 jobs scored per model: %s",
+            ", ".join(f"{m}={n}" for m, n in sorted(result.model_counts.items())),
         )
 
     if llm.backend() == "claude":

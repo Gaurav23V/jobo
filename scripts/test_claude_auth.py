@@ -74,7 +74,7 @@ def write_creds(home: Path, *, expires_in_h: float | None, refresh: bool = True)
     if refresh:
         oauth["refreshToken"] = "fake-refresh"
         oauth["refreshTokenExpiresAt"] = int((time.time() - 3600) * 1000)
-    path = budget_guard.credentials_path(home)
+    path = claude_auth.credentials_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"claudeAiOauth": oauth}))
 

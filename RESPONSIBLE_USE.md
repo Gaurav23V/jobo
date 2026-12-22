@@ -25,9 +25,8 @@ clicked "Submit" on each of those jobs yourself.
   a bot check jobo can't legitimately get past, the job is skipped and recorded.
   Don't add code to get around them.
 - **Keep the rate limits.** jobo waits after each submission, applies to each
-  job at most a few times, stops on sites that keep failing, and stops when your
-  Claude usage limits are reached. Don't remove these limits or run several
-  instances at once to go faster.
+  job at most a few times and stops on sites that keep failing. Don't remove
+  these limits or run several instances at once to go faster.
 - **Watch it.** Check the run logs in `data/logs/` and `jobo funnel` after the
   first runs, and from time to time after that. Sites change and models make
   mistakes; a wrong answer goes to a real employer.

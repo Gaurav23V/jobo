@@ -30,22 +30,22 @@ How a job runs
     `bitwarden_blocker` in the tool server's state turns the outcome into the
     needs-an-account-password park (see outcome_from_report).
 
-Models
+Models (no usage thresholds anywhere: a model is used until it says it is out)
   JOBO_APPLY_MODEL           default claude-agent/sonnet (the Claude subscription)
   JOBO_APPLY_FALLBACK_MODEL  default opencode-go/deepseek-v4.1-flash
-  A `provider.quota` error is the model account being out of usage, not the job's
-  fault: the job is not charged. It writes data/claude_blocked_until (per model; later
-  jobs skip a blocked model while it lasts) and the job is re-run on the fallback ONLY
-  if the primary model did nothing that could have sent the application: no click,
-  no key press, no slider or upload, no key or mouse press sent by set_field's widget
-  driver (the tool server counts these in its `actions`). Typing alone does
-  not count. A job that did act is never replayed; it is parked as
-  `may_have_been_sent:` (module4/sent_park.py) for a human to check, uncharged. A quota
-  error on the fallback too ends with the "hit your usage limit" wording
-  runner._is_usage_limit reads, so the existing stop path ends the stage (the job is
-  parked first if the fallback had acted). `provider.rate-limit` makes opencode retry
-  forever; the deadline ends it as an infrastructure failure ("agent produced no
-  verdict"), also not charged.
+  A usage limit (error type provider.quota, provider.go-limit or provider.free-limit) is the
+  model account being out, not the job's fault: the job is not charged. The model is blocked
+  until the reset time the error names, else for JOBO_MODEL_BLOCK_SEC
+  (policy/model_limits.py, shared with triage); later jobs start on the other model and come
+  back to the primary by themselves once the block passed. The job that hit the limit is
+  re-run at once on the other model (either direction), with a fresh budget, ONLY if the run
+  that was cut off did nothing that could have sent the application: no click, no key press,
+  no slider or upload, no key or mouse press sent by set_field's widget driver (the tool
+  server counts these in its `actions`). Typing alone does not count. A job that did act is
+  never replayed; it is parked as `may_have_been_sent:` (module4/sent_park.py) for a human to
+  check, uncharged. When both models are blocked the runner stops starting jobs and leaves
+  them queued. `provider.rate-limit` is not a usage limit: opencode retries it forever; the
+  deadline ends it as an infrastructure failure ("agent produced no verdict"), also not charged.
 """
 
 from __future__ import annotations
@@ -64,28 +64,27 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 from module4 import agent_driver, bitwarden, captcha_walls, submission_audit
+from policy import model_limits
+from policy.model_limits import (  # noqa: F401 - the shared model settings and block file
+    BLOCKED_FILE, DEFAULT_BLOCK_SEC, DEFAULT_FALLBACK_MODEL, DEFAULT_MODEL, MAX_BLOCK_SEC,
+    QUOTA_ERROR, RATE_LIMIT_ERROR, block_model, block_seconds, blocked_until, choose_model,
+    fallback_model, primary_model, state_dir,
+)
 
 logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[1]
 TOOL_SERVER = REPO / "module4" / "tool_server.py"
-DEFAULT_MODEL = "claude-agent/sonnet"
-DEFAULT_FALLBACK_MODEL = "opencode-go/deepseek-v4.1-flash"
 MCP_TIMEOUT_MS = 600_000
-BLOCKED_FILE = "claude_blocked_until"
-DEFAULT_BLOCK_SEC = 3600
-MAX_BLOCK_SEC = 7 * 24 * 3600  # a typo like 1e12 must not overflow datetime
 # After the verdict file appears the process should exit on its own; this much
 # longer, then the group is killed so no run lingers on a final chat message.
 FINISH_GRACE_SEC = 20
 SERVER_TERM_GRACE_SEC = 2
 KILL_GRACE_SEC = 3
-QUOTA_ERROR = "provider.quota"
-RATE_LIMIT_ERROR = "provider.rate-limit"
 
 
 HERMES_LAST_COMMIT = "df19a5c"
@@ -121,14 +120,6 @@ def runner_setting_error() -> str | None:
     if raw and raw.lower() != "opencode":
         return f"JOBO_APPLY_RUNNER={raw!r} is not supported. {RUNNER_REMOVED_NOTE}."
     return None
-
-
-def primary_model() -> str:
-    return os.environ.get("JOBO_APPLY_MODEL", "").strip() or DEFAULT_MODEL
-
-
-def fallback_model() -> str:
-    return os.environ.get("JOBO_APPLY_FALLBACK_MODEL", "").strip() or DEFAULT_FALLBACK_MODEL
 
 
 def opencode_binary() -> str | None:
@@ -219,14 +210,12 @@ def preflight_problem() -> str | None:
     fallback = fallback_model()
     if fallback != primary_model():
         extra = auth_problem(binary, fallback) or model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
+        if extra and blocked_until(primary_model()):  # nothing left to run a job on
+            return (f"{primary_model()} is out of usage until {blocked_until(primary_model()).astimezone():%H:%M} "
+                    f"and the fallback cannot be used: {extra}")
         if extra:  # the fallback is optional: say so, do not stop
             logger.warning("Fallback model %s is not usable: %s", fallback, extra)
     return None
-
-
-def state_dir() -> Path:
-    raw = os.environ.get("JOBO_OPENCODE_STATE_DIR", "").strip()
-    return Path(raw) if raw else REPO / "data"
 
 
 def event_log_dir() -> Path:
@@ -234,86 +223,18 @@ def event_log_dir() -> Path:
     return Path(raw) if raw else REPO / "data" / "logs" / "opencode"
 
 
-# --- the "blocked until" file (data/claude_blocked_until, keyed by model) ------------------
+# --- switching models on a usage limit ---------------------------------------------
 
 
-def _read_blocked() -> dict:
-    try:
-        data = json.loads((state_dir() / BLOCKED_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    models = data.get("models") if isinstance(data, dict) else None
-    return models if isinstance(models, dict) else {}
+def model_to_switch_to(*, model: str, limit_hit: bool, actions: int) -> str | None:
+    """After a usage limit: the model to run the same job on again now, or None.
 
-
-def blocked_until(model: str | None = None, now: datetime | None = None) -> datetime | None:
-    """When `model` (default: the primary) may be tried again, or None when it is not blocked."""
-    entry = _read_blocked().get(model or primary_model())
-    try:
-        until = datetime.fromisoformat(str((entry or {})["until"]))
-    except (KeyError, ValueError, TypeError):
+    Only when the tool server counted no action at all (clicks, key presses, slider,
+    upload, keys sent by set_field: anything that could have sent the application), and
+    only to a model that is not itself blocked."""
+    if not limit_hit or actions:
         return None
-    if until.tzinfo is None:
-        until = until.replace(tzinfo=timezone.utc)
-    return until if until > (now or datetime.now(timezone.utc)) else None
-
-
-def block_seconds() -> int:
-    """JOBO_MODEL_BLOCK_SEC, or the default (logged) when it is not a positive number.
-    A typo in a setting must never crash the job that just hit a quota error."""
-    raw = os.environ.get("JOBO_MODEL_BLOCK_SEC", "").strip()
-    if not raw:
-        return DEFAULT_BLOCK_SEC
-    try:
-        value = int(float(raw))
-        if value <= 0:
-            raise ValueError(raw)
-        if value > MAX_BLOCK_SEC:
-            logger.warning("JOBO_MODEL_BLOCK_SEC=%r is more than a week; using %d.", raw, MAX_BLOCK_SEC)
-            return MAX_BLOCK_SEC
-        return value
-    except (ValueError, OverflowError):
-        logger.warning("JOBO_MODEL_BLOCK_SEC=%r is not a positive number of seconds; using %d.", raw, DEFAULT_BLOCK_SEC)
-        return DEFAULT_BLOCK_SEC
-
-
-def block_model(model: str, reason: str, *, seconds: int | None = None) -> datetime:
-    sec = seconds if seconds is not None else block_seconds()
-    until = datetime.now(timezone.utc) + timedelta(seconds=min(max(60, sec), MAX_BLOCK_SEC))
-    models = {m: e for m, e in _read_blocked().items() if blocked_until(m)}
-    models[model] = {"until": until.isoformat(), "reason": reason[:300],
-                     "written_at": datetime.now(timezone.utc).isoformat()}
-    try:
-        path = state_dir() / BLOCKED_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"models": models}), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as e:
-        logger.warning("Could not write %s: %s", BLOCKED_FILE, e)
-    return until
-
-
-def choose_model(now: datetime | None = None) -> str:
-    """The model the next job starts on: the primary one, unless it is blocked. When both
-    are blocked, whichever comes back first (the job then stops the stage cheaply)."""
-    primary, fallback = primary_model(), fallback_model()
-    p_until = blocked_until(primary, now)
-    if primary == fallback or not p_until:
-        return primary
-    f_until = blocked_until(fallback, now)
-    return primary if f_until and f_until > p_until else fallback
-
-
-def should_rerun_on_fallback(*, model: str, quota_hit: bool, actions: int,
-                             time_left: float, steps_left: int) -> bool:
-    """After a quota error: run the same job again on the fallback model?
-
-    Only from the primary model, only when the tool server counted no action at all
-    (clicks, key presses, slider, upload, keys sent by set_field: anything that could
-    have sent the application), and only with budget left."""
-    return (quota_hit and model == primary_model() and model != fallback_model()
-            and actions == 0 and time_left > 30 and steps_left > 0)
+    return model_limits.other_model(model)
 
 
 # --- the per-job opencode config --------------------------------------------------
@@ -604,6 +525,8 @@ class RunReport:
     last_text: str = ""
     error_type: str = ""
     error_message: str = ""
+    limit_reason: str = ""  # the provider's words when the run ended on a usage limit
+    limit_until: datetime | None = None  # ... and when the limit resets, if it said
     rate_limit_retries: int = 0
     ended: str = ""  # finished | eof | deadline | step_budget
     result: dict | None = None
@@ -612,8 +535,8 @@ class RunReport:
     stderr_tail: str = ""
 
     @property
-    def quota_hit(self) -> bool:
-        return self.error_type == QUOTA_ERROR
+    def limit_hit(self) -> bool:
+        return bool(self.limit_reason)
 
     @property
     def actions(self) -> int:
@@ -644,11 +567,41 @@ def apply_event(report: RunReport, event: dict) -> None:
         err = event.get("error") or {}
         report.error_type = str(err.get("type") or "error")
         report.error_message = str(err.get("message") or "")[:300]
+        if model_limits.is_limit_error(report.error_type) \
+                or model_limits.find_subscription_limit(report.error_message):
+            _note_limit(report, err, report.error_message or report.error_type)
     elif kind == "retry":
         err = event.get("error") or {}
-        if err.get("type") == RATE_LIMIT_ERROR:
+        message = str(err.get("message") or "")[:300]
+        if model_limits.is_limit_error(err.get("type")) or model_limits.is_limit_notice(message):
+            report.error_type = str(err.get("type") or "error")
+            report.error_message = message
+            _note_limit(report, err, message or report.error_type)
+        elif err.get("type") == RATE_LIMIT_ERROR:
             report.rate_limit_retries += 1
-            report.error_message = str(err.get("message") or "")[:300]
+            report.error_message = message
+
+
+def _note_limit(report: RunReport, error: dict, reason: str) -> None:
+    report.limit_reason = submission_audit.safe_text(reason)[:300]
+    report.limit_until = model_limits.reset_from_error(error)
+
+
+def _note_silent_limit(report: RunReport) -> None:
+    """A run that ended with no verdict and no `error` event may still be a limit: the
+    provider's notice as the whole answer (subscription models) or on stderr with no step run.
+    Without this the model is not blocked and every later job starts on it again."""
+    if report.result or report.error_type or report.ended != "eof":
+        return
+    notice = ""
+    if report.model.startswith("claude-agent/") and model_limits.is_limit_notice(report.last_text):
+        notice = report.last_text
+    elif not report.steps and not report.tool_calls:
+        lines = [l for l in report.stderr_tail.splitlines() if model_limits.is_limit_notice(l)]
+        notice = lines[-1] if lines else ""
+    if notice:
+        report.limit_reason = submission_audit.safe_text(" ".join(notice.split()))[:300]
+        report.limit_until = model_limits.parse_reset_text(notice)
 
 
 def attempt_timeout(*, is_retry: bool, budget_boost: bool) -> int:
@@ -758,8 +711,8 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                             and finish_seen_at is None and not result_path.exists():
                         report.ended = "step_budget"
                         break
-                    if event.get("type") == "error" and report.quota_hit:
-                        # opencode exits at once on a quota error; do not wait for it.
+                    if report.limit_hit and event.get("type") in ("error", "retry"):
+                        # opencode exits at once on a usage limit; do not wait for it.
                         report.ended = "eof"
                         break
     finally:
@@ -769,7 +722,8 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
             stop_path.write_text("stop", encoding="utf-8")
         except OSError:
             pass
-        if report.ended in ("deadline", "step_budget", "finished") or finish_seen_at is not None:
+        if report.ended in ("deadline", "step_budget", "finished") or finish_seen_at is not None \
+                or report.limit_hit:
             proc.kill_group()
         proc.close()
         pid = (_read_json(state_path) or {}).get("pid")
@@ -785,6 +739,7 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
         report.stderr_tail = (work_dir / f"{tag}.stderr").read_text(errors="replace")[-300:].strip()
     except OSError:
         pass
+    _note_silent_limit(report)
     return report
 
 
@@ -796,10 +751,10 @@ def _action_summary(state: dict) -> str:
     return ", ".join(f"{k.replace('_', ' ')} x{v}" for k, v in sorted(acts.items()) if v > 0) or "acted"
 
 
-def _model_note(report: RunReport, quota_from: str = "") -> str:
+def _model_note(report: RunReport, switched_from: str = "") -> str:
     note = f" [model: {report.model}"
-    if quota_from:
-        note += f"; {quota_from} was out of quota, so this job ran on the fallback"
+    if switched_from:
+        note += f"; {switched_from} was out of usage, so this job ran on the other model"
     return note + "]"
 
 
@@ -849,9 +804,9 @@ def _bitwarden_blocker(state: dict | None) -> tuple[str, str] | None:
 
 
 def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int,
-                        quota_from: str = "") -> agent_driver.ApplyOutcome:
+                        switched_from: str = "") -> agent_driver.ApplyOutcome:
     """Turn a finished run into the ApplyOutcome the runner expects."""
-    note = _model_note(report, quota_from)
+    note = _model_note(report, switched_from)
     if report.result:
         outcome = agent_driver.parse_verdict(verdict_text(report.result, report.state))
         outcome.detail += note
@@ -863,10 +818,10 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
                      f"({report.rate_limit_retries} retries) until the time budget ended" + note)
     elif report.ended == "deadline":
         outcome = agent_driver.ApplyOutcome("stuck", f"agent timed out after {timeout_sec}s (no verdict printed)" + note)
-    elif report.quota_hit:
+    elif report.limit_hit:
         outcome = agent_driver.ApplyOutcome(
-            "stuck", "agent produced no verdict; the model provider says the account is out of quota "
-                     f"(hit your usage limit) on {report.model}: {report.error_message}" + note)
+            "stuck", "agent produced no verdict; the model provider says the account is out of usage "
+                     f"(hit your usage limit) on {report.model}: {report.limit_reason}" + note)
     elif report.error_type:
         outcome = agent_driver.ApplyOutcome(
             "stuck", f"agent produced no verdict; model provider error {report.error_type}: "
@@ -885,7 +840,9 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
     # status is a verdict about the page that the blocker does not contradict (submitted,
     # closed, already_applied, blocked_employer, captcha_*, paused_site, email_apply, ...), so
     # it stands: overriding it would re-queue or mis-park a job whose outcome is already known.
-    if blocker and outcome.status == "stuck":
+    # A run cut off by a usage limit stays "the limit": it is uncharged and the job is retried
+    # (or parked); a password attempt inside it says nothing final about the job.
+    if blocker and outcome.status == "stuck" and not (report.limit_hit and not report.result):
         # Bitwarden could not supply a password: this job needs the user (needs_you lists
         # "needs an account password" as a sign-in need).
         outcome.detail = f"needs an account password: {blocker[0]} ({blocker[1]})" + note
@@ -950,54 +907,53 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
     timeout_sec = attempt_timeout(is_retry=is_retry, budget_boost=budget_boost)
     base_budget = agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost)
     lift = long_form_lift(is_retry=is_retry, budget_boost=budget_boost, timeout_sec=timeout_sec)
-    deadline = time.monotonic() + timeout_sec
-    model, quota_from = choose_model(), ""
+    model, switched_from = choose_model(), ""
     if model != primary_model():
-        quota_from = primary_model()
-        logger.info("[%s] %s is blocked until %s; this job runs on %s.", job_id, quota_from,
+        switched_from = primary_model()
+        logger.info("[%s] %s is out of usage until %s; this job runs on %s.", job_id, switched_from,
                     blocked_until(), model)
-    steps_used = 0
     clean_stale_private_dirs()
     work_root = Path(tempfile.mkdtemp(prefix=f"{WORK_DIR_PREFIX}{int(job_id)}-"))
     try:
         for attempt in (1, 2):
             logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, attempt, model,
-                        base_budget - steps_used, timeout_sec)
+                        base_budget, timeout_sec)
             report = run_once(
                 model=model, prompt=prompt, cdp_url=cdp_url, job_id=job_id, resume_path=resume_path,
                 cover_path=cover_path, guard_file=guard_file, source_url=source_url, company=company,
-                work_dir=work_root, step_limit=max(1, base_budget - steps_used), deadline=deadline,
+                work_dir=work_root, step_limit=base_budget, deadline=time.monotonic() + timeout_sec,
                 tag=f"run{attempt}", long_form_lift=lift)
-            steps_used += report.steps
             logger.info("[%s] OpenCode run %d ended: %s (%d steps, %d tool calls, error=%s).", job_id,
                         attempt, report.ended or "?", report.steps, report.tool_calls, report.error_type or "-")
             _absorb_resume_evidence(report.state)
-            if report.result or not report.quota_hit:
+            if not report.limit_hit:
                 break
-            # Out of quota. Never the job's fault.
-            until = block_model(model, report.error_message)
-            logger.warning("[%s] %s is out of quota; blocked until %s.", job_id, model, until.isoformat())
-            if should_rerun_on_fallback(model=model, quota_hit=True, actions=report.actions,
-                                        time_left=deadline - time.monotonic(),
-                                        steps_left=base_budget - steps_used):
-                quota_from, model = model, fallback_model()
+            # Out of usage. Never the job's fault.
+            until = model_limits.record_limit(model, report.limit_reason, stage="apply",
+                                              until=report.limit_until)
+            logger.warning("[%s] %s is out of usage; not used again until %s.", job_id, model,
+                           until.astimezone().strftime("%a %H:%M"))
+            if report.result:
+                break
+            other = model_to_switch_to(model=model, limit_hit=True, actions=report.actions)
+            if attempt == 1 and other:
+                switched_from, model = model, other
+                logger.warning("[%s] Nothing was done on the page yet; running the job again on %s.",
+                               job_id, model)
                 continue
-            if report.actions and model == primary_model() and model != fallback_model():
-                outcome = agent_driver.ApplyOutcome(
-                    "stuck", "agent produced no verdict; model provider quota reached on "
-                             f"{model} after the agent had acted on the page ({_action_summary(report.state)}), "
-                             "so the job was not re-run on the fallback model (it may already have been "
-                             "sent)" + _model_note(report))
-                outcome.model = model
-                outcome.may_have_been_sent = True
-                return outcome
             break
         outcome = outcome_from_report(report, base_budget=base_budget, timeout_sec=timeout_sec,
-                                      quota_from=quota_from if report.model != quota_from else "")
-        if report.quota_hit and not report.result and report.actions:
-            # The model that ran out had already acted on the page (the fallback after a
-            # clean primary, or a run that started on the fallback): a human decides.
-            outcome.may_have_been_sent = True
+                                      switched_from=switched_from if report.model != switched_from else "")
+        if report.limit_hit and not report.result:
+            outcome.usage_limit = True
+            if report.actions:
+                # The model ran out after the agent had acted on the page: a human decides.
+                outcome.may_have_been_sent = True
+                outcome.detail = submission_audit.safe_text(
+                    f"agent produced no verdict; model usage limit reached on {report.model} after the "
+                    f"agent had acted on the page ({_action_summary(report.state)}), so the job was not "
+                    "re-run on another model (it may already have been sent)"
+                    + _model_note(report, switched_from if report.model != switched_from else ""))
         if outcome.status != "submitted":
             agent_driver._dump_debug_transcript(job_id, json.dumps(
                 {"detail": outcome.detail, "events": report.events_path, "stderr": report.stderr_tail,

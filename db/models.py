@@ -89,7 +89,13 @@ class JobModel(Base):
     module3_highlighted_projects = Column(Text, nullable=True)
     module3_resume_pdf_path = Column(Text, nullable=True)
     module3_cover_pdf_path = Column(Text, nullable=True)
+    # The model that scored the job's fit (the subscription model, or the fallback
+    # when the subscription was out of usage); written with module3_fit_score.
+    module3_model = Column(String, nullable=True)
     module4_last_status = Column(String, nullable=True)
+    # The model that ran the job's last apply attempt (opencode model id); written when the
+    # outcome is stored. NULL for jobs applied before the column existed or never run by an agent.
+    module4_model = Column(String, nullable=True)
     module4_submitted_at = Column(DateTime, nullable=True)
     module4_attempts = Column(Integer, nullable=False, default=0)
     # Terminal-but-not-applied: the listing is dead (closed / no longer

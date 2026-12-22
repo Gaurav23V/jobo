@@ -16,8 +16,7 @@ from db.database import get_session, init_db
 from module1.runner import run as run_collector
 from module2.runner import run_enrich
 from module3 import claude_auth
-from module3.runner import run_module3, triage_health
-from module4 import budget_guard
+from module3.runner import MODELS_OUT_EXIT, run_module3, triage_health
 from module4.funnel import compute_funnel, run_window_from_log
 from module4.runner import health_verdict, run_module4
 from sources import jobfound
@@ -278,6 +277,11 @@ def triage(
                 f"  Claude auth failures: {result.auth_failures}; left for the next run: "
                 f"{result.auth_skipped}"
             )
+        if result.model_counts:
+            click.echo("  Scored by: " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items())))
+        if result.models_out:
+            click.echo(f"  MODELS OUT OF USAGE: {result.models_out}; {result.limit_skipped} job(s) left unscored "
+                       "for the next run")
         if result.llm_usage:
             click.echo(f"  LLM usage: {result.llm_usage}")
         if result.errors:
@@ -461,16 +465,17 @@ def apply(
                 f"  Blocked employers:  {result.blocked} "
                 "(hard blocklist; never attempted, no attempt consumed)"
             )
-        if result.budget_exhausted:
+        if result.model_counts:
             click.echo(
-                f"  BUDGET STOP:        weekly utilization {result.budget_utilization:.0%} "
-                "reached the stop threshold; stage ended cleanly, marker written "
-                f"to {budget_guard.RESUME_MARKER_PATH}"
+                "  Models:             " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items()))
+                + " (job runs per model; a limit hit switches to the other model, module4/opencode_driver.py)"
             )
-        if result.session_pauses or result.session_limit_stop:
+        for note in result.limit_notes[:10]:
+            click.echo(f"  Model limit:        {note}")
+        if result.models_out:
             click.echo(
-                f"  5h SESSION LIMIT:   {result.session_pauses} pause(s) until the window reset"
-                + (f"; stopped: {result.session_limit_stop}" if result.session_limit_stop else "")
+                f"  MODELS OUT OF USAGE: {result.models_out}; the stage stopped, "
+                "the jobs it did not reach stay queued, nothing was charged"
             )
         if result.details:
             click.echo("  Details:")
@@ -495,6 +500,10 @@ def apply(
             # Non-zero so the pipeline's own summary line stops lying. 3 is
             # DEGRADED there; anything else reads as FAILED (the apply agent could not run).
             raise SystemExit(4 if verdict.label == "FAILED" else 3)
+        if result.models_out:
+            # Healthy so far, but the stage stopped because both models are out of usage; a
+            # distinct code so daily_pipeline.sh records a distinct verdict (not FAILED).
+            raise SystemExit(MODELS_OUT_EXIT)
 
     except SystemExit:
         raise
@@ -974,49 +983,28 @@ def passwords_import(ctx: click.Context, yes: bool):
     ctx.exit(importer.run(yes=yes, echo=click.echo))
 
 
-@cli.command("budget-gate")
+@cli.command("auth-check")
 @click.option(
     "--stage",
     required=True,
     help="Which gate this is, for the log/verdict (e.g. pipeline, triage)",
 )
-@click.option(
-    "--override",
-    is_flag=True,
-    help=f"The owner explicitly asked for this run: proceed whatever the usage "
-    f"(same as {budget_guard.OVERRIDE_ENV}=1)",
-)
-def budget_gate(stage: str, override: bool):
-    """Weekly Claude budget gate for scripts/daily_pipeline.sh.
+def auth_check(stage: str):
+    """Can Claude authenticate? The sign-in gate for scripts/daily_pipeline.sh.
 
-    Exit 0 = proceed (including when usage is unreadable), exit
-    77 = Claude can't authenticate (the login expired; GHO-77), exit
-    75 = at/over JOBO_BUDGET_THRESHOLD (default 0.50) weekly, or at/over
-    JOBO_SESSION_THRESHOLD (default 0.30) of the 5-hour session
-    (the account is shared with other work; the override does not lift this), do not run. stdout
-    is one JSON object for the verdict line; stderr is one human log line.
+    Exit 0 = proceed (also when the check itself could not tell), exit 77 = the Claude login
+    expired and cannot be refreshed (GHO-77): every Claude stage would fail, so stop the run.
+    There is no usage gate: a model that runs out of usage is handled where it happens (the
+    apply and triage stages switch to the fallback model). stdout is one JSON object for the
+    verdict line; stderr is one human log line.
     """
-
-    # Can Claude authenticate at all (GHO-77)? An expired login is not
-    # "usage unreadable": every Claude stage would fail, so stop the run.
     auth = claude_auth.check_auth()
     auth_msg = claude_auth.gate_message(auth, stage)
     if auth_msg:
         click.echo(auth_msg, err=True)
-    if auth.failed:
-        click.echo(json.dumps({
-            "gate": stage, "decision": "FAILED_CLAUDE_AUTH", "claude_auth": auth.record(),
-        }))
-        sys.exit(claude_auth.AUTH_EXIT)
-
-    check = budget_guard.check_budget(
-        threshold=budget_guard.threshold_from_env(),
-        override=override or budget_guard.override_from_env(),
-    )
-    click.echo(budget_guard.gate_message(check, stage), err=True)
-    click.echo(json.dumps({**budget_guard.gate_record(check, stage), "claude_auth": auth.record()}))
-    stop = check.should_stop or check.session_limited
-    sys.exit(budget_guard.GATE_STOP_EXIT if stop else 0)
+    decision = "FAILED_CLAUDE_AUTH" if auth.failed else "OK"
+    click.echo(json.dumps({"gate": stage, "decision": decision, "claude_auth": auth.record()}))
+    sys.exit(claude_auth.AUTH_EXIT if auth.failed else 0)
 
 
 @cli.command("email-apply")

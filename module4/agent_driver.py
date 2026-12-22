@@ -201,8 +201,10 @@ class ApplyOutcome:
     email_mailto: str = ""
     # The model that ran this job (set by the OpenCode runner).
     model: str = ""
-    # The run was cut off (model quota) after the agent had acted on the page in a way that
-    # could have sent the application. The runner parks the job (module4/sent_park.py).
+    # The run ended on a model's usage limit, with no verdict: uncharged, and the model is blocked.
+    usage_limit: bool = False
+    # ... and the agent had already acted on the page in a way that could have sent the
+    # application. The runner parks the job (module4/sent_park.py); it is never re-run by itself.
     may_have_been_sent: bool = False
 
     def __post_init__(self):

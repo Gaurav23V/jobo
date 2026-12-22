@@ -70,7 +70,6 @@
   ],
   "resume_tex": "",
   "ollama_model": "qwen2.5:3b",
-  "usage_limits": {"session": "0.30", "weekly": "0.50"},
   "install_playwright_chromium": false,
   "pull_ollama_model": false,
   "gmail_client_secret": "",

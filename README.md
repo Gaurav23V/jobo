@@ -96,18 +96,10 @@ the only apply runner; the earlier Hermes runner was removed after commit
   limit; either one kills the process group, and the tool server is stopped by
   its pid and a stop file (it is not in that group).
 - Models: `JOBO_APPLY_MODEL` (default `claude-agent/sonnet`) and
-  `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). When a
-  model reports it is out of usage, the job is not charged and
-  `data/claude_blocked_until` (per model, `JOBO_MODEL_BLOCK_SEC` seconds, default
-  an hour) sends the next jobs to the other one. The same job is re-run on the
-  fallback only if the first model had done nothing that could send the
-  application: no click, key press, slider, upload, or key sent by a field
-  setter (typing alone is fine). Otherwise the job is parked as
-  `may_have_been_sent:` (skipped by the queue until you check the employer's
-  confirmation and run it with `--job-id`/`--force`; `jobo apply --plan` and
-  `jobo run-report` list it as parked, needing you; it is on the `jobo needs` list). Both models out of usage
-  stops the stage. Each outcome records which model ran it (audit record and
-  detail).
+  `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). jobo
+  has no usage limits of its own: see "When a model runs out of usage" below.
+  Each job records which model ran it (`jobs.module4_model`, the audit record
+  and the outcome detail).
 - **Install and sign in first**: the `opencode` binary on `PATH` (or
   `JOBO_OPENCODE_BIN`), then `opencode auth login` for the Claude Agent provider
   (the apply model) and, for the fallback model, the OpenCode login. Before the
@@ -128,7 +120,7 @@ the only apply runner; the earlier Hermes runner was removed after commit
   fresh time window; the model only receives the code, or the page the reset
   link opens (never the link). `JOBO_MAIL_TOOLS=0` turns both tools off.
 - Per-job logs (the event stream and the tool server's call log) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
-  `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until`; `JOBO_TOOL_MAX_CALLS`
+  `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until` and `model_events.jsonl`; `JOBO_TOOL_MAX_CALLS`
   caps the tool calls of one job.
 - Offline tests: `uv run python scripts/test_opencode_tool_server.py`,
   `scripts/test_opencode_driver.py`, `scripts/test_apply_preflight.py` and
@@ -248,9 +240,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - **Python 3.11+** and [uv](https://docs.astral.sh/uv/).
 - **Chromium** (`sudo apt install chromium`, or `uv run playwright install chromium`).
 - **Ollama** running locally with a small model pulled (`ollama pull qwen2.5:3b`).
-- **Claude Code** (`claude` CLI), signed in, for triage. The usage limits below
-  read your Claude subscription usage, so jobo expects a Claude subscription
-  rather than API billing.
+- **Claude Code** (`claude` CLI), signed in, for triage (jobo expects a Claude
+  subscription rather than API billing; see "When a model runs out of usage").
 - **OpenCode** (`opencode`, https://opencode.ai), signed in with `opencode auth login`
   (Claude Agent for the apply model, OpenCode for the fallback model), for the apply
   agent.
@@ -275,8 +266,7 @@ cd jobo
 through each step. It is safe to re-run: current values are shown as defaults
 and it asks before replacing a file.
 
-1. **`.env` and usage limits**: copies `.env.example` to `.env`, asks for the
-   Ollama model and the two usage limits.
+1. **`.env`**: copies `.env.example` to `.env` and asks for the Ollama model.
 2. **Software**: checks uv, Chromium, Ollama (offers to pull the model), the
    `claude` CLI, OpenCode (binary and sign-in; `opencode auth login`)
    and LaTeX.
@@ -352,7 +342,6 @@ WARN               candidate.json        still the fictional example person (ale
 SKIP (needs login) gmail token           credentials/token.json not found
                                          fix: uv run python auth_manual.py
 OK                 latex                 latexmk, pdflatex
-OK                 usage limits          session 30%; weekly 50%
 WARN               cron                  no twice-daily run installed (optional)
                                          fix: re-run ./setup.sh and answer yes to cron
 ...
@@ -382,7 +371,7 @@ Options:
 Commands:
   all          Run collector then enrich, each with its default options.
   apply        Module 4: submit applications for should_apply jobs...
-  budget-gate  Weekly Claude budget gate for scripts/daily_pipeline.sh.
+  auth-check   Can Claude authenticate?
   collector    Collect job-alert emails from Gmail and store in database
   doctor       Check this machine is ready to run jobo: one line per...
   enrich       Enrich job rows from LinkedIn pages via Playwright + Ollama.
@@ -410,7 +399,7 @@ use most:
 | `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
 | `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
 | `jobo status [--run ID] [--last N] [--json]` | one short summary of the latest pipeline run (or `--run <stamp>`; `--last N` gives one line per run): what was collected, filtered, scored and applied, new employer replies, the jobs that need you (with links) and any problems, including a missed scheduled run. Read-only and local: nothing is sent anywhere |
-| `jobo budget-gate --stage NAME` | print the current Claude usage reading and whether a run may start (uses no tokens) |
+| `jobo auth-check --stage NAME` | check that Claude can log in (the pipeline does this itself; exit 77 = run `claude /login`) |
 | `jobo passwords import [--yes]` | move the old passwords from `personal/secrets.json` into Bitwarden. Without `--yes` it is a dry run that prints only host names and what it would do, never a password |
 | `jobo doctor [--offline] [--json]` | check the machine |
 
@@ -447,17 +436,17 @@ run the agent on a listed job, on purpose.
 
 ### The daily pipeline
 
-`scripts/daily_pipeline.sh` runs the stages in order: budget check,
+`scripts/daily_pipeline.sh` runs the stages in order: Claude sign-in check,
 `collector --hours 168`, `collect-jobfound` (`JOBO_JOBFOUND_ENABLED=0` turns it
 off; a failure there does not stop the run), `replies` (`JOBO_REPLIES_ENABLED=0`
 turns it off), `needs check --limit 25` (`JOBO_NEEDS_CHECK_ENABLED=0` turns it off; it closes
 listed jobs whose LinkedIn posting is gone, sends nothing, and a failure never fails the run),
-`enrich`, `prefilter`, budget
+`enrich`, `prefilter`, sign-in
 check, `triage`, `apply
 --form-workers 3` (`JOBO_APPLY_FORM_WORKERS`). It writes a log per run to
 `data/logs/run_<YYYYMMDD_HHMM>.log` and one JSON verdict line per run to
-`data/logs/pipeline_verdicts.jsonl` (`OK`, `FAILED`, `SKIPPED_BUDGET`,
-`STOPPED_BUDGET`, `FAILED_GMAIL_AUTH`, `FAILED_CLAUDE_AUTH`, `SKIPPED_OVERLAP`). A lock
+`data/logs/pipeline_verdicts.jsonl` (`OK`, `FAILED`, `STOPPED_MODELS_OUT`,
+`FAILED_GMAIL_AUTH`, `FAILED_CLAUDE_AUTH`, `SKIPPED_OVERLAP`). A lock
 (`/tmp/jobo_pipeline.lock`, via `flock`) makes sure only one run happens at a
 time; a run that finds the lock taken skips its slot.
 
@@ -488,10 +477,11 @@ $ uv run jobo status --json
 
 It prints the run's start time and result, then what each stage did (jobs
 collected per source, enriched, filtered out, good fits, applied / parked (set
-aside) / failed / may have been sent), new employer replies since the previous run,
+aside) / failed / may have been sent), how many jobs each model ran and when
+jobo switched models, new employer replies since the previous run,
 **Needs you now** (jobs parked for a person, each with its reason and link) and
-**Problems**: failed or degraded stages, expired Gmail or Claude sign-in, skipped
-runs, a run whose log has not moved for 240 minutes (`JOBO_STATUS_STUCK_MINUTES`),
+**Problems**: failed or degraded stages, both models out of usage, expired Gmail
+or Claude sign-in, skipped runs, a run whose log has not moved for 240 minutes (`JOBO_STATUS_STUCK_MINUTES`),
 and **missed scheduled runs**: a slot in the last 48 hours with no run started
 near it. When a run was skipped because the previous one was still going, it also
 names that unfinished run and says if it is stuck. Empty sections are left out.
@@ -720,61 +710,55 @@ the wizard sets. The main keys:
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |
 | `JOBO_APPLY_RUNNER` | unset | OpenCode is the only runner: unset or `opencode`; anything else is an error |
 | `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the apply agent |
-| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that hit its usage limit is skipped |
+| `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that is out of usage is skipped when it named no reset time |
 | `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
 | `JOBO_MAIL_TOOLS` | on | `0` stops offering the emailed-code tool to the apply agent |
 | `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one apply job may make |
 | `JOBO_OPENCODE_STATE_DIR`, `JOBO_OPENCODE_EVENT_DIR` | `data`, `data/logs/opencode` | where its block file and per-job logs go |
 | `JOBO_PAUSED_SITES` | | comma-separated ATS domains to leave alone for now |
 | `JOBO_BLOCKED_EMPLOYERS` | | comma-separated employers never to triage or apply to |
-| `JOBO_SESSION_THRESHOLD`, `JOBO_BUDGET_THRESHOLD` | `0.30`, `0.50` | usage limits, below |
 | `JOBO_DATA_REPO` | | `owner/name` of the private backup repo |
 
 Gmail credentials are files, not `.env` keys: `credentials/client_secret.json`
 (your OAuth client) and `credentials/token.json` (written by `auth_manual.py`).
 
-## Usage limits
+## When a model runs out of usage
 
-triage (`claude -p`) and the apply agent (OpenCode, model `claude-agent/sonnet`) both run on your Claude
-subscription, and a full run can use a lot of it. `module4/budget_guard.py`
-reads the subscription's current usage (the same numbers the Claude Code UI
-shows; reading them spends no tokens) and stops jobo before it eats the rest:
+jobo has no usage limits, thresholds or pauses of its own. Triage and the apply
+agent run on your Claude subscription (Sonnet) until Sonnet itself says it is out
+of usage, then carry on with DeepSeek V4.1 Flash on your OpenCode Go plan.
 
-- **Weekly**: no new run starts once 50% of the weekly allowance is used
-  (`JOBO_BUDGET_THRESHOLD`).
-- **5-hour session**: no new run starts, and `jobo apply` stops claiming new
-  jobs, once 30% of the current 5-hour session is used
-  (`JOBO_SESSION_THRESHOLD`). With `JOBO_SESSION_PAUSE=1` apply waits for the
-  session to reset instead of stopping.
+- **Switching.** The model that hit its limit is blocked until the reset time it
+  named; if it named none, for `JOBO_MODEL_BLOCK_SEC` seconds (default an hour).
+  Until then new jobs start on the other model; after it, on Sonnet again. Triage
+  and apply share this (`data/claude_blocked_until`). The same works the other
+  way round when DeepSeek is out and Sonnet is back.
+- **The job that hit the limit.** Triage repeats the call on the other model.
+  Apply re-runs the job on the other model only if the agent had done nothing that
+  could have sent the application: no click, key press, slider, upload, or key
+  sent by a field setter (typing alone is fine). Otherwise the job is never
+  re-run: it is parked as `may_have_been_sent:` on the `jobo needs` list until you
+  check the employer's confirmation. Either way no attempt is charged.
+- **Both out.** No more jobs are started. They stay queued for the next run,
+  uncharged; `jobo status` says so under Problems, and `triage` / `apply` exit 6
+  (the pipeline records `MODELS_OUT`, not a failure).
+- **Seeing what happened.** `jobo status` and `jobo run-report` show how many
+  jobs each model ran and when jobo switched (`data/model_events.jsonl`).
 
-`daily_pipeline.sh` checks before the collector (`SKIPPED_BUDGET`) and again
-before triage (`STOPPED_BUDGET`), and `jobo apply` checks between jobs. Skipped
-runs pick up again by themselves once the window resets. If usage can't be read,
-the run goes ahead and the log says so. To check by hand:
-
-```console
-$ env -u PYTHONPATH uv run jobo budget-gate --stage check
-BUDGET GATE (check): weekly Claude usage 21% < 50% threshold, ... - proceeding. 5h session usage 0% (...); apply pauses claims at 30%.
-{"gate": "check", "decision": "PROCEED", "utilization": 0.21, "threshold": 0.5, ...}
-```
-
-Exit code 0 means go ahead, 75 means over a limit. `bash
-scripts/daily_pipeline.sh --budget-override` (or `JOBO_BUDGET_OVERRIDE=1`) lifts
-the weekly limit for that one run. Never put it in cron's environment.
-
-The same check first makes sure Claude can log in at all. If the access token
-in `~/.claude/.credentials.json` has expired, it makes one tiny `claude -p`
-call, which renews the login when it can. If that call fails to authenticate,
-the gate exits 77 and the run stops (`FAILED_CLAUDE_AUTH`, exit 2) instead of
-running triage on calls that would all fail. Fix it with `claude /login` on the
-host. Triage also stops after 3 authentication failures and exits 77, and
-`jobo run-report` shows the cause as `stage:claude_auth @ pipeline`.
+The pipeline's only pre-run check is that Claude can log in
+(`jobo auth-check`). If the access token in `~/.claude/.credentials.json` has
+expired (or there is no such file), it makes one tiny `claude -p` call, which
+renews the login when it can. If that call fails to authenticate, the check exits
+77 and the run stops (`FAILED_CLAUDE_AUTH`, exit 2) instead of running triage on
+calls that would all fail. Fix it with `claude /login` on the host. Triage also
+stops after 3 authentication failures and exits 77, and `jobo run-report` shows
+the cause as `stage:claude_auth @ pipeline`.
 
 ## Tests
 
 ```bash
 bash scripts/run_regression_tests.sh                 # full suite
-bash scripts/run_regression_tests.sh test_setup_wizard test_budget_gate   # some tests
+bash scripts/run_regression_tests.sh test_setup_wizard test_claude_auth   # some tests
 bash scripts/run_regression_tests.sh --list          # list tests and how each is isolated
 ```
 
