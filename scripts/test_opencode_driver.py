@@ -373,7 +373,7 @@ def budget_ends(n_steps: int, state: dict, *, job_id: int, **kw) -> bool:
 
 
 def test_budgets():
-    print("\n[4b] step and time budgets: first try, retry, escalated; one budget across the main and fallback runs")
+    print("\n[4b] step and time budgets: first try, retry, escalated; a run on the other model starts over")
     unblock()
     first, retry, esc = agent_driver.AGENT_STEPS_FIRST, agent_driver.AGENT_STEPS_RETRY, agent_driver.AGENT_STEPS_ESCALATED
     seen: list[dict] = []
@@ -406,26 +406,22 @@ def test_budgets():
     check("JOBO_APPLY_MAX_TURNS pins the budget and switches the retry lift off",
           got["step_limit"] == 7 and got["long_form_lift"] == (0, 0), str(got["long_form_lift"]))
 
-    # One step budget and one deadline for a job, whichever model runs it.
-    quota = dict(error_type=od.QUOTA_ERROR, error_message="quota", ended="eof", state=dict(NO_ACTIONS))
+    # A limit is never the job's fault: the run on the other model gets the whole budget and a
+    # new deadline, however late the limit struck (it starts the form again from the top).
+    limit = dict(error_type=od.QUOTA_ERROR, limit_reason="quota", ended="eof", state=dict(NO_ACTIONS))
     for label, kw, base in (("first try", {}, first), ("retry", {"is_retry": True}, retry)):
         seen.clear()
-        reports = [od.RunReport(model=PRIMARY, steps=30, **quota),
+        reports = [od.RunReport(model=PRIMARY, steps=base, **limit),
                    od.RunReport(model=FALLBACK, steps=5, ended="eof")]
         with patch.object(od, "run_once", side_effect=capture(reports)):
             run_job(Spawner(), job_id=88102, **kw)
-        check(f"{label}: the fallback re-run happened", [c["model"] for c in seen] == [PRIMARY, FALLBACK], str([c["model"] for c in seen]))
-        check(f"{label}: the fallback gets what the main run left ({base} - 30 steps)",
-              len(seen) == 2 and seen[0]["step_limit"] == base and seen[1]["step_limit"] == base - 30,
-              str([c["step_limit"] for c in seen]))
-        check(f"{label}: ... under the same deadline", len(seen) == 2 and seen[0]["deadline"] == seen[1]["deadline"])
+        check(f"{label}: the run on the other model happened, even after the limit ate every step",
+              [c["model"] for c in seen] == [PRIMARY, FALLBACK], str([c["model"] for c in seen]))
+        check(f"{label}: ... with the full {base} steps again",
+              [c["step_limit"] for c in seen] == [base, base], str([c["step_limit"] for c in seen]))
+        check(f"{label}: ... and a deadline of its own",
+              len(seen) == 2 and seen[1]["deadline"] > seen[0]["deadline"])
         unblock()
-    # no steps left at all: no fallback run
-    seen.clear()
-    with patch.object(od, "run_once", side_effect=capture([od.RunReport(model=PRIMARY, steps=first, **quota)])):
-        run_job(Spawner(), job_id=88103)
-    check("a main run that used the whole budget is not re-run on the fallback", len(seen) == 1, str(len(seen)))
-    unblock()
 
     # The same limits, seen from the event stream: a long form lifts a RETRY to the first-try budget.
     check("setup: a retry with a long form has retry + LONG_FORM_STEPS + the lift to the first try",
@@ -489,7 +485,7 @@ def test_quota_and_fallback():
     out = run_job(spawner, job_id=88030)
     check("quota on the primary re-runs the same job on the fallback", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
     check("the fallback's verdict is the job's outcome", out.status == "submitted" and out.model == FALLBACK, str(out))
-    check("the detail says which model ran and why", f"[model: {FALLBACK}; {PRIMARY} was out of quota" in out.detail, out.detail)
+    check("the detail says which model ran and why", f"[model: {FALLBACK}; {PRIMARY} was out of usage" in out.detail, out.detail)
     check("a clean re-run is not parked", not out.may_have_been_sent)
     blocked = od.blocked_until()
     check("claude_blocked_until was written, in the future", blocked is not None and blocked > datetime.now(timezone.utc))
@@ -520,8 +516,8 @@ def test_quota_and_fallback():
         spawner = Spawner({"lines": quota, "state": state}, ok_run)
         out = run_job(spawner, job_id=88040 + n)
         check(f"quota after {what}: NOT re-run on the fallback", spawner.models == [PRIMARY], str(spawner.models))
-        check("... flagged may_have_been_sent, uncharged infra outcome, not a stage stop",
-              out.may_have_been_sent and runner._is_infra_failure(out.detail) and not runner._is_usage_limit(out.detail)
+        check("... flagged may_have_been_sent and as a usage limit (the runner charges nothing)",
+              out.may_have_been_sent and out.usage_limit and runner._is_infra_failure(out.detail)
               and "may already have been sent" in out.detail, out.detail)
         check("... and the primary is still blocked for later jobs", od.blocked_until() is not None)
     unblock()
@@ -529,42 +525,43 @@ def test_quota_and_fallback():
     run_job(spawner, job_id=88060)
     check("plain typing alone does not forbid the re-run (zero actions)", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
 
-    # S1: the fallback acted and then ran out too: stop the stage, but park this job first.
+    # S1: the fallback acted and then ran out too: both blocked, and this job is parked.
     unblock()
     spawner = Spawner({"lines": quota, "state": NO_ACTIONS}, {"lines": quota, "state": acted(click_button=1)})
     out = run_job(spawner, job_id=88061)
     check("quota on the fallback too: both were tried", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
-    check("... the outcome stops the stage through the existing usage-limit path",
-          runner._is_usage_limit(out.detail) and runner._is_infra_failure(out.detail), out.detail)
-    check("... and the fallback had acted, so the job is flagged for parking", out.may_have_been_sent, out.detail)
-    check("... the fallback's block is recorded too", od.blocked_until(FALLBACK) is not None)
+    check("... the fallback had acted, so the job is flagged for parking",
+          out.may_have_been_sent and out.usage_limit and "may already have been sent" in out.detail, out.detail)
+    check("... both blocks are recorded, so the runner stops the stage",
+          od.blocked_until() is not None and od.blocked_until(FALLBACK) is not None)
 
     unblock()
     spawner = Spawner({"lines": quota, "state": NO_ACTIONS}, {"lines": quota, "state": NO_ACTIONS})
     out = run_job(spawner, job_id=88062)
-    check("both out of quota with nothing done: stop the stage, nothing to park",
-          runner._is_usage_limit(out.detail) and not out.may_have_been_sent, out.detail)
+    check("both out of quota with nothing done: a usage limit, nothing to park",
+          out.usage_limit and runner._is_usage_limit(out.detail) and not out.may_have_been_sent, out.detail)
 
     unblock()
     spawner = Spawner({"lines": quota, "state": acted(click=1)})
     out = run_job(spawner, job_id=88063, JOBO_APPLY_MODEL=FALLBACK)
     check("with the fallback as the only model there is no second run, and it is parked after acting",
-          spawner.models == [FALLBACK] and runner._is_usage_limit(out.detail) and out.may_have_been_sent, out.detail)
+          spawner.models == [FALLBACK] and out.usage_limit and out.may_have_been_sent, out.detail)
     unblock()
 
 
 def test_fallback_decision():
-    print("\n[7] should_rerun_on_fallback, choose_model, block file")
-    f = od.should_rerun_on_fallback
-    base = dict(model=PRIMARY, quota_hit=True, actions=0, time_left=300, steps_left=50)
-    check("primary + quota + no action -> re-run", f(**base))
-    check("any counted action forbids the re-run", not f(**{**base, "actions": 1}))
-    check("no quota error -> no re-run", not f(**{**base, "quota_hit": False}))
-    check("the fallback model itself is never re-run", not f(**{**base, "model": FALLBACK}))
-    check("no time left -> no re-run", not f(**{**base, "time_left": 5}))
-    check("no steps left -> no re-run", not f(**{**base, "steps_left": 0}))
+    print("\n[7] model_to_switch_to, choose_model, block file")
+    unblock()
+    f = od.model_to_switch_to
+    base = dict(model=PRIMARY, limit_hit=True, actions=0)
+    check("primary + limit + no action -> the fallback", f(**base) == FALLBACK)
+    check("fallback + limit + no action -> the primary (the same, in reverse)", f(**{**base, "model": FALLBACK}) == PRIMARY)
+    check("any counted action forbids the re-run", f(**{**base, "actions": 1}) is None)
+    check("no limit -> no switch", f(**{**base, "limit_hit": False}) is None)
+    od.block_model(FALLBACK, "test", seconds=600)
+    check("the other model is out too -> nowhere to switch", f(**base) is None)
     with patch.dict(os.environ, {"JOBO_APPLY_FALLBACK_MODEL": PRIMARY}):
-        check("primary == fallback -> no re-run", not f(**base))
+        check("primary == fallback -> no switch", f(**base) is None)
     unblock()
     check("choose_model: primary when nothing is blocked", od.choose_model() == PRIMARY)
     od.block_model(PRIMARY, "test", seconds=600)
@@ -1028,6 +1025,9 @@ def test_sent_park():
         def fake_oc(**kw):
             jid = kw["job_id"]
             asked.append(jid)
+            if outcomes[jid].detail == both_out:  # the driver blocks both before it returns
+                od.block_model(PRIMARY, "test", seconds=600)
+                od.block_model(FALLBACK, "test", seconds=600)
             return outcomes[jid]
 
         with ExitStack() as st:
@@ -1060,7 +1060,8 @@ def test_sent_park():
     # (a) primary out of quota after acting: parked, the next job still runs
     add(601, 5)
     add(602, 4)
-    parked = agent_driver.ApplyOutcome("stuck", quota_detail, model=PRIMARY, may_have_been_sent=True)
+    unblock()
+    parked = agent_driver.ApplyOutcome("stuck", quota_detail, model=PRIMARY, usage_limit=True, may_have_been_sent=True)
     done = agent_driver.ApplyOutcome("closed", "posting closed", model=FALLBACK)
     result, asked = stage({601: parked, 602: done})
     job = session.get(JobModel, 601)
@@ -1086,24 +1087,29 @@ def test_sent_park():
     session.commit()
     add(611, 5)
     add(612, 4)
-    both = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK, may_have_been_sent=True)
+    both = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK, usage_limit=True, may_have_been_sent=True)
     result, asked = stage({611: both, 612: done})
     job = session.get(JobModel, 611)
-    check("(c) both models out: the stage stopped before the next job", asked == [611] and any("model usage limit" in d for d in result.details),
+    check("(c) both models out: the stage stopped before the next job", asked == [611] and bool(result.models_out) and any("MODELS OUT OF USAGE" in d for d in result.details),
           f"{asked} {result.details}")
     check("(c) ... but the job was parked first", sent_park.is_parked(job.module4_last_status) and (job.module4_attempts or 0) == 0,
           str(job.module4_last_status))
     check("(c) ... and the untouched job kept its attempts", (session.get(JobModel, 612).module4_attempts or 0) == 0)
 
     # (d) both out with nothing done: stop, nothing parked
+    unblock()
     session.query(JobModel).delete()
     session.commit()
     add(621, 5)
-    clean = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK)
+    clean = agent_driver.ApplyOutcome("stuck", both_out, model=FALLBACK, usage_limit=True)
     result, asked = stage({621: clean})
     job = session.get(JobModel, 621)
     check("(d) both out, nothing done: stage stops and the job is not parked",
           not sent_park.is_parked(job.module4_last_status) and result.sent_parked == 0 and asked == [621], str(job.module4_last_status))
+    check("(d) ... it is charged nothing, and not stored as run by a model",
+          (job.module4_attempts or 0) == 0 and job.module4_model is None and result.model_counts == {},
+          f"{job.module4_model} {result.model_counts}")
+    unblock()
     session.close()
 
 
@@ -1785,11 +1791,18 @@ def test_fake_provider_events():
             if body.get("model") == "quota":
                 code, err = 429, {"error": {"message": "You exceeded your current quota: usage limit reached",
                                             "type": "insufficient_quota", "code": "insufficient_quota"}}
+            elif body.get("model") == "go":
+                code, err = 429, {"type": "error", "status": 429, "code": "GoUsageLimitError",
+                                  "message": "OpenCode Go usage limit reached (5-hour, resets in 39m).",
+                                  "error": {"type": "GoUsageLimitError", "message": "usage limit reached"},
+                                  "metadata": {"limitName": "5 hour"}}
+            elif body.get("model") == "free":
+                code, err = 429, {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage exceeded"}}
             else:
                 code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
             self.send_response(code)
             self.send_header("content-type", "application/json")
-            self.send_header("retry-after", "2")
+            self.send_header("retry-after", {"go": "2289", "free": "41"}.get(body.get("model"), "2"))
             self.end_headers()
             self.wfile.write(json.dumps(err).encode())
 
@@ -1801,11 +1814,14 @@ def test_fake_provider_events():
     cfg = {"$schema": "https://opencode.ai/config.json",
            "provider": {"fake": {"npm": "@ai-sdk/openai-compatible", "name": "Fake",
                                  "options": {"baseURL": f"http://127.0.0.1:{srv.server_port}/v1", "apiKey": "x"},
-                                 "models": {"quota": {"name": "quota"}, "ratelimit": {"name": "ratelimit"}}}},
+                                 "models": {m: {"name": m} for m in ("quota", "go", "free", "ratelimit")}}},
            "permission": {"*": "deny"}}
     env = od.process_environment(cfg, cfg_dir)
     try:
-        for model, want_quota, wait in (("fake/quota", True, 40), ("fake/ratelimit", False, 10)):
+        for model, want, wait, reset_in in (("fake/quota", "provider.quota", 40, 2),
+                                             ("fake/go", "provider.go-limit", 40, 2289),
+                                             ("fake/free", "provider.free-limit", 40, 41),
+                                             ("fake/ratelimit", None, 10, 0)):
             report = od.RunReport(model=model)
             try:
                 p = subprocess.run(od.build_command(binary, model, "hi"), cwd=cwd, env=env, capture_output=True,
@@ -1816,11 +1832,15 @@ def test_fake_provider_events():
             for line in out.splitlines():
                 if line.strip().startswith("{"):
                     od.apply_event(report, json.loads(line))
-            if want_quota:
-                check("real opencode: a quota error arrives as provider.quota", report.quota_hit, f"{report.error_type!r}")
+            if want:
+                check(f"real opencode: the stub's answer arrives as {want}, a usage limit",
+                      report.limit_hit and report.error_type == want, f"{report.error_type!r}")
+                left = (report.limit_until - datetime.now(timezone.utc)).total_seconds() if report.limit_until else -999
+                check(f"... and its reset time ({reset_in}s from the retry-after header) is read",
+                      reset_in - 60 < left <= reset_in + 1, f"{report.limit_until} {left:.0f}")
             else:
                 check("real opencode: a rate limit arrives as provider.rate-limit retries",
-                      report.rate_limit_retries >= 1 and not report.quota_hit, f"{report.rate_limit_retries}")
+                      report.rate_limit_retries >= 1 and not report.limit_hit, f"{report.rate_limit_retries}")
     finally:
         srv.shutdown()
 

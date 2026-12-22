@@ -553,7 +553,7 @@ def section_switch(root: Path) -> None:
 
     # pre-blocked subscription (e.g. by the apply stage)
     fresh_state(root)
-    model_limits.block_model(SUB, "apply stage hit the limit", seconds=1800, stage="apply")
+    model_limits.block_model(SUB, "apply stage hit the limit", seconds=1800)
     script("claude", [{"resp": claude_ok(FIT)}])
     script("opencode", [{"resp": oc_json(FIT)}])
     res, err = raised(call)
@@ -594,7 +594,7 @@ def section_switch(root: Path) -> None:
 
     # fallback blocked, claude fine -> claude answers; then claude limit -> out, no DeepSeek call
     fresh_state(root)
-    model_limits.block_model(FALLBACK, "test", seconds=1800, stage="triage")
+    model_limits.block_model(FALLBACK, "test", seconds=1800)
     script("claude", [{"times": 1, "resp": claude_ok(FIT)}, {"resp": claude_envelope_error(LIMIT_LINE)}])
     script("opencode", [{"resp": oc_json(FIT)}])
     res, err = raised(call)
@@ -797,7 +797,7 @@ def section_runner(root: Path) -> None:
 
     # (d) DeepSeek scores two, then runs out; Sonnet already blocked
     fresh_state(root)
-    model_limits.block_model(SUB, "apply stage", seconds=3600, stage="apply")
+    model_limits.block_model(SUB, "apply stage", seconds=3600)
     script("claude", [{"resp": claude_ok(FIT)}])
     script("opencode", [{**FIT_RULE, "times": 2, "resp": oc_json(FIT)}, {**FIT_RULE, "resp": oc_free_limit(90000)}])
     s = make_session(root, "d.db")

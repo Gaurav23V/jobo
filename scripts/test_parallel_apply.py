@@ -365,7 +365,7 @@ def t8_models_out_stop() -> None:
     check("nobody was charged an attempt", all(not rows[i].module4_attempts for i in rows))
     applied_db = {i for i, j in rows.items() if j.applied}
     check("every other job stays queued", len(applied_db) == sum(r.submitted for r in results.values())
-          and all(rows[i].should_apply for i in rows if i not in applied_db))
+          and all(rows[i].should_apply for i in rows if i not in applied_db and i != 7))  # 7: closed listing
     total = parallel._merge({k: parallel.result_to_json(v) for k, v in results.items()})
     check("merged: the message once, the counts per model, no infrastructure failure",
           total.models_out.startswith("Both models are out of usage") and total.infra_failures == 0
