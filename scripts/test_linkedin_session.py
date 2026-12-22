@@ -52,7 +52,6 @@ from module4 import (  # noqa: E402
     agent_driver,
     blockers,
     browser_session,
-    budget_guard,
     form_filler,
     guards,
     linkedin_session as ls,
@@ -399,7 +398,7 @@ def run_with(session, outcomes, *, pre_states, confirm=None):
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(session)
     return result, spawned
 
 

@@ -8,7 +8,7 @@ with the posting's mailto link, and this module does the rest in code:
   1. parse the link: recipient, the subject the posting asks for, and any
      body template it pre-fills (Lamna's has four questions to answer);
   2. write a short plain-text body from personal/candidate_facts.md, the
-     profile and the job (one `claude -p` call, module3/claude_client.py);
+     profile and the job (one model call, module3/llm.py);
   3. attach the job's tailored resume, and its cover letter if there is one;
   4. send it from the candidate's Gmail with the collector's OAuth token
      (scope gmail.modify, which can send) - or, in draft mode, only create a
@@ -163,9 +163,9 @@ def _job_text(job, mailto: Mailto, note: str) -> str:
 def compose(job, mailto: Mailto, note: str = "", *, generate=None) -> EmailDraft:
     """Subject + body for this job. Raises if the result is not sendable."""
     if generate is None:
-        from module3 import claude_client
+        from module3 import llm  # the subscription model, or the fallback when it is out of usage
 
-        generate = claude_client.generate_structured
+        generate = llm.generate_structured
     user_text = _job_text(job, mailto, note)
     problem = ""
     for _ in range(COMPOSE_ATTEMPTS):

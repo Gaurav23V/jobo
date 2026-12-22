@@ -161,9 +161,11 @@ def main() -> int:
                   st.get("answers file") == "IGNORED" and PASSWORD not in out)
             check("no 'password' step is reported any more", "password" not in st)
             env = (root / ".env").read_text()
-            check(".env from .env.example + usage limits and model",
-                  "JOBO_SESSION_THRESHOLD=0.30" in env and "JOBO_BUDGET_THRESHOLD=0.50" in env
-                  and "OLLAMA_MODEL=qwen2.5:3b" in env and "# Module 4" in env)
+            check(".env from .env.example + model",
+                  "OLLAMA_MODEL=qwen2.5:3b" in env and "# Module 4" in env)
+            check("no usage threshold is asked, written or reported",
+                  "THRESHOLD" not in env and "usage limit" not in out.lower()
+                  and not any("THRESHOLD" in str(k) for k in st))
             check(".env is mode 600", stat.S_IMODE((root / ".env").stat().st_mode) == 0o600)
             check("login steps skipped and reported",
                   st.get("gmail sign-in") == "SKIPPED" and st.get("linkedin sign-in") == "SKIPPED")

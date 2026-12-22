@@ -199,7 +199,7 @@ def main() -> int:
                       m3q.list_jobs_for_module3(session, job_id=one, force=True) == [])
             if mc:
                 from unittest.mock import patch
-                from module4 import runner, browser_session, budget_guard
+                from module4 import runner, browser_session
                 from scripts.reset_attempts import classify
                 job = next((j for j in mc if cast(int, j.id) == 595), mc[0])
                 before = (job.module4_attempts, job.applied, job.should_apply)
@@ -208,7 +208,7 @@ def main() -> int:
                      patch.object(browser_session, "ensure_healthy", side_effect=AssertionError("live browser touched")) as healthy, \
                      patch.object(runner.opencode_driver, "run_apply_agent", side_effect=AssertionError("agent spawned")) as agent:
                     result = runner.run_module4(
-                        session, dry_run=True, budget_check=lambda: budget_guard.decide(None, 1.0)
+                        session, dry_run=True
                     )
                 session.refresh(job)
                 check("inner runner gate refuses Initech without agent or attempt",

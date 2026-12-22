@@ -396,24 +396,6 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         add("latex", MISSING, "latexmk/pdflatex not found (needed for tailored resumes)",
             "sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended")
 
-    from module4 import budget_guard
-    limits = []
-    for key, default in (("JOBO_SESSION_THRESHOLD", budget_guard.DEFAULT_SESSION_THRESHOLD),
-                         ("JOBO_BUDGET_THRESHOLD", budget_guard.DEFAULT_THRESHOLD)):
-        raw = (cfg.get(key) or "").strip()
-        try:
-            value = float(raw) if raw else default
-        except ValueError:
-            value = None
-        limits.append((key, raw, value, default))
-    bad = [k for k, _, v, _ in limits if v is None or not 0 < v <= 1]
-    detail = "; ".join(f"{'session' if 'SESSION' in k else 'weekly'} {v * 100:.0f}%"
-                       + ("" if raw else " (default)") for k, raw, v, _ in limits if v is not None)
-    if bad:
-        add("usage limits", WARN, "invalid: " + ", ".join(bad), "set a fraction 0-1 in .env, e.g. 0.30")
-    else:
-        add("usage limits", OK, detail)
-
     tab = probe.crontab()
     if tab is None:
         add("cron", WARN, "crontab not installed", "install cron, then re-run ./setup.sh")

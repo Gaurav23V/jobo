@@ -43,7 +43,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import Base, JobModel  # noqa: E402
 import bw_test_support  # noqa: E402  (stub bw only; a tripwire aborts on the real one)
 from module4.outcome_taxonomy import classify_outcome  # noqa: E402
-from module4 import agent_driver, apply_queue, bitwarden, browser_session, budget_guard, opencode_driver as od, parallel, runner  # noqa: E402
+from module4 import agent_driver, apply_queue, bitwarden, browser_session, opencode_driver as od, parallel, runner  # noqa: E402
 
 bw_test_support.guard_environment()
 
@@ -114,13 +114,12 @@ BROKEN = {
 
 def t1_runner_refuses() -> None:
     print("[1] run_module4 refuses to start")
-    budget = lambda: budget_guard.decide(None, 1.0)  # noqa: E731
     for label, kv in BROKEN.items():
         Session = make_db("single_" + label[:6].replace(" ", ""), 3)
         with env(**kv), patch.object(browser_session, "ensure_browser_running", side_effect=_boom), \
                 patch.object(od, "run_apply_agent", side_effect=_boom), Session() as s:
             try:
-                result = runner.run_module4(s, budget_check=budget)
+                result = runner.run_module4(s)
                 raised = ""
             except AssertionError as e:
                 result, raised = None, str(e)
@@ -156,14 +155,13 @@ def _preflight_text(kv) -> str:
 def t2_worker_stops_the_run() -> None:
     print("[2] a parallel worker raises the stop flag and claims nothing")
     Session = make_db("worker", 3)
-    budget = lambda: budget_guard.decide(None, 1.0)  # noqa: E731
     q = apply_queue.ApplyQueue("preflight_worker", path=TMP / "queue.sqlite")
     q.create_run([(1, "Employer 1")])
     w = parallel.Worker("li", parallel.ROLE_LINKEDIN, q, form_workers=1, poll_sec=0.01)
     q.register_worker("li", w.role, None, None)
     with env(**BROKEN["binary missing"]), \
             patch.object(browser_session, "ensure_browser_running", side_effect=_boom), Session() as s:
-        runner.run_module4(s, worker=w, budget_check=budget)
+        runner.run_module4(s, worker=w)
     check("worker raised the run's stop flag", bool(q.stop_reason()), str(q.stop_reason()))
     check("worker claimed nothing", all(r["state"] == "pending" for r in q.rows()), str(q.counts()))
 
@@ -175,7 +173,7 @@ def t3_parallel_refuses() -> None:
             patch.object(parallel.subprocess, "Popen", side_effect=_boom), \
             patch.object(parallel.apply_queue.ApplyQueue, "create_run", side_effect=_boom), Session() as s:
         try:
-            result = parallel.run_parallel(s, form_workers=3, budget_check=lambda: budget_guard.decide(None, 1.0))
+            result = parallel.run_parallel(s, form_workers=3)
             raised = ""
         except AssertionError as e:
             result, raised = None, str(e)
@@ -242,7 +240,7 @@ def _healthy_stage(tag: str) -> tuple[bool, "runner.Module4Result", "runner.Modu
         r0 = runner.Module4Result()
         check(f"[{tag}] apply_preflight: True, nothing recorded", runner.apply_preflight(r0) is True
               and not r0.apply_unusable and not r0.details)
-        result = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(s)
     check(f"[{tag}] the stage ran the job", seen == [1] and result.attempted == 1 and not result.apply_unusable, str(result.details))
     check(f"[{tag}] health does not say the agent was unusable",
           all("did not start" not in r for r in runner.health_verdict(result).reasons))
@@ -328,7 +326,7 @@ def t6_dry_run_skips() -> None:
                                                        side_effect=lambda: called.append(1)), \
             patch.object(runner.browser_session, "ensure_browser_running", side_effect=RuntimeError("stop here")), \
             Session() as s:
-        result = runner.run_module4(s, dry_run=True, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(s, dry_run=True)
     check("preflight_problem was not asked", not called)
     check("the stage went on to the browser (and stopped there in this test)",
           not result.apply_unusable and any("browser startup failed" in d for d in result.details), str(result.details))

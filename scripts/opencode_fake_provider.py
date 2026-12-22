@@ -1,7 +1,9 @@
 """A fake OpenAI-compatible model provider on 127.0.0.1, for tests of the OpenCode runner.
 
 One scenario function per model id:
-scenario(ctx) -> ("tools", [(name, args_dict), ...]) | ("text", str) | ("quota", None) | ("slow", seconds then text)
+scenario(ctx) -> ("tools", [(name, args_dict), ...]) | ("text", str) | ("slow", seconds then text)
+                 | ("quota", None)          a subscription-style limit (opencode: provider.quota)
+                 | ("go-limit", seconds)    OpenCode Go's limit with its retry-after header (provider.go-limit)
 ctx: dict(model, turn (assistant msgs so far), tool_results (list[str] since last assistant), body, tools_offered)
 Every request body is dumped to <logdir>/req_<n>_<model>.json. patch_config() adds the provider to the config the
 driver builds (opencode_driver.build_config), leaving everything else of it as the driver wrote it."""
@@ -57,6 +59,15 @@ class Fake:
                     e = json.dumps({"error": {"message": "You exceeded your current quota: usage limit reached",
                                               "type": "insufficient_quota", "code": "insufficient_quota"}}).encode()
                     self.send_response(429); self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(e))); self.end_headers(); self.wfile.write(e)
+                    return
+                if kind == "go-limit":
+                    e = json.dumps({"type": "error", "status": 429, "code": "GoUsageLimitError",
+                                    "message": "OpenCode Go usage limit reached (5-hour, resets in 39m).",
+                                    "error": {"type": "GoUsageLimitError", "message": "usage limit reached"},
+                                    "metadata": {"limitName": "5 hour"}}).encode()
+                    self.send_response(429); self.send_header("content-type", "application/json")
+                    self.send_header("retry-after", str(decision[1]))
                     self.send_header("content-length", str(len(e))); self.end_headers(); self.wfile.write(e)
                     return
                 if kind == "slow":

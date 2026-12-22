@@ -17,7 +17,7 @@ Processes, not threads: the apply path keeps per-job state in module globals
 the environment, so a process per worker isolates all of it for free.
 
 The per-job logic is run_module4's own loop, unchanged: each worker passes a
-Worker as its job source, so gates, accounting, the per-job budget check and
+Worker as its job source, so gates, accounting, the both-models-out stop and
 the circuit breaker behave exactly as in a single-worker run. Coordination
 (claims, routing, exclusivity, the shared stop flag) is module4/apply_queue.py.
 """
@@ -38,7 +38,8 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module4 import apply_queue, browser_session, budget_guard, constants, query, routing
+from module4 import apply_queue, browser_session, constants, query, routing
+from policy import model_limits
 
 logger = logging.getLogger(__name__)
 
@@ -247,8 +248,13 @@ def _merge(results: dict[str, dict]):
                 setattr(total, f.name, getattr(total, f.name) or bool(v))
             elif isinstance(getattr(total, f.name), int):
                 setattr(total, f.name, getattr(total, f.name) + int(v or 0))
-            elif f.name == "budget_utilization" and v is not None:
-                total.budget_utilization = max(total.budget_utilization or 0.0, float(v))
+            elif f.name == "model_counts":
+                for model, n in (v or {}).items():
+                    total.model_counts[model] = total.model_counts.get(model, 0) + int(n or 0)
+            elif f.name == "limit_notes":
+                total.limit_notes.extend(f"[{name}] {d}" for d in (v or []))
+            elif f.name == "models_out":
+                total.models_out = total.models_out or (v or "")  # every lane says the same thing
             elif f.name == "linkedin_signed_out_reason" and v:
                 total.linkedin_signed_out_reason = v
             elif isinstance(getattr(total, f.name), str) and v:
@@ -301,31 +307,11 @@ def run_parallel(
     force: bool = False,
     job_id: int | None = None,
     job_ids: list[int] | None = None,
-    budget_check=None,
 ):
     """Coordinator: queue the run, start the workers, wait, merge their results."""
     from module4.runner import Module4Result
 
     result = Module4Result()
-    budget_check = budget_check or (
-        lambda: budget_guard.check_budget_in_run(
-            threshold=budget_guard.threshold_from_env(),
-            override=budget_guard.override_from_env(),
-        )
-    )
-    budget = budget_check()
-    if budget.notice:
-        logger.warning(budget.notice)
-    logger.info("Claude usage at run start: %s", budget_guard.usage_summary(budget))
-    if budget.should_stop:
-        result.budget_exhausted = True
-        result.budget_utilization = budget.utilization
-        result.details.append(
-            f"BUDGET STOP: weekly utilization {budget.utilization:.0%} >= "
-            f"{budget.threshold:.0%} threshold; no worker started"
-        )
-        logger.warning("Weekly Claude budget at %.0f%%; not starting the parallel apply.", budget.utilization * 100)
-        return result
     from module4.runner import apply_preflight
 
     if not dry_run and not apply_preflight(result):
@@ -340,6 +326,11 @@ def run_parallel(
         jobs = jobs[:cap]
     if not jobs:
         logger.info("No jobs eligible for submission.")
+        return result
+    if model_limits.all_blocked():  # no worker (and no browser) for a run that cannot start a job
+        from module4.runner import _stop_models_out
+
+        _stop_models_out(result, None, len(jobs))
         return result
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"

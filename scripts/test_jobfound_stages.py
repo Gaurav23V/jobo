@@ -59,7 +59,6 @@ from module4 import (  # noqa: E402
     agent_driver,
     apply_queue,
     browser_session,
-    budget_guard,
     circuit_breaker,
     linkedin_router,
     linkedin_session,
@@ -382,7 +381,6 @@ class ApplyStubs(Patch):
         self.set(runner, "apply_preflight", lambda result: True)
         self.set(submission_audit, "write_audit_record", lambda **k: None)
         self.set(upload_names, "prepare", lambda jid, path, kind: path)
-        self.set(budget_guard, "write_resume_marker", lambda *a, **k: None)
         self.set(linkedin_session, "confirm_signed_out", _boom("feed probe"))
         real_preflight = preflight.check_job_open
 
@@ -441,7 +439,7 @@ def t4_single_worker() -> None:
     with ApplyStubs() as st, Session() as s:
         check("blocklisted employer is not in the apply queue",
               rows["blocked"] not in [j.id for j in list_jobs_to_apply(s)])
-        result = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(s)
     by_job = {jid: (url, prompt) for _, jid, url, prompt in st.agent_calls}
     for k in ("linkedin", "greenhouse", "workday", "icims", "ashby"):
         check(f"{k}: agent handed its job_url", by_job.get(rows[k], ("",))[0] == url_of[k], str(by_job.get(rows[k])))
@@ -466,7 +464,7 @@ def t4_single_worker() -> None:
     gh = seed(Session, **queued(job_url=GH, company_name="Northwind Labs", module3_fit_score=5))
     li = seed(Session, **queued(job_url=LI.format(21), company_name="Treyco", module3_fit_score=4))
     with ApplyStubs(session_state="signed_out") as st, Session() as s:
-        result = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(s)
     applied = [jid for _, jid, _, _ in st.agent_calls]
     check("signed-out browser: the direct Greenhouse job still applied", applied == [gh], str(applied))
     check("signed-out browser: stopped at the LinkedIn listing, uncharged",
@@ -501,7 +499,7 @@ def t5_parallel() -> None:
     with ApplyStubs(routes=routes) as st:
         def go(w):
             with Session() as s:
-                runner.run_module4(s, worker=w, budget_check=lambda: budget_guard.decide(None, 1.0))
+                runner.run_module4(s, worker=w)
 
         threads = [threading.Thread(target=go, args=(w,), name=w.name) for w in workers]
         for t in threads:

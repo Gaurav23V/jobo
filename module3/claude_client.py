@@ -31,6 +31,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from module3.claude_auth import ClaudeAuthError, is_auth_error
+from policy import model_limits
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,70 @@ DEFAULT_MODEL = "sonnet"
 DEFAULT_EFFORT = "low"
 DEFAULT_TIMEOUT_SEC = 300
 MAX_ATTEMPTS = 3
+
+
+class ClaudeLimitError(RuntimeError):
+    """`claude -p` says the subscription is out of usage (session / weekly / usage limit).
+
+    Never retried: a second call a few seconds later gets the same answer. `until` is the
+    reset time the message names (aware UTC datetime), None when it names none. The caller
+    (module3/llm.py) blocks the subscription until then and switches to the fallback model."""
+
+    def __init__(self, message: str, until=None):
+        super().__init__(message)
+        self.message = message
+        self.until = until
+
+
+# Longest `result` text of a NON-error envelope still scanned for the limit wording: a real
+# limit notice is one short line, a model answer that merely quotes a job description is not.
+_LIMIT_SCAN_MAX_CHARS = 500
+
+
+def _load_envelope(stdout: str | None) -> dict | None:
+    try:
+        envelope = json.loads(stdout or "")
+    except ValueError:
+        return None
+    return envelope if isinstance(envelope, dict) else None
+
+
+def detect_limit(stdout: str | None, stderr: str | None) -> ClaudeLimitError | None:
+    """The subscription-limit error hiding in a failed `claude -p` call, or None.
+
+    UNVERIFIED: the exact wording, exit code and stream of `claude -p`'s limit notice are not
+    captured anywhere in this repo (the CLI binary carries "You've hit your session limit",
+    "You've hit your limit", "usage limit reached" ...). So this is deliberately robust: the
+    envelope's `result`, stdout and stderr are all scanned, whatever the exit code and whether
+    or not `is_error` is set (policy.model_limits.find_subscription_limit).
+
+    Only call it for a call that produced NO usable answer. An answer that merely quotes the
+    words (a job description about "usage limit reached") must never be read as a limit:
+      * a JSON envelope with `is_error` set: its `result` (and stderr) are scanned;
+      * a JSON envelope without `is_error` and without structured output (the answer was
+        unparseable): only a short `result` is scanned, plus stderr;
+      * anything else (plain text or empty stdout): stdout and stderr are scanned.
+    """
+    envelope = _load_envelope(stdout)
+    if envelope is not None:
+        if not envelope.get("is_error") and envelope.get("structured_output") is not None:
+            return None
+        result = str(envelope.get("result") or "")
+        if not envelope.get("is_error") and len(result.strip()) > _LIMIT_SCAN_MAX_CHARS:
+            result = ""
+        texts = [result, stderr]
+    else:
+        texts = [stdout, stderr]
+    line = model_limits.find_subscription_limit(*texts)
+    if line is None:
+        return None
+    until = model_limits.parse_reset_text(line)
+    if until is None:
+        for text in texts:
+            until = model_limits.parse_reset_text(text)
+            if until is not None:
+                break
+    return ClaudeLimitError(line, until)
 
 
 _JSON_BLOCK_RE = re.compile(r"[\[{].*[\]}]", re.DOTALL)
@@ -74,6 +139,9 @@ def extract_json(raw: str) -> str:
 
 
 def _claude_bin() -> str:
+    explicit = os.environ.get("JOBO_CLAUDE_BIN", "").strip()  # tests point it at a fake `claude`
+    if explicit:
+        return explicit
     path = shutil.which("claude")
     if not path:
         raise RuntimeError("claude CLI not found on PATH; install Claude Code first.")
@@ -214,12 +282,27 @@ def generate_structured(
                     message = f"claude exited {proc.returncode}: {(proc.stderr or '')[:500]}"
                     if is_auth_error(proc.stderr):
                         raise ClaudeAuthError(message)
+                    limit = detect_limit(proc.stdout, proc.stderr)
+                    if limit is not None:
+                        raise limit
                     raise RuntimeError(message)
-                return parse_response(proc.stdout or "", response_model)
+                try:
+                    return parse_response(proc.stdout or "", response_model)
+                except (ClaudeAuthError, ClaudeLimitError):
+                    raise
+                except Exception:
+                    limit = detect_limit(proc.stdout, proc.stderr)
+                    if limit is not None:
+                        raise limit
+                    raise
             except ClaudeAuthError:
                 # The login is gone: a retry two seconds later gets the same
                 # answer (GHO-77: 3 calls a job, 462 for nothing). The runner
                 # stops the stage after a few of these.
+                raise
+            except ClaudeLimitError:
+                # Out of usage: a retry gets the same answer. The caller blocks the
+                # subscription and switches to the fallback model.
                 raise
             except subprocess.TimeoutExpired:
                 last_err = f"timeout after {call_timeout()}s"

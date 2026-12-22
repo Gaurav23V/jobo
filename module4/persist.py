@@ -16,6 +16,13 @@ def _stamp_outcome(job: JobModel) -> None:
     )
 
 
+def record_model(session: Session, job: JobModel, model: str) -> None:
+    """Store the model that ran this job's apply attempt (module4_model)."""
+    job.module4_model = model
+    session.add(job)
+    session.commit()
+
+
 def mark_applied(
     session: Session,
     job: JobModel,

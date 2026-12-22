@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.database import get_session  # noqa: E402
 from db.models import JobModel  # noqa: E402
-from module4 import browser_session, budget_guard, opencode_driver, query, runner  # noqa: E402
+from module4 import browser_session, opencode_driver, query, runner  # noqa: E402
 
 
 def main() -> int:
@@ -68,7 +68,7 @@ def main() -> int:
 
         try:
             result = runner.run_module4(
-                session, dry_run=True, budget_check=lambda: budget_guard.decide(None, 1.0)
+                session, dry_run=True
             )
         except AssertionError as e:
             failures.append(f"blocked job reached live machinery: {e}")

@@ -12,6 +12,7 @@ Run: bash scripts/run_regression_tests.sh test_run_report
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from datetime import datetime
@@ -322,7 +323,7 @@ def section_clustering(tmp: Path) -> None:
     verdicts.write_text(json.dumps({
         "ts": "2026-01-01T04:40:00Z", "overall": "OK",
         "stages": [{"stage": "apply", "verdict": "OK"}],
-        "budget": {"gate": "triage", "decision": "PROCEED", "utilization": 0.2, "threshold": 0.5},
+        "auth": {"gate": "triage", "decision": "OK"},
         "log": str(log.resolve()),
     }) + "\n")
 
@@ -413,9 +414,31 @@ def section_clustering(tmp: Path) -> None:
 
     section_ledger_cli(tmp)
 
+    print("\n4b. which model ran the jobs, and both models out")
+    models_log = tmp / "run_20260103_1000.log"
+    models_log.write_text(
+        "[2026-01-03 10:00:00] === apply starting ===\n"
+        "  Models:             claude-agent/sonnet x2, opencode-go/deepseek-v4.1-flash x5\n"
+        "  MODELS OUT OF USAGE: Both models are out of usage (Sonnet until 14:00, DeepSeek until 12:00); stopped\n"
+        "[2026-01-03 10:30:00] === run complete, failed=0 ===\n")
+    old_state = os.environ.get("JOBO_OPENCODE_STATE_DIR")
+    os.environ["JOBO_OPENCODE_STATE_DIR"] = str(tmp / "models-state")
+    try:
+        text = rr.render_text(rr.build_report(session, models_log, update_ledger=False))
+    finally:
+        if old_state is None:
+            os.environ.pop("JOBO_OPENCODE_STATE_DIR", None)
+        else:
+            os.environ["JOBO_OPENCODE_STATE_DIR"] = old_state
+    check("run report: jobs per model", "Models (jobs each ran): apply DeepSeek 5, Sonnet 2" in text, text)
+    check("run report: both out, jobs left queued",
+          "apply stopped: Both models are out of usage (Sonnet until 14:00, DeepSeek until 12:00); "
+          "jobs left queued, nothing charged" in text, text)
+    check("run report: no budget wording", "budget" not in text.lower(), text)
+
     print("\n5. text output caps at 15 clusters")
     many = rr.RunReport(
-        run_log="x.log", run_ts="t", overall="OK", stages=[], budget=None,
+        run_log="x.log", run_ts="t", overall="OK", stages=[], models={},
         funnel={"apply_rate": None, "submitted": 0, "still_open": 0, "stuck": 0,
                 "not_attempted": 0, "closed": 0},
         job_source="", jobs_touched=0, jobs_attempted=0, outcomes={},

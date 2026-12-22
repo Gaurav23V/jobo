@@ -15,8 +15,13 @@ def apply_phase1_fit(
     highlighted_projects_json: str,
     should_apply: bool,
     dry_run: bool,
+    model: str | None = None,
 ) -> None:
     job.module3_fit_score = fit_score
+    if model:
+        # Which model wrote this score ("claude/sonnet", "opencode-go/deepseek-v4.1-flash"):
+        # same commit as the score, so a score never exists without its model.
+        job.module3_model = model
     job.module3_fit_reasoning = reasoning
     job.module3_highlighted_projects = highlighted_projects_json
     # A job module4 has already permanently dropped (exhausted its retry

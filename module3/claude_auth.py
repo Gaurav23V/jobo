@@ -1,7 +1,7 @@
 """Can Claude authenticate at all? (GHO-77)
 
 On 22 Oct the host's Claude login had expired hours before the 10:00 run. The
-budget gate read that as "usage unreadable" and proceeded, triage spent 462
+pipeline's pre-run check read that as "unreadable" and proceeded, triage spent 462
 `claude -p` calls (3 per job) on "Failed to authenticate: OAuth session expired
 and could not be refreshed", and still reported OK.
 
@@ -19,13 +19,15 @@ jobo's.
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-
-from module4 import budget_guard
 
 # What `claude` prints when it cannot authenticate. Kept specific to the
 # Claude CLI and the Anthropic API, because run-report also scans whole run
@@ -40,7 +42,9 @@ AUTH_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# `jobo budget-gate` and `jobo triage` exit status for "Claude can't
+CREDENTIALS_RELPATH = ".claude/.credentials.json"
+
+# The auth check's and `jobo triage`'s exit status for "Claude can't
 # authenticate" (EX_NOPERM). daily_pipeline.sh stops the run on it.
 AUTH_EXIT = 77
 PROBE_TIMEOUT_SEC = 90
@@ -54,6 +58,63 @@ class ClaudeAuthError(RuntimeError):
 
 def is_auth_error(text: str | None) -> bool:
     return bool(text and AUTH_ERROR_RE.search(text))
+
+
+def _passwd_home() -> Path:
+    # Not Path.home()/$HOME: this process may run with HOME already
+    # redirected (e.g. inside an agent sandbox or the regression harness).
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def credentials_path(host_home: Path | None = None) -> Path:
+    return (host_home or _passwd_home()) / CREDENTIALS_RELPATH
+
+
+def read_access_token(host_home: Path | None = None) -> str | None:
+    """The OAuth access token in the credentials file, or None when there is none or it has
+    expired (a refresh is Claude Code's job, not ours). Reads a local file only."""
+    path = credentials_path(host_home)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    oauth = (data.get("claudeAiOauth") if isinstance(data, dict) else None) or {}
+    token = oauth.get("accessToken")
+    expires_at = oauth.get("expiresAt")
+    if not token:
+        return None
+    if expires_at and time.time() * 1000 >= expires_at:
+        return None
+    return token
+
+
+def _ms_to_iso(ms) -> str:
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "?"
+
+
+def token_problem(host_home: Path | None = None) -> str:
+    """Why read_access_token() found no usable token (GHO-77): no file, no
+    token, or expired (and when). Never includes the token itself."""
+    path = credentials_path(host_home)
+    try:
+        data = json.loads(path.read_text())
+    except OSError:
+        return f"no credentials file at {path}"
+    except json.JSONDecodeError:
+        return f"credentials file {path} is not JSON"
+    oauth = (data.get("claudeAiOauth") if isinstance(data, dict) else None) or {}
+    if not oauth.get("accessToken"):
+        return f"no OAuth access token in {path}"
+    msg = f"OAuth access token in {path} expired at {_ms_to_iso(oauth.get('expiresAt'))}"
+    refresh_expires = oauth.get("refreshTokenExpiresAt")
+    if not oauth.get("refreshToken"):
+        msg += ", and there is no refresh token"
+    elif refresh_expires and time.time() * 1000 >= refresh_expires:
+        msg += f", refresh token expired at {_ms_to_iso(refresh_expires)}"
+    return msg
 
 
 def _one_line(text: str, limit: int = 300) -> str:
@@ -127,9 +188,9 @@ def classify_probe(returncode: int, stdout: str, stderr: str) -> tuple[bool | No
 
 
 def check_auth(host_home: Path | None = None, *, probe=None) -> AuthCheck:
-    if budget_guard.read_access_token(host_home):
+    if read_access_token(host_home):
         return AuthCheck("OK", "unexpired OAuth token in the credentials file")
-    why = budget_guard.token_problem(host_home)
+    why = token_problem(host_home)
     ok, detail = (probe or probe_claude)()
     if ok:
         return AuthCheck("PROBED_OK", f"{why}; a probe call went through", probed=True)

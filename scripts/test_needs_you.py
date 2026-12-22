@@ -58,7 +58,7 @@ import main as jobo_main  # noqa: E402
 from db import database  # noqa: E402
 from db.models import JobModel  # noqa: E402
 from module4 import (  # noqa: E402
-    address_wall, agent_driver, apply_queue, blockers, budget_guard, captcha_walls, circuit_breaker, google_forms,
+    address_wall, agent_driver, apply_queue, blockers, captcha_walls, circuit_breaker, google_forms,
     identity_walls, needs_you, parallel, plan, preflight, prompts_tools, query, runner, sent_park,
 )
 from module3 import persist as m3persist, query as m3query  # noqa: E402
@@ -188,7 +188,7 @@ def run_with(session, outcomes: dict, **kw):
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
+        result = runner.run_module4(session, **kw)
     result.spawned, result.prompts, result.breaker_failures = spawned, prompts, breaker_failures
     return result
 
@@ -1164,7 +1164,7 @@ def test_named_and_requeue():
         with patch.object(parallel.query, "list_jobs_to_apply", side_effect=spy_list), \
              patch.object(runner, "apply_preflight", return_value=True):
             try:
-                parallel.run_parallel(s, form_workers=2, job_ids=[601, 602], budget_check=lambda: budget_guard.decide(None, 1.0))
+                parallel.run_parallel(s, form_workers=2, job_ids=[601, 602])
             except _Stop:
                 pass
         check("run_parallel --job-ids hands the NAMED ids to the queue query (so a listed job is not filtered out first)",

@@ -94,8 +94,8 @@ MAX_PASSWORD_FILLS = 16
 
 # Every action that could have changed what the site has received is counted, before it runs, in
 # self.actions (click, click_button, press_key, solve_slider, upload_file, and the keys and mouse presses
-# set_field's helpers send). The driver re-runs a job on another model after a quota error ONLY when
-# the total is zero (module4/opencode_driver.should_rerun_on_fallback).
+# set_field's helpers send). The driver re-runs a job on another model after a usage limit ONLY when
+# the total is zero (module4/opencode_driver.model_to_switch_to).
 
 _ACTIVE: list = []  # the ToolServer whose set_field/upload calls the CDP hook reports to
 

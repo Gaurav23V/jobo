@@ -3,7 +3,8 @@
 
 Real `opencode run`, the real tool server and a real headless Chrome, but the model is a
 FAKE provider on 127.0.0.1 (scripts/opencode_fake_provider.py) that does what the script
-says and then answers `insufficient_quota`. The "employer" is a local server that counts
+says and then answers with a usage limit (`insufficient_quota`, or OpenCode Go's limit with
+its retry-after header). The "employer" is a local server that counts
 how many times the form was posted. No real model, site, account or personal data
 (JOBO_PERSONAL_DIR is pinned to personal.example).
 
@@ -11,13 +12,16 @@ For every way the primary model can act before its quota error, the driver must 
 the job on the fallback model once it acted (Next / Confirm / Done / Review / Complete
 buttons by click and by label, Enter before anything was typed, Space on a focused submit
 button, "Submit application"), and must park the job as "may have been sent". When the primary
-only looked or typed, the job IS re-run on the fallback and posted once. After every variant no
+only looked or typed, the job IS re-run on the fallback and posted once. `back` checks that a
+job returns to the primary once the reset time has passed; `reverse` that the fallback's own
+limit sends an untouched job back to the primary. After every variant no
 tool-server process of this test may be left running.
 
   uv run python scripts/test_opencode_fallback_e2e.py [variant ...]
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -26,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -45,6 +50,7 @@ import opencode_fake_provider as fakeprov  # noqa: E402
 import test_opencode_apply_e2e as e2e  # noqa: E402
 from module4 import agent_driver, browser_session, prompts_tools  # noqa: E402
 from module4 import opencode_driver as od  # noqa: E402
+from policy import model_limits  # noqa: E402
 
 browser_session.ensure_browser_running = browser_session.ensure_healthy = lambda *a, **k: None  # never the production browser
 agent_driver.DEBUG_LOG_DIR = WORK / "apply_debug"
@@ -61,10 +67,14 @@ FORMS = {
     "enter": '<input name=name value="Alex Example" autofocus><button type=submit>Proceed</button>',
     "space": '<button type=submit autofocus>Continue</button>',
     "submit": '<input name=name value="Alex Example"><button type=submit>Submit application</button>',
+    "go_clean": '<input name=name value="Alex Example"><button type=submit>Submit application</button>',
+    "go_midform": '<input name=name value="Alex Example"><button type=submit>Next</button>',
+    "back": '<input name=name value="Alex Example"><button type=submit>Submit application</button>',
+    "reverse": '<input name=name value="Alex Example"><button type=submit>Submit application</button>',
 }
 # variant -> (what the primary does as its second turn, whether the job may be re-run on the fallback)
 LABEL = {"confirm": "Confirm", "done": "Done", "complete": "Complete", "submit": "Submit application"}
-NO_ACTION = {"clean", "typing"}
+NO_ACTION = {"clean", "typing", "go_clean"}
 posts: list[float] = []
 T0 = time.monotonic()
 
@@ -93,6 +103,14 @@ class Employer(BaseHTTPRequestHandler):
         self._send(f"<!doctype html><title>Thanks</title><h1>Application received</h1><p>#{len(posts)}</p>".encode())
 
 
+def expire(model: str) -> None:
+    """As if the block's reset time had been waited out."""
+    path = WORK / "state" / model_limits.BLOCKED_FILE
+    data = json.loads(path.read_text())
+    data["models"][model]["until"] = "2000-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(data))
+
+
 def button_ref(results: list[str]) -> str:
     m = re.search(r'button "[^"]*" \[ref=(e\d+)\]', "\n".join(results))
     return m[1] if m else "e1"
@@ -111,14 +129,28 @@ def main() -> int:
     base = f"http://127.0.0.1:{srv.server_port}"
     current = [""]
 
+    # Which model the script plays as the one that works; the other one runs into its limit.
+    healthy = ["fallback"]
+
+    def submit_form(ctx):
+        if ctx["turn"] == 0:
+            return ("tools", [("jobo_open_url", {"url": f"{base}/form/{current[0]}"})])
+        if ctx["turn"] == 1:
+            return ("tools", [("jobo_click", {"ref": button_ref(ctx["tool_results"])})])
+        if ctx["turn"] == 2:
+            return ("tools", [("jobo_finish", {"status": "submitted", "detail": "submitted the form", "fields_filled": {}})])
+        return ("text", "done")
+
     def primary(ctx):
+        if healthy[0] == "primary":
+            return submit_form(ctx)
         v, url = current[0], f"{base}/form/{current[0]}"
         if ctx["turn"] == 0:
             return ("tools", [("jobo_open_url", {"url": url})])
         if ctx["turn"] == 1:
             if v == "typing":
                 return ("tools", [("jobo_view_page", {})])
-            if v in ("next", "review"):
+            if v in ("next", "review", "go_midform"):
                 return ("tools", [("jobo_click", {"ref": button_ref(ctx["tool_results"])})])
             if v in LABEL:
                 return ("tools", [("jobo_click_button", {"label": LABEL[v]})])
@@ -126,17 +158,13 @@ def main() -> int:
                 return ("tools", [("jobo_press_key", {"key": "Enter"})])
             if v == "space":
                 return ("tools", [("jobo_press_key", {"key": "Space"})])
-        return ("quota", None)
+        return ("go-limit", 2289) if v.startswith("go_") else ("quota", None)
 
     def fallback(ctx):
-        url = f"{base}/form/{current[0]}"
-        if ctx["turn"] == 0:
-            return ("tools", [("jobo_open_url", {"url": url})])
-        if ctx["turn"] == 1:
-            return ("tools", [("jobo_click", {"ref": button_ref(ctx["tool_results"])})])
-        if ctx["turn"] == 2:
-            return ("tools", [("jobo_finish", {"status": "submitted", "detail": "fallback submitted the form", "fields_filled": {}})])
-        return ("text", "done")
+        if healthy[0] == "primary":
+            expire("fake/primary")  # the primary's reset time passes while this job is on the fallback
+            return ("go-limit", 2289)
+        return submit_form(ctx)
 
     fake = fakeprov.Fake({"primary": primary, "fallback": fallback}, WORK / "reqs")
     real_build = fakeprov.patch_config(fake)
@@ -162,6 +190,12 @@ def main() -> int:
             reports.clear()
             shutil.rmtree(WORK / "state", ignore_errors=True)
             fake.requests.clear()
+            healthy[0] = "fallback"
+            if v in ("back", "reverse"):
+                model_limits.record_limit("fake/primary", "limit", stage="apply")
+                if v == "back":
+                    expire("fake/primary")
+                healthy[0] = "primary"
             user = prompts_tools.user_prompt(job_id=JOB_ID, company="Local Co", title="Eng", url=f"{base}/form/{v}",
                                              resume_path=resume, cover_path=None,
                                              step_budget=agent_driver.step_budget(is_retry=False, budget_boost=False))
@@ -175,13 +209,22 @@ def main() -> int:
                     break
                 time.sleep(0.1)
                 leftovers = [p for p in tool_servers() if p not in before]
-            if v in NO_ACTION:
+            until = model_limits.blocked_until("fake/primary")
+            if v == "back":
+                ok = len(posts) == 1 and set(models_asked) == {"primary"} and outcome.status == "submitted"
+                want = "after the reset the job runs on the primary again, form posted once"
+            elif v == "reverse":
+                ok = (len(posts) == 1 and models_asked[:1] == ["fallback"] and "primary" in models_asked
+                      and outcome.status == "submitted" and model_limits.blocked_until("fake/fallback") is not None)
+                want = "the fallback's limit sends the untouched job back to the primary, posted once"
+            elif v in NO_ACTION:
                 ok = (len(posts) == 1 and "fallback" in models_asked and outcome.status == "submitted"
-                      and not outcome.may_have_been_sent)
-                want = "re-run on the fallback, form posted once"
+                      and not outcome.may_have_been_sent and until is not None
+                      and (not v.startswith("go_") or (until - datetime.now(timezone.utc)).total_seconds() > 2000))
+                want = "re-run on the fallback, form posted once, the primary blocked until its reset"
             else:
                 ok = (len(posts) <= 1 and "fallback" not in models_asked and outcome.may_have_been_sent
-                      and outcome.status != "submitted")
+                      and outcome.usage_limit and outcome.status != "submitted")
                 want = "NOT re-run on the fallback, job flagged may_have_been_sent, form posted at most once"
             ok = ok and not leftovers
             failures += not ok

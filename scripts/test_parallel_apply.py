@@ -52,11 +52,11 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
+from policy import model_limits  # noqa: E402
 from module4 import (  # noqa: E402
     agent_driver,
     apply_queue,
     browser_session,
-    budget_guard,
     linkedin_router,
     parallel,
     preflight,
@@ -75,6 +75,7 @@ def check(name: str, ok: bool, extra: str = "") -> None:
 
 
 TMP = Path(tempfile.mkdtemp(prefix="gho5_"))
+os.environ["JOBO_OPENCODE_STATE_DIR"] = str(TMP / "state")  # no real block file is read or written
 
 
 def new_queue(tag: str) -> apply_queue.ApplyQueue:
@@ -222,7 +223,6 @@ class Stubs:
         self._set(linkedin_router, "resolve", lambda cdp, url: self.routes[int(url.rstrip("/").rsplit("/", 1)[-1])])
         self._set(submission_audit, "write_audit_record", lambda **k: None)
         self._set(upload_names, "prepare", lambda jid, path, kind: path)
-        self._set(budget_guard, "write_resume_marker", lambda *a, **k: None)
 
         def agent(**kw):
             name = threading.current_thread().name
@@ -263,7 +263,7 @@ def make_db(tag: str, n: int):
     return Session
 
 
-def run_workers(tag: str, Session, n_jobs: int, form_workers: int, budget_check=None):
+def run_workers(tag: str, Session, n_jobs: int, form_workers: int):
     q = new_queue(tag)
     q.create_run([(i, f"Employer {i}") for i in range(1, n_jobs + 1)])
     workers = [parallel.Worker("li", parallel.ROLE_LINKEDIN, q, form_workers=form_workers, poll_sec=0.02)]
@@ -275,8 +275,7 @@ def run_workers(tag: str, Session, n_jobs: int, form_workers: int, budget_check=
 
     def go(w):
         with Session() as s:
-            results[w.name] = runner.run_module4(
-                s, worker=w, budget_check=budget_check or (lambda: budget_guard.decide(None, 1.0)))
+            results[w.name] = runner.run_module4(s, worker=w)
 
     threads = [threading.Thread(target=go, args=(w,), name=w.name) for w in workers]
     for t in threads:
@@ -330,31 +329,47 @@ def t7_full_run() -> None:
     check("queue fully done", all(r["state"] == "done" for r in q.rows()), str(q.counts()))
 
 
-def t8_budget_stop() -> None:
-    print("[8] budget stop mid-run")
+def t8_models_out_stop() -> None:
+    print("[8] both models run out mid-run: every lane stops, the rest stays queued")
     n = 24
-    Session = make_db("budget", n)
+    Session = make_db("models", n)
     calls = {"n": 0}
     lock = threading.Lock()
 
-    def budget():
+    def outcome(jid, url):
         with lock:
             calls["n"] += 1
-            over = calls["n"] > 14
-        return budget_guard.decide(0.80 if over else 0.50, 0.75)
+            out = calls["n"] == 8
+        if not out:
+            return agent_driver.ApplyOutcome(status="submitted", detail="ok", model="claude-agent/sonnet")
+        model_limits.block_model(model_limits.primary_model(), "session limit")
+        model_limits.block_model(model_limits.fallback_model(), "go limit")
+        return agent_driver.ApplyOutcome(
+            status="stuck", detail="agent produced no verdict; the model provider says the account is out of usage",
+            model="opencode-go/deepseek-v4.1-flash", usage_limit=True)
 
-    with Stubs(routes_for(n)) as st:
-        q, results = run_workers("budget", Session, n, form_workers=3, budget_check=budget)
+    try:
+        with Stubs(routes_for(n), outcome) as st:
+            q, results = run_workers("models", Session, n, form_workers=3)
+    finally:
+        (model_limits.state_dir() / model_limits.BLOCKED_FILE).unlink(missing_ok=True)
     applied = [jid for _, jid, _ in st.calls]
-    check("stopped before the queue was done", len(applied) < n - 1, f"{len(applied)} applied")
-    check("no job applied twice", len(applied) == len(set(applied)))
-    check("every worker reported the budget stop or saw the stop flag",
-          any(r.budget_exhausted for r in results.values()) and q.stop_reason() is not None)
+    check("stopped before the queue was done", len(applied) < n - 1, f"{len(applied)} agent runs")
+    check("no job reached an agent twice", len(applied) == len(set(applied)))
+    check("a lane reported the stop and the stop flag is set",
+          any(r.models_out for r in results.values()) and q.stop_reason() is not None)
     stuck = [r for r in q.rows() if r["state"] in ("claimed", "resolving")]
     check("no claim left dangling", not stuck, str(stuck))
     with Session() as s:
-        applied_db = {j.id for j in s.query(JobModel).filter(JobModel.applied.is_(True))}
-    check("DB applied set equals agent calls", applied_db == set(applied), f"{applied_db ^ set(applied)}")
+        rows = {j.id: j for j in s.query(JobModel)}
+    check("nobody was charged an attempt", all(not rows[i].module4_attempts for i in rows))
+    applied_db = {i for i, j in rows.items() if j.applied}
+    check("every other job stays queued", len(applied_db) == sum(r.submitted for r in results.values())
+          and all(rows[i].should_apply for i in rows if i not in applied_db and i != 7))  # 7: closed listing
+    total = parallel._merge({k: parallel.result_to_json(v) for k, v in results.items()})
+    check("merged: the message once, the counts per model, no infrastructure failure",
+          total.models_out.startswith("Both models are out of usage") and total.infra_failures == 0
+          and total.model_counts == {"claude-agent/sonnet": total.submitted}, f"{total.models_out} {total.model_counts}")
 
 
 def t9_reroute() -> None:
@@ -491,7 +506,7 @@ def t10_router_keeps_browser_alive() -> None:
 
 def main() -> int:
     for t in (t1_concurrent_claims, t2_exclusivity, t3_release_finish, t4_reroute_once,
-              t5_otp_ledger, t6_families, t7_full_run, t8_budget_stop, t9_reroute,
+              t5_otp_ledger, t6_families, t7_full_run, t8_models_out_stop, t9_reroute,
               t11_misread_breaker, t10_router_keeps_browser_alive):
         t()
     print()

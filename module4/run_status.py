@@ -45,7 +45,7 @@ from sqlalchemy.orm import Session
 
 from db.models import JobModel, JobReplyModel
 from module3.claude_auth import FIX_HINT
-from module4 import application_caps, email_apply, needs_you
+from module4 import application_caps, email_apply, model_usage, needs_you
 from module4 import run_report as rr
 from module4.funnel import compute_funnel, run_window_from_log
 from policy import job_filters
@@ -84,8 +84,7 @@ STAMP_FMT = "%Y%m%d_%H%M"
 OVERALL_WORDS = {
     "OK": "every stage finished fine",
     "FAILED": "finished, but a stage had a problem",
-    "SKIPPED_BUDGET": "skipped: the Claude usage limit was already reached, nothing ran",
-    "STOPPED_BUDGET": "stopped early: the Claude usage limit was reached before scoring",
+    "STOPPED_MODELS_OUT": "finished early: both models were out of usage, so some jobs are left queued",
     "SKIPPED_OVERLAP": "skipped: the previous run was still going",
     "FAILED_GMAIL_AUTH": "stopped: Gmail sign-in expired",
     "FAILED_CLAUDE_AUTH": "stopped: Claude sign-in expired",
@@ -94,9 +93,8 @@ OVERALL_WORDS = {
 SHORT_OVERALL = {
     "OK": "ok",
     "FAILED": "had problems",
-    "SKIPPED_BUDGET": "skipped",
     "SKIPPED_OVERLAP": "skipped",
-    "STOPPED_BUDGET": "stopped",
+    "STOPPED_MODELS_OUT": "models out",
     "FAILED_GMAIL_AUTH": "sign-in failed",
     "FAILED_CLAUDE_AUTH": "sign-in failed",
 }
@@ -109,7 +107,6 @@ REASON_WORDS = {
     job_filters.REASON_LOW_PAY: "low pay",
 }
 SKIP_WORDS = {
-    "SKIPPED_BUDGET": "usage limit reached",
     "SKIPPED_OVERLAP": "the previous run was still going",
 }
 STAGE_NAMES = {
@@ -187,6 +184,7 @@ class RunStatus:
     triage: dict | None = None
     apply: dict | None = None
     replies: dict | None = None
+    models: dict | None = None  # which model ran how many jobs, when jobo switched (model_usage)
     needs_you: list[dict] = field(default_factory=list)
     also_stuck: list[dict] = field(default_factory=list)  # stuck this run, only you can fix, NOT on the needs-you list
     problems: list[str] = field(default_factory=list)
@@ -731,6 +729,8 @@ def build_status(
             "set_aside": {},
         }
 
+    st.models = model_usage.summary(run.path, start, end if finished else now)
+
     # --- what the database knows (read-only)
     seen = rr.jobs_from_log(run.path)
     if session is None:
@@ -768,6 +768,10 @@ def build_status(
             )
 
     # --- problems
+    models_out = st.models["out"]
+    for stage, why in models_out.items():
+        st.problems.append(f"{STAGE_NAMES.get(stage, stage)}: stopped, {why}; "
+                           "the jobs it did not reach stay queued, nothing was charged")
     for stg in st.stages:
         v = str(stg.get("verdict"))
         name = STAGE_NAMES.get(str(stg.get("stage")), str(stg.get("stage")))
@@ -775,7 +779,10 @@ def build_status(
             continue
         if v in ("FAILED_CLAUDE_AUTH", "FAILED_GMAIL_AUTH") or (stg.get("stage") == "claude_auth" and v == "FAILED"):
             continue  # reported once below with the fix
-        if v == "DEGRADED":
+        if v == "MODELS_OUT":
+            if str(stg.get("stage")) not in models_out:
+                st.problems.append(f"{name}: stopped, both models were out of usage; jobs are left queued")
+        elif v == "DEGRADED":
             st.problems.append(f"{name}: finished, but with trouble (the run log has the details)")
         elif v.startswith("SKIPPED"):
             why = SKIP_WORDS.get(v) or v.removeprefix("SKIPPED_").replace("_", " ").lower()
@@ -789,7 +796,7 @@ def build_status(
             if info["status"] in ("failed", "degraded"):
                 what = "finished, but with trouble" if info["status"] == "degraded" else "failed"
                 st.problems.append(f"{STAGE_NAMES.get(name, name)}: {what} (see the run log)")
-    if overall in ("SKIPPED_BUDGET", "STOPPED_BUDGET", "SKIPPED_OVERLAP"):
+    if overall == "SKIPPED_OVERLAP":
         st.problems.append(OVERALL_WORDS[overall])
     if overall == "FAILED_GMAIL_AUTH" or facts.gmail_auth:
         st.problems.append("Gmail sign-in expired: run `uv run python auth_manual.py`")
@@ -901,6 +908,7 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
         if a["closed"]:
             bits.append(_plural(a["closed"], "dead listing"))
         what.append("Apply: " + ", ".join(bits))
+    what += model_usage.lines(st.models)
     if what:
         lines.append("What happened")
         lines += [f"  {w}" for w in what]

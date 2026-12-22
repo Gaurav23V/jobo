@@ -36,7 +36,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, application_caps, blockers, budget_guard, query, run_report, runner  # noqa: E402
+from module4 import agent_driver, application_caps, blockers, query, run_report, runner  # noqa: E402
 
 AMAZON = "www.amazon.jobs"
 OTHER = "boards.greenhouse.io"
@@ -104,7 +104,7 @@ def _run(s, outcome, **kw):
         st.enter_context(patch.object(runner.linkedin_session, "check_session",
                                       return_value=runner.linkedin_session.SessionState("signed_in", "test")))
         st.enter_context(patch.object(runner.time, "sleep"))
-        res = runner.run_module4(s, budget_check=lambda: budget_guard.decide(None, 1.0), **kw)
+        res = runner.run_module4(s, **kw)
     return res, spawned, prompts
 
 

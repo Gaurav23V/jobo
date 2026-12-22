@@ -6,8 +6,8 @@ Covers:
   * module4/blockers.py: failures a retry cannot fix
   * policy/paused_sites.py: temporarily paused ATS sites
   * agent_driver.step_budget: first / retry / escalated budgets
-  * runner: drop not-retryable jobs, park paused-site jobs, stop the stage on
-    a model usage limit or 3 infrastructure failures in a row
+  * runner: drop not-retryable jobs, park paused-site jobs, stop the stage when
+    both models are out of usage or after 3 infrastructure failures in a row
 
 Offline: temporary SQLite DB, no browser, no model calls, no subprocesses.
 """
@@ -23,13 +23,15 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+# No real model block file: a real out-of-usage block must not change what this suite does.
+os.environ["JOBO_OPENCODE_STATE_DIR"] = tempfile.mkdtemp(prefix="jobo-state-")
 
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
-from module4 import agent_driver, blockers, budget_guard, needs_you, preflight, query, runner  # noqa: E402
+from module4 import agent_driver, blockers, needs_you, preflight, query, runner  # noqa: E402
 from module4.guards import snapshot_filter as sf, tab_keeper as tk  # noqa: E402
 from policy import paused_sites  # noqa: E402
 
@@ -337,7 +339,7 @@ def run_with(session, outcomes: dict):
         st.enter_context(patch.object(runner.constants, "apply_delay_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "delay_jitter_seconds", return_value=0))
         st.enter_context(patch.object(runner.constants, "max_jobs_per_run", return_value=0))
-        result = runner.run_module4(session, budget_check=lambda: budget_guard.decide(None, 1.0))
+        result = runner.run_module4(session)
     return result, spawned
 
 
@@ -484,12 +486,13 @@ def test_runner_controls():
     try:
         for jid in range(10, 16):
             add_job(session, jid)
-        limit_detail = ("agent produced no verdict; last output: Claude didn't answer after 3 attempts. "
-                        "Provider said: You've hit your session limit · resets 3:20am")
-        outcomes = {jid: Outcome(status="stuck", detail=limit_detail) for jid in range(10, 16)}
-        result, spawned = run_with(session, outcomes)
-        check("usage limit stops the stage at the FIRST hit", len(spawned) == 1, f"spawned {spawned}")
-        check("stop is reported", any("usage limit" in d for d in result.details))
+        limit_detail = ("agent produced no verdict; the model provider says the account is out of usage "
+                        "(hit your usage limit) on opencode-go/deepseek-v4.1-flash")
+        outcomes = {jid: Outcome(status="stuck", detail=limit_detail, usage_limit=True) for jid in range(10, 16)}
+        with patch.object(runner.model_limits, "all_blocked", side_effect=[False, True]):
+            result, spawned = run_with(session, outcomes)
+        check("both models out: the stage stops at the FIRST hit", len(spawned) == 1, f"spawned {spawned}")
+        check("stop is reported", bool(result.models_out) and any("MODELS OUT" in d for d in result.details))
         rows = session.query(JobModel).all()
         check("no job charged an attempt", all((j.module4_attempts or 0) == 0 for j in rows))
     finally:

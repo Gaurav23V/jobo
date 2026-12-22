@@ -17,7 +17,6 @@ import logging
 import random
 import re
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,6 +24,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module3.llm import ModelsOutOfUsage
 from module4 import (
     address_wall,
     agent_driver,
@@ -32,7 +32,6 @@ from module4 import (
     bitwarden,
     blockers,
     browser_session,
-    budget_guard,
     captcha_walls,
     circuit_breaker,
     constants,
@@ -53,7 +52,7 @@ from module4 import (
     submission_audit,
     upload_names,
 )
-from policy import employer_blocklist, paused_sites
+from policy import employer_blocklist, model_limits, paused_sites
 
 logger = logging.getLogger(__name__)
 
@@ -135,10 +134,9 @@ _INFRA_FAILURE_MARKERS = (
     "didn't answer after",
 )
 
-# The model account is out of quota: nothing will work until it resets, so
-# the stage stops at the FIRST one of these instead of walking the queue.
-# On 2026-09-26 Claude's session limit hit mid-run and 101 jobs failed
-# against it one after another.
+# The model account is out of usage: the failure is ours, never the job's. A limit
+# the driver reports (outcome.usage_limit) switches models; this wording also marks
+# a limit that only reached the detail text, so it is not charged.
 _USAGE_LIMIT_MARKERS = (
     "hit your session limit",
     "hit your weekly limit",
@@ -168,16 +166,7 @@ MAX_CONSECUTIVE_INFRA_FAILURES = 3
 MAX_CONSECUTIVE_SIGN_IN_MISREADS = 3
 
 
-# While paused for the 5-hour session window to reset (GHO-22), how often to
-# look at the run's stop flag. Clock seams: tests drive a fake clock.
-SESSION_PAUSE_POLL_SEC = 30.0
-# Blind usage reads (GHO-86): re-read this often while holding claims, and
-# stop the stage if no read succeeds for this long.
-BLIND_POLL_SEC = 60.0
-BLIND_HOLD_MAX_SEC = 900.0
 _monotonic = time.monotonic
-_wall = time.time
-_sleep = time.sleep
 
 
 # Post-submission pacing, per apply host. Until GHO-15 every real submission
@@ -333,15 +322,14 @@ class Module4Result:
     # rest of the queue keeps its attempts (module4/linkedin_session.py).
     linkedin_signed_out: bool = False
     linkedin_signed_out_reason: str = ""
-    # The weekly Claude budget hit the stop threshold (module4/budget_guard.py)
-    # between jobs; the stage stopped cleanly with the in-flight job's own
-    # result already recorded, no attempt charged to anything after it.
-    budget_exhausted: bool = False
-    budget_utilization: float | None = None
-    # The 5-hour session window (GHO-22): times claims paused until it reset,
-    # and why the stage stopped on it when the reset fell past the deadline.
-    session_pauses: int = 0
-    session_limit_stop: str = ""
+    # Every model jobo may use (the subscription model and the fallback) is out of usage:
+    # the stage stopped before starting another job and left the rest queued, uncharged
+    # (module4/opencode_driver.py, policy/model_limits.py). The message names who is back when.
+    models_out: str = ""
+    # Jobs an agent ran this run, per model id; and the limits hit while running
+    # (one line each: which model, when it comes back), for the log and the run report.
+    model_counts: dict[str, int] = field(default_factory=dict)
+    limit_notes: list[str] = field(default_factory=list)
     # The apply agent cannot run (JOBO_APPLY_RUNNER names a removed runner, opencode is
     # missing, not signed in, or does not offer the model: opencode_driver.preflight_problem);
     # the stage did not start, nothing was charged.
@@ -437,8 +425,8 @@ def health_verdict(result: "Module4Result") -> HealthVerdict:
         reasons.append(result.apply_unusable)
     if result.agent_browser_mismatch:
         reasons.append(result.agent_browser_mismatch)
-    if result.session_limit_stop:
-        reasons.append(f"stopped on the Claude 5-hour session limit: {result.session_limit_stop}")
+    # A stage that stopped because both models are out of usage is not unhealthy: nothing
+    # broke and nothing was charged. It has its own exit code and verdict (main.py).
 
     if result.apply_unusable:
         # Not a degraded run: no apply agent could have worked at all.
@@ -498,7 +486,7 @@ def _attach_mismatch_reason(outcome, signout_confirmed) -> str:
 
 _JOB_STATE_FIELDS = (
     "applied", "should_apply", "module4_attempts", "module4_last_status",
-    "module4_closed_at", "module4_submitted_at", "module4_outcome",
+    "module4_closed_at", "module4_submitted_at", "module4_outcome", "module4_model",
 )
 
 
@@ -556,97 +544,17 @@ def _stop_for_linkedin_sign_out(result: "Module4Result", jid, reason: str, left:
     )
 
 
-def _pause_for_session_reset(resets_at, cause, deadline, result, worker, left) -> bool:
-    """Hold claims until the 5-hour window resets. False = the stage stopped.
-
-    Pauses only when the reset leaves real working time before the stage
-    deadline; otherwise (or with no known reset time) stops cleanly, which
-    beats starting agents that die mid-form on the provider's 429.
-    """
-    remaining = left()
-    pause_ok = budget_guard.session_pause_enabled()
-    wait = budget_guard.session_pause_seconds(
-        resets_at, now=_wall(), seconds_to_deadline=deadline - _monotonic()
-    ) if pause_ok else None
-    if wait is None:
-        if not pause_ok:
-            reason = (
-                f"{cause}; the user's rule is to stop at this line, not wait for the reset "
-                f"({resets_at or 'unknown'}), so it stopped with {remaining} job(s) left queued"
-            )
-        else:
-            reason = (
-                f"{cause}; the window resets {resets_at or 'at an unknown time'}, too late "
-                f"for this stage's deadline, so it stopped with {remaining} job(s) left queued"
-            )
-        logger.error("Stopping the apply stage: %s.", reason)
-        result.session_limit_stop = reason
-        result.details.append(f"SESSION STOP: {reason}")
-        if worker is not None:
-            worker.stop_all("5h session limit")
-        return False
-    logger.warning(
-        "%s: pausing claims for %.0f min until the 5h window resets (%s); %d job(s) wait.",
-        cause, wait / 60, resets_at, remaining,
-    )
-    result.session_pauses += 1
-    result.details.append(f"SESSION PAUSE: {cause}; paused {wait / 60:.0f} min until {resets_at}")
-    end = _monotonic() + wait
-    while (rest := end - _monotonic()) > 0:
-        stop = worker.queue.stop_reason() if worker is not None else None
-        if stop:
-            logger.warning("Run stop flag set during the session pause (%s); stopping.", stop)
-            result.details.append(f"session pause ended by the run stop flag ({stop})")
-            return False
-        _sleep(min(rest, SESSION_PAUSE_POLL_SEC))
-    logger.info("5h session pause over; resuming claims.")
-    return True
-
-
-def _read_usage(budget_check, when: str) -> budget_guard.BudgetCheck:
-    """One usage read and its log line. A blind stretch logs its notice once,
-    not an UNREADABLE line per job (GHO-86)."""
-    budget = budget_check()
-    if budget.notice:
-        logger.warning(budget.notice)
-    if not (budget.blind and budget.utilization is None and budget.session_utilization is None):
-        logger.info("Claude usage %s: %s", when, budget_guard.usage_summary(budget))
-    return budget
-
-
-def _hold_while_blind(budget, budget_check, deadline, result, worker, left):
-    """Claim nothing until a usage read succeeds. The check that ended the
-    hold, or None when the stage stopped (hold too long, deadline, stop flag)."""
-    end = min(_monotonic() + BLIND_HOLD_MAX_SEC, deadline)
-    logger.warning("Holding claims: %s.", budget.blind_stop)
-    while budget.blind_stop:
-        stop = worker.queue.stop_reason() if worker is not None else None
-        if stop:
-            logger.warning("Run stop flag set while holding for a usage read (%s); stopping.", stop)
-            result.details.append(f"usage-read hold ended by the run stop flag ({stop})")
-            return None
-        if _monotonic() >= end:
-            reason = f"{budget.blind_stop}, so it stopped with {left()} job(s) left queued"
-            logger.error("Stopping the apply stage: %s.", reason)
-            result.session_limit_stop = reason
-            result.details.append(f"SESSION STOP: {reason}")
-            if worker is not None:
-                worker.stop_all("Claude usage unreadable")
-            return None
-        _sleep(min(BLIND_POLL_SEC, max(0.0, end - _monotonic())))
-        budget = budget_check()
-        if budget.notice:
-            logger.warning(budget.notice)
-    logger.info("Claims resume: %s", budget_guard.usage_summary(budget))
-    return budget
-
-
 def _apply_by_email(session, job, outcome, result: "Module4Result", pace_url: str) -> None:
     """Send (or draft) the application email a mailto-only posting asks for."""
     jid = job.id
     mailto = email_apply.parse_mailto(outcome.email_mailto or outcome.detail)
     try:
         sent = email_apply.apply_by_email(job, mailto, outcome.detail)
+    except ModelsOutOfUsage as e:  # no model to write the email: nothing was sent, nothing charged
+        result.attempted -= 1
+        result.details.append(f"job_id={jid}: SKIPPED (model out of usage, attempt not counted): {e.reason}")
+        logger.warning("[%s] No model to write the application email (%s); job left queued.", jid, e.reason)
+        return
     except Exception as e:  # noqa: BLE001 - any failure is an ordinary failed attempt
         logger.warning("[%s] Email application failed: %s", jid, e)
         failed = agent_driver.ApplyOutcome("stuck", f"email application to {mailto.to} failed: {e}")
@@ -767,6 +675,30 @@ def _park_for_cap(session, job, host: str, until, detail: str, result: "Module4R
                 job.id, host, f"{until:%Y-%m-%d %H:%M}")
 
 
+def _record_model(session, job, outcome, result: "Module4Result", *, dry_run: bool) -> None:
+    """Which model ran this job: counted for the run summary and stored on the job row
+    (module4_model, next to the audit record's agent_model). A run a usage limit refused
+    before the agent did anything ran no job: it is neither counted nor stored."""
+    model = getattr(outcome, "model", "") or ""
+    if not model or (outcome.usage_limit and not outcome.may_have_been_sent):
+        return
+    result.model_counts[model] = result.model_counts.get(model, 0) + 1
+    if not dry_run:
+        persist.record_model(session, job, model)
+
+
+def _stop_models_out(result: "Module4Result", worker, left: int) -> None:
+    """Both models are out of usage: nothing can run a job. Stop starting jobs, say so once,
+    and leave everything queued and uncharged for the next run (no waiting, no pausing)."""
+    message = model_limits.both_blocked_message(left=left)
+    if not result.models_out:  # parallel lanes may each get here; one line is enough
+        logger.error("Stopping the apply stage: %s.", message)
+    result.models_out = message.split("; ")[0]
+    result.details.append(f"MODELS OUT OF USAGE: {message}")
+    if worker is not None:
+        worker.stop_all("both models are out of usage")
+
+
 def run_module4(
     session: Session,
     *,
@@ -774,27 +706,15 @@ def run_module4(
     limit: int | None = None,
     force: bool = False,
     job_id: int | None = None,
-    budget_check: Callable[[], budget_guard.BudgetCheck] | None = None,
     worker=None,
 ) -> Module4Result:
-    """`budget_check` defaults to the real weekly-usage read (module4/budget_guard.py).
-
-    Tests that are not exercising the budget guard itself inject a stub here
-    instead of letting every job iteration hit the real Anthropic usage
-    endpoint - that network call is exactly what the isolated regression
-    harness's fixture-only network guard exists to refuse.
+    """Apply to the queued jobs.
 
     `worker` (module4.parallel.Worker) makes this one worker of a parallel
     run: jobs are claimed one at a time from the run's shared queue instead
     of listed up front, and the LinkedIn worker routes listings to form
     workers. None is the single-worker runner, unchanged.
     """
-    budget_check = budget_check or (
-        lambda: budget_guard.check_budget_in_run(
-            threshold=budget_guard.threshold_from_env(),
-            override=budget_guard.override_from_env(),
-        )
-    )
     result = Module4Result()
     if not dry_run and not apply_preflight(result):
         if worker is not None:
@@ -826,7 +746,7 @@ def run_module4(
     named_ids = frozenset(([job_id] if job_id is not None else []) + (list(worker.named_ids) if worker else []))
     try:
         _apply_loop(session, jobs, result, left, dry_run=dry_run, force=force,
-                    budget_check=budget_check, worker=worker, kept=kept,
+                    worker=worker, kept=kept,
                     named_ids=named_ids)
     finally:
         for url in kept:
@@ -836,7 +756,7 @@ def run_module4(
     return result
 
 
-def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, worker,
+def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 kept=None, named_ids=frozenset()) -> None:
     kept = [] if kept is None else kept
     try:
@@ -884,64 +804,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
             deadline_hit = True
             break
 
-        # Weekly Claude budget guard: checked BETWEEN jobs (every iteration),
-        # not only at stage start, so a budget that crosses the threshold
-        # mid-run stops the stage before the NEXT job starts rather than
-        # after the whole queue. The job already in flight (this iteration)
-        # already finished by the time this check runs again, so nothing is
-        # interrupted mid-application.
-        budget = _read_usage(budget_check, f"before job {job.id}")
-        # Reads failing too long, or the last good 5h reading near the line
-        # (GHO-86): hold claims until a read succeeds rather than go on blind.
-        if budget.blind_stop:
-            budget = _hold_while_blind(budget, budget_check, deadline, result, worker, left)
-            if budget is None:
-                break
-        if budget.should_stop:
-            remaining = left()
-            if worker is not None:
-                worker.stop_all("weekly budget threshold")
-            logger.warning(
-                "Weekly Claude budget at %.0f%% (>= %.0f%% threshold). Stopping the "
-                "apply stage cleanly; %d job(s) remain queued for the next slot.",
-                budget.utilization * 100,
-                budget.threshold * 100,
-                remaining,
-            )
-            budget_guard.write_resume_marker(
-                budget_guard.RESUME_MARKER_PATH,
-                check=budget,
-                stage="apply",
-                jobs_done=result.attempted,
-                jobs_remaining=remaining,
-            )
-            result.budget_exhausted = True
-            result.budget_utilization = budget.utilization
-            result.details.append(
-                f"BUDGET STOP: weekly utilization {budget.utilization:.0%} >= "
-                f"{budget.threshold:.0%} threshold; {remaining} job(s) left queued, "
-                f"marker written to {budget_guard.RESUME_MARKER_PATH}"
-            )
-            break
-
-        # The 5-hour session window (GHO-22): start no agent into it. Agents
-        # it cuts off die mid-form and can leave a half-made ATS account.
-        session_ok = True
-        while budget.session_limited:
-            cause = (
-                f"5h session usage {budget.session_utilization:.0%} >= "
-                f"{budget.session_threshold:.0%} threshold"
-            )
-            if not _pause_for_session_reset(budget.session_resets_at, cause, deadline, result, worker, left):
-                session_ok = False
-                break
-            budget = _read_usage(budget_check, "after the pause")
-            if budget.blind_stop:
-                budget = _hold_while_blind(budget, budget_check, deadline, result, worker, left)
-                if budget is None:
-                    session_ok = False
-                    break
-        if not session_ok:
+        # No usage thresholds: jobo runs on the subscription model until it says it is out,
+        # then on the fallback (opencode_driver). Only when BOTH are out is there nothing to
+        # run a job on: stop here, with the job (and the rest) queued and uncharged. Checked
+        # before every job, so a limit another lane or the triage stage just hit counts too.
+        if model_limits.all_blocked():
+            _stop_models_out(result, worker, left())
             break
 
         jid = job.id
@@ -1185,7 +1053,13 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
 
         resume = (job.module3_resume_pdf_path or "").strip()
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not resume or not Path(resume).is_file():
+        if not resume:
+            # Triage has not written it yet (both models were out, or the materials call
+            # failed). Nothing about the form: not charged, and the next triage writes it.
+            result.attempted -= 1
+            result.details.append(f"job_id={jid}: SKIPPED (no resume written yet, attempt not counted)")
+            continue
+        if not Path(resume).is_file():
             persist.mark_status(
                 session, job, "failed:missing_resume", dry_run=dry_run, count_as_attempt=True
             )
@@ -1273,8 +1147,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
         # The model ran out of usage AFTER the agent had acted (clicked, pressed a key,
         # used the slider or an upload): the application may already be out. Park the job
         # before anything else decides its fate, so no later run sends it a second time.
-        # The outcome is still an uncharged infrastructure failure below (and still stops
-        # the stage when both models are out).
+        # The attempt is not charged (below), and the stage stops if both models are out.
         if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
             persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
             result.sent_parked += 1
@@ -1283,6 +1156,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 "it may already have been sent (attempt not counted): check the employer's confirmation, "
                 "then re-run with --job-id")
             logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
+        # After the park: nothing is committed between the agent's run and the park.
+        _record_model(session, job, outcome, result, dry_run=dry_run)
 
         # The read-only feed probe for an agent-reported LinkedIn sign-out
         # (not on a form worker, whose browser is never signed in).
@@ -1378,6 +1253,25 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 browser_session.close_extra_tabs()
                 continue
 
+        # A model ran out of usage under this agent (module4/opencode_driver.py has blocked it
+        # and, when nothing had been done on the page, already re-run the job on the other one).
+        # Uncharged; a job that had acted was parked above. No threshold, no waiting: the stage
+        # goes on while ANY model is available, and stops only when every model is blocked. Not
+        # an infrastructure failure: it says nothing about the browser.
+        if outcome.status != "submitted" and outcome.usage_limit:
+            result.attempted -= 1
+            consecutive_infra = 0
+            if not outcome.may_have_been_sent:
+                result.details.append(
+                    f"job_id={jid}: SKIPPED (model out of usage, attempt not counted): {outcome.detail[:100]}")
+            result.limit_notes.append(f"job_id={jid}: {outcome.detail[:200]}")
+            browser_session.close_extra_tabs()
+            if model_limits.all_blocked():
+                _stop_models_out(result, worker, left())
+                break
+            logger.warning("[%s] %s; the stage goes on with the other model.", jid, outcome.detail[:120])
+            continue
+
         # An infrastructure failure is OUR fault: don't charge the job an
         # attempt, and stop the stage rather than grinding the whole queue
         # against a broken browser (2026-09-03: 36 jobs burned in 10 minutes).
@@ -1394,20 +1288,6 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, budget_check, wo
                 f"job_id={jid}: SKIPPED (infrastructure failure, attempt not counted): "
                 f"{outcome.detail[:100]}"
             )
-            if _is_usage_limit(outcome.detail):
-                # The model account ran out of usage under this agent. This job is not
-                # retried this run (the next run picks it up, uncharged).
-                # OpenCode's own model fallback already ran (module4/opencode_driver.py):
-                # both models are out, so there is no 5-hour window to wait for; stop now.
-                logger.error(
-                    "Model usage limit reached; stopping the apply stage with %d job(s) "
-                    "untouched so they keep their attempts.",
-                    left(),
-                )
-                result.details.append("ABORTED: model usage limit reached")
-                if worker is not None:
-                    worker.stop_all("model usage limit reached")
-                break
             if consecutive_infra >= MAX_CONSECUTIVE_INFRA_FAILURES:
                 logger.error(
                     "%d infrastructure failures in a row; stopping the apply stage.",

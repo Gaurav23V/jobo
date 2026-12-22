@@ -436,7 +436,7 @@ def section_problems() -> None:
                    {"stage": "enrich", "verdict": "OK"}, {"stage": "replies", "verdict": "DISABLED"}]}) + "\n")
     p = run(ld, root / "none.db").runs[0].problems
     check("FAILED stage named in plain words", "Gmail collector: failed" in p, str(p))
-    check("a SKIPPED_* stage is reported", any(x.startswith("triage: skipped (usage limit reached)") for x in p), str(p))
+    check("a SKIPPED_* stage is reported (an old run's wording reads generically)", "triage: skipped (budget)" in p, str(p))
     check("a DISABLED stage is not a problem", not any("reply tracking" in x for x in p))
 
     # no verdict line at all: the log's own markers
@@ -1028,11 +1028,91 @@ def section_overlap() -> None:
     check("no stale blame: the first run before the stub finished, so the old killed run is not blamed",
           rep.runs[0].skipped_for is None and "20261130" not in txt3 and "looks stuck" not in txt3
           and any("finished since" in n for n in rep.runs[0].notes), txt3)
-    # a stub whose predecessor is a finished SKIPPED_BUDGET run (not an overlap stub) also stops the walk
+    # a stub whose predecessor is a finished (old-style) SKIPPED_BUDGET run (not an overlap stub) also stops the walk
     (ld2 / "pipeline_verdicts.jsonl").write_text("\n".join(json.dumps(r) for r in (
         {"ts": "x", "overall": "SKIPPED_BUDGET", "stages": [], "log": str(real)},
         {"ts": "x", "overall": "SKIPPED_OVERLAP", "stages": [], "log": str(stub3)})) + "\n")
     check("the walk stops at any finished non-overlap run", run(ld2, root2 / "none.db").runs[0].skipped_for is None)
+
+
+def section_models() -> None:
+    print("\n== which model ran the jobs, when jobo switched, both models out ==")
+    root = tmpdir()
+    ld = root / "logs"
+    ld.mkdir()
+    lg = ld / "run_20261221_1000.log"
+    at = lambda h, m: datetime(2026, 12, 21, h, m, 0)  # noqa: E731 - naive local, like the log
+    lg.write_text("\n".join([
+        f"{ts(at(10, 0))} === triage starting ===",
+        "  Scored by: claude/sonnet x4, opencode-go/deepseek-v4.1-flash x2",
+        f"{ts(at(10, 5))} === triage OK ===",
+        f"{ts(at(10, 6))} === apply starting ===",
+        "  Models:             claude-agent/sonnet x1, opencode-go/deepseek-v4.1-flash x3",
+        "  MODELS OUT OF USAGE: Both models are out of usage (Sonnet until 15:00, DeepSeek until 11:30); the stage "
+        "stopped, the jobs it did not reach stay queued, nothing was charged",
+        f"{ts(at(10, 20))} !!! apply STOPPED: both models are out of usage - jobs left queued for the next run !!!",
+        f"{ts(at(10, 21))} === run complete, failed=0, but both models ran out of usage ===",
+    ]) + "\n")
+    (ld / "pipeline_verdicts.jsonl").write_text(json.dumps({
+        "ts": "x", "overall": "STOPPED_MODELS_OUT", "log": str(lg),
+        "stages": [{"stage": "triage", "verdict": "OK"}, {"stage": "apply", "verdict": "MODELS_OUT"}]}) + "\n")
+
+    def event(model, h, m, until_h, until_m, stage):
+        aware = lambda d: d.astimezone(timezone.utc).isoformat()  # noqa: E731
+        return json.dumps({"at": aware(at(h, m)), "kind": "limit", "model": model, "stage": stage,
+                           "until": aware(at(until_h, until_m)), "detail": "x"})
+
+    state = root / "state"
+    state.mkdir()
+    (state / "model_events.jsonl").write_text("\n".join([
+        event("claude-agent/sonnet", 6, 0, 7, 0, "apply"),       # over before the run: not shown
+        event("claude-agent/sonnet", 10, 2, 15, 0, "triage"),
+        event("claude-agent/sonnet", 10, 3, 15, 0, "triage"),    # a second worker: one line
+        event("opencode-go/deepseek-v4.1-flash", 10, 18, 11, 30, "apply"),
+        "not json",
+    ]) + "\n")
+    old = os.environ.get("JOBO_OPENCODE_STATE_DIR")
+    os.environ["JOBO_OPENCODE_STATE_DIR"] = str(state)
+    try:
+        report = run(ld, root / "none.db")
+        st = report.runs[0]
+        out = rs.render(report)
+    finally:
+        if old is None:
+            os.environ.pop("JOBO_OPENCODE_STATE_DIR", None)
+        else:
+            os.environ["JOBO_OPENCODE_STATE_DIR"] = old
+    check("jobs per model, per stage, by plain name",
+          "Models (jobs each ran): triage Sonnet 4, DeepSeek 2; apply DeepSeek 3, Sonnet 1" in out, out)
+    check("when jobo switched, and until when (one line per stretch)",
+          "Sonnet ran out of usage at 10:02 (triage): switched to DeepSeek until 15:00" in out
+          and out.count("Sonnet ran out of usage") == 1 and "at 06:00" not in out, out)
+    check("DeepSeek running out while Sonnet is still out does not claim a switch back to Sonnet",
+          "DeepSeek ran out of usage at 10:18 (apply), until 11:30; Sonnet was out too, so no model was left" in out
+          and "switched to Sonnet" not in out, out)
+    only = {"jobs": {}, "out": {}, "started": datetime(2026, 12, 21, 10, 0).astimezone().isoformat(), "switches": [
+        {"model": "opencode-go/deepseek-v4.1-flash", "stage": "apply",
+         "at": datetime(2026, 12, 21, 10, 18).astimezone().isoformat(),
+         "until": datetime(2026, 12, 21, 11, 30).astimezone().isoformat()}]}
+    from module4 import model_usage
+    said = model_usage.lines(only, now=datetime(2026, 12, 21, 10, 30))
+    check("... and with Sonnet available, DeepSeek's limit switches to Sonnet, then back",
+          said == ["DeepSeek ran out of usage at 10:18 (apply): switched to Sonnet until 11:30, then back to DeepSeek"],
+          str(said))
+    both = [p for p in st.problems if "Both models are out of usage (Sonnet until 15:00, DeepSeek until 11:30)" in p]
+    check("both out is one problem line that says the jobs stay queued",
+          len(both) == 1 and both[0].startswith("apply: stopped") and "stay queued" in both[0]
+          and not any("models out" in p for p in st.problems), str(st.problems))
+    check("the run's result says so in words", "both models were out of usage" in st.overall_text, st.overall_text)
+    check("--json carries the counts", st.to_json()["models"]["jobs"]["apply"]["opencode-go/deepseek-v4.1-flash"] == 3)
+    check("--last line calls it models out", "models out" in rs.render_line(st), rs.render_line(st))
+    check("no budget or quota wording", not re.search("budget|quota", out, re.I), out)
+
+    # the verdict alone (the log's summary lines lost) still names the problem
+    lg.write_text(f"{ts(at(10, 0))} === apply starting ===\n{ts(at(10, 1))} === run complete, failed=0 ===\n")
+    p = run(ld, root / "none.db").runs[0].problems
+    check("a MODELS_OUT verdict with no summary line is still a problem",
+          "apply: stopped, both models were out of usage; jobs are left queued" in p, str(p))
 
 
 def section_robustness() -> None:
@@ -1218,7 +1298,7 @@ def main() -> int:
         cleanup()
         return 0
     try:
-        for fn in (section_latest, section_replies, section_needs_you, section_one_definition, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_robustness, section_watchdog_gone, section_real_guards):
+        for fn in (section_latest, section_replies, section_needs_you, section_one_definition, section_problems, section_missed, section_selection, section_empty, section_cli, section_readonly, section_harness_compat, section_timezone, section_overlap, section_models, section_robustness, section_watchdog_gone, section_real_guards):
             try:
                 fn()
             except Exception as exc:  # a crash is a failure, not an early exit

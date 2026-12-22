@@ -759,7 +759,7 @@ sess = database.get_session()
 rj = rr._replies_funnel_json(sess)
 check("run-report JSON has the replies section once the schema exists", isinstance(rj, dict) and rj["applied"] == 1)
 report = rr.RunReport(
-    run_log="run_x.log", run_ts="2026-09-01T00:00:00Z", overall="OK", stages=[], budget=None,
+    run_log="run_x.log", run_ts="2026-09-01T00:00:00Z", overall="OK", stages=[], models={},
     funnel={"apply_rate": None, "submitted": 0, "still_open": 0, "stuck": 0, "not_attempted": 0, "closed": 0},
     job_source="x", jobs_touched=0, jobs_attempted=0, outcomes={},
     attempted_rate={"attempted": 0, "still_open": 0, "submitted": 0, "rate": None},
