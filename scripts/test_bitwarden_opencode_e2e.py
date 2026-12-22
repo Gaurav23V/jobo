@@ -297,7 +297,7 @@ def launch_chrome(profile: Path) -> tuple[subprocess.Popen, str]:
     proc = subprocess.Popen(
         [chrome_binary(), "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
          f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--window-size=1000,720",
-         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "--disable-background-networking", "about:blank"],
+         "--host-resolver-rules=MAP *.example.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1", "--disable-background-networking", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port_file = profile / "DevToolsActivePort"
     for _ in range(100):

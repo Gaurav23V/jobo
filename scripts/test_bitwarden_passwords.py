@@ -59,7 +59,7 @@ TMP = Path(tempfile.mkdtemp(prefix="jobo_bwpw_"))
 os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
 from module4 import (  # noqa: E402
-    agent_driver, bitwarden, browser_session, needs_you, opencode_driver, password_reset, submission_audit,
+    agent_driver, bitwarden, cdp_browser, browser_session, needs_you, opencode_driver, password_reset, submission_audit,
     tool_server)
 from module4.guards import account_guard, captcha_guard  # noqa: E402
 from policy import personal  # noqa: E402
@@ -222,6 +222,9 @@ FRAME_PAGE = """<!doctype html><meta charset=utf-8><input id=fi autofocus>
 if(v){fetch('/report?v='+encodeURIComponent(v))}},40)</script>"""
 
 
+PWFRAME_PAGE = """<!doctype html><meta charset=utf-8><label for=fp>Framed password</label><input id=fp type=password>"""
+
+
 class Env:
     reports: list = []
     chrome = None
@@ -262,7 +265,7 @@ def start_browser() -> bool:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            body = FRAME_PAGE if self.path.startswith("/frame") else PROBE
+            body = (FRAME_PAGE if self.path.startswith("/frame") else PWFRAME_PAGE if self.path.startswith("/pwframe") else PROBE)
             self.wfile.write(body.encode())
 
     Env.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -272,7 +275,7 @@ def start_browser() -> bool:
     Env.chrome = subprocess.Popen(
         [binary, "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
          f"--user-data-dir={profile}", "--no-first-run", "--window-size=1000,720",
-         "--host-resolver-rules=MAP *.example.test 127.0.0.1", "--disable-background-networking", "about:blank"],
+         "--host-resolver-rules=MAP *.example.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1", "--disable-background-networking", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port_file = profile / "DevToolsActivePort"
     for _ in range(100):
@@ -294,12 +297,12 @@ def stop_browser():
         Env.http.shutdown()
 
 
-def url(host: str, form: str, extra: str = "") -> str:
-    return f"http://{host}:{Env.port}/{extra}?form={form}"
+def url(host: str, form: str, extra: str = "", query: str = "") -> str:
+    return f"http://{host}:{Env.port}/{extra}?form={form}{('&' + query) if query else ''}"
 
 
-def open_form(s, host: str, form: str):
-    err, text = call(s, "open_url", url=url(host, form))
+def open_form(s, host: str, form: str, query: str = ""):
+    err, text = call(s, "open_url", url=url(host, form, query=query))
     assert not err, text
 
 
@@ -983,9 +986,8 @@ def test_screenshot_masking():
     js(s, clear)
     empty_text = s.browser.screenshot()
     check("type=text (shown by the site's toggle), filled: still equals the empty box (no glyphs)", masked_text == empty_text)
-    check("... the style the page had is put back after each capture (Chrome may report an emptied attribute as '')",
-          js(s, "(document.getElementById('si_pw').getAttribute('style') || '') === ''")
-          and js(s, "document.getElementById('si_pw').__joboPrevStyle === undefined"))
+    check("... an input that had no style attribute has none again after a capture (not style=\"\")",
+          js(s, "document.getElementById('si_pw').hasAttribute('style') === false"))
     # positive control: without the mask the same two pictures DO differ (so the comparison can see glyphs)
     js(s, put)
     with patch.object(s.browser, "_mask_secrets", lambda mask: None):
@@ -1052,7 +1054,7 @@ def test_focus_and_target():
     open_form(s2, H_ALPHA, "copy")
     err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
     check("a page that copies the password into another box: refused, in plain words",
-          err and text == "refused: the page copied or moved the password into another field; it was cleared again", text)
+          err and text == "refused: the page copied the password into another field; it was cleared again", text)
     check("... the target AND the mirror were cleared again", empty(s2, "cp_pw") and empty(s2, "cp_mirror"))
 
     v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
@@ -1188,6 +1190,253 @@ def test_blocker_cleared():
           state_of(s)["bitwarden_blocker"] is None)
 
 
+# --- round 2 of the review (PR #54): page JS is never trusted, masks confirmed, legit pages filled -----------
+
+VICTIM_PW = "Sntl-Victim!3rW#mC6$q"
+H_EVIL, H_VICTIM = "jobs.evil.example.test", "jobs.victim.example.test"
+
+
+def test_spoofed_host():
+    print("\n[21] a page that lies about its own host (and about every prototype a script might lean on)")
+    for variant in ("A", "A2", "B", "C", "C2", "P"):
+        v = Vault([site_item(H_VICTIM, VICTIM_PW, item_id="i-victim"), std_item()])
+        s = new_server(v, Env.cdp)
+        open_form(s, H_EVIL, "signin", query=f"spoof={variant}&lie={H_VICTIM}")
+        if variant in ("A", "A2", "B"):
+            claimed = js(s, "document.querySelector('input[type=password]').ownerDocument.location.hostname")
+            check(f"[{variant}] control: the page's own JavaScript really does claim to be the victim", claimed == H_VICTIM, str(claimed))
+        if variant == "P":
+            js(s, "var e=document.getElementById('si_pw'); e.value='x'")
+            check("[P] control: the page's value setter is a no-op in the page's own world, so a main-world script could not set anything",
+                  empty(s, "si_pw"))
+        err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+        check(f"[{variant}] the field holds the STANDARD password (the host is Chrome's: {H_EVIL}), never the victim's",
+              not err and text == "filled" and holds(s, "si_pw", STD_PW) and not holds(s, "si_pw", VICTIM_PW), text)
+        searched = [e["argv"] for e in v.argv_log() if "list" in e["argv"] and "items" in e["argv"]]
+        check(f"[{variant}] Bitwarden was asked about the evil host only; the victim's item was never even listed",
+              searched and all(H_VICTIM not in " ".join(a) for a in searched)
+              and VICTIM_PW not in submission_audit._known_passwords(), str(searched)[:200])
+
+        v2 = Vault([std_item()])
+        s2 = new_server(v2, Env.cdp)
+        open_form(s2, H_EVIL, "signup", query=f"spoof={variant}&lie={H_VICTIM}")
+        err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password", 0), purpose="create_account")
+        names = [i.get("name") for i in v2.items_in_folder("jobo")]
+        check(f"[{variant}] create_account creates the item for the evil host, none for the victim's",
+              not err and H_EVIL in names and H_VICTIM not in names, str(names))
+
+
+def test_frame_record():
+    print("\n[22] the host is Chrome's frame record: a framed login has the FRAME's host; a frame that changes is caught")
+    v = Vault([site_item(H_BETA, OTHER_PW, item_id="i-beta"), site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "framehost", query=f"framehost={H_BETA}")
+    time.sleep(0.5)
+
+    def backend_of(elem_id: str) -> int:
+        """backendNodeId of the element with this id anywhere in the pierced DOM (cross-origin frames included)."""
+        root = s.browser._s().call("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            attrs = n.get("attributes") or []
+            if "id" in attrs and attrs[attrs.index("id") + 1] == elem_id:
+                return n["backendNodeId"]
+            stack += (n.get("children") or []) + ([n["contentDocument"]] if n.get("contentDocument") else [])
+        raise AssertionError(elem_id)
+
+    def framed_value() -> str:
+        return s.browser._call_on(framed, "function() { return this.value; }")
+
+    framed = backend_of("fp")
+    top = backend_of("fh_fr")
+    fid, furl = s.browser._frame_of(framed)
+    check("Chrome's record puts the framed password box in a frame whose URL is the FRAME's (beta), not the top page's",
+          bitwarden.site_host(furl) == H_BETA and bitwarden.site_host(s.browser._frame_of(top)[1]) == H_ALPHA, furl)
+    s.browser.refs[9999] = {"backend": framed, "name": "Framed password", "role": "textbox"}
+    s.browser.last_issued = max(s.browser.last_issued, 9999)
+    info = s.browser.password_input_info("e9999")
+    check("password_input_info reports host = the frame's host (never the top page's), type password", info.get("host") == H_BETA
+          and info.get("type") == "password", str(info))
+    check("typing for the TOP page's host into that frame's box is refused as 'moved' and nothing is typed",
+          s.browser.type_secret("e9999", SITE_PW, H_ALPHA) == "moved"
+          and framed_value() == "")
+    check("typing for the frame's own host works (in the frame's own isolated world)",
+          s.browser.type_secret("e9999", OTHER_PW, H_BETA) == "ok"
+          and framed_value() == OTHER_PW)
+    # the frame record changes between the check and the set
+    v2 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_ALPHA, "signin")
+    ref = ref_by(s2, "textbox", "Password")
+    real = s2.browser._frame_of
+    calls = []
+
+    def changing(backend):
+        calls.append(1)
+        fid, url_ = real(backend)
+        return (fid, "http://" + H_VICTIM + ":1/") if len(calls) > 1 else (fid, url_)
+
+    with patch.object(s2.browser, "_frame_of", changing):
+        err, text = call(s2, "fill_password", ref=ref, purpose="sign_in")
+    check("the frame's host differing at the moment of setting (second read) is refused: nothing typed",
+          err and text == "refused: the page changed under the password field while it was being filled" and empty(s2, "si_pw")
+          and len(calls) == 2, text)
+    # a real navigation between lookup and set (re-read happens after the Bitwarden wait)
+    v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s3 = new_server(v3, Env.cdp)
+    open_form(s3, H_ALPHA, "signin")
+    ref = ref_by(s3, "textbox", "Password")
+    client = s3._client()
+    real_find = client.find_site_login
+
+    def go_elsewhere(host, email=""):
+        s3.browser.navigate(url(H_VICTIM, "signin"))
+        return real_find(host, email)
+
+    with patch.object(client, "find_site_login", go_elsewhere):
+        err, text = call(s3, "fill_password", ref=ref, purpose="sign_in")
+    check("the frame navigated to another host during the lookup: refused, the new page's box stays empty",
+          err and text.startswith("refused: ") and empty(s3, "si_pw"), text)
+
+
+TOGGLE_PW = "Sntl-Toggle!2vK#pL8@q"
+
+
+def test_toggle_new_element():
+    print("\n[23] a 'show password' toggle that builds a NEW element: screenshots still show nothing")
+    for name, button in (("createElement", "Show (new element)"), ("outerHTML swap", "Show (outerHTML swap)"),
+                         ("plain text", "Show (plain text)")):
+        v = Vault([site_item(H_ALPHA, TOGGLE_PW), std_item()])
+        s = new_server(v, Env.cdp)
+        open_form(s, H_ALPHA, "toggle2")
+        err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+        check(f"[{name}] filled", not err and text == "filled", text)
+        call(s, "click", ref=ref_by(s, "button", button))
+        shown = js(s, f"(document.getElementById('tg_shown') || document.getElementById('tg_pw') || {{}}).value || (document.getElementById('tg_text') || {{}}).textContent")
+        check(f"[{name}] control: the page now shows the whole password in an element jobo never filled", shown == TOGGLE_PW, "")
+        masked = s.browser.screenshot()
+        # "no glyphs": an input is compared with the same input emptied; the plain-text span with the same text made
+        # transparent by the test itself (emptying it would move the layout, which is not what is being checked)
+        scrub = ("(function(){for (const id of ['tg_shown','tg_pw']) { const e = document.getElementById(id); if (e && e.tagName==='INPUT') e.value=''; }"
+                 " const t = document.getElementById('tg_text'); if (t) { t.style.color='transparent'; t.style.webkitTextFillColor='transparent'; } })()")
+        js(s, scrub)
+        empty_shot = s.browser.screenshot()
+        check(f"[{name}] the masked picture equals the picture with the shown text removed (no glyphs)", masked == empty_shot)
+        js(s, f"(function(){{ const e = document.getElementById('tg_shown') || document.getElementById('tg_pw'); if (e) e.value={json.dumps(TOGGLE_PW)};"
+              f" const t = document.getElementById('tg_text'); if (t) {{ t.style.color=''; t.style.webkitTextFillColor=''; }} }})()")
+        with patch.object(s.browser, "_mask_secrets", lambda mask: None):
+            loud = s.browser.screenshot()
+            js(s, scrub)
+            loud_empty = s.browser.screenshot()
+        check(f"[{name}] control: unmasked, the picture does show it", loud != loud_empty)
+        _, view = call(s, "view_page")
+        check(f"[{name}] the text view of the new element carries no password", TOGGLE_PW not in view, view)
+    # masking that cannot be confirmed: no screenshot at all
+    v = Vault([site_item(H_ALPHA, TOGGLE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "toggle2")
+    call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    taken = []
+    real_call = s.browser._s().call
+
+    def watching(method, params=None, timeout=None):
+        if method == "Page.captureScreenshot":
+            taken.append(1)
+        return real_call(method, params, timeout)
+
+    with patch.object(s.browser._s(), "call", watching):
+        with patch.object(cdp_browser, "_MASK_JS", "function() { throw new Error('mask broken'); }"):
+            err, text = call(s, "screenshot")
+    check("the mask script fails: the screenshot tool refuses, with a plain reason", err and "screenshot refused" in text, text)
+    check("... and no picture was even captured", taken == [])
+    with patch.object(s.browser._s(), "call", watching):
+        with patch.object(cdp_browser, "_MASK_JS", "function() { return {masked: 1, bad: 1}; }"):
+            err, text = call(s, "screenshot")
+    check("the mask runs but one element could not be confirmed transparent: refused, nothing captured",
+          err and "screenshot refused" in text and taken == [], text)
+    err, text = call(s, "screenshot")
+    check("with the real mask a screenshot works again (the page is not left masked)", not err and text == "[image]", text)
+
+
+def test_other_fields_rule():
+    print("\n[24] 'another field changed' is refused only when another field HOLDS the password")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "strength")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("a strength meter and a CSRF field that change while the password is typed: filled", not err and text == "filled"
+          and holds(s, "sm_pw", SITE_PW), text)
+    check("... the meter really changed (the page did react)", js(s, "document.getElementById('sm_meter').value") == "strong")
+    check("... and the other changes were logged, not refused", any("other field(s) changed" in l for l in LOGS.lines[-50:]))
+
+    v2 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_ALPHA, "shadowcopy")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
+    check("a copy into a field inside an OPEN SHADOW ROOT: refused", err and "copied the password into another field" in text, text)
+    check("... both the target and the shadow copy were cleared again",
+          empty(s2, "sc_pw") and js(s2, "document.getElementById('sc_host').shadowRoot.getElementById('sc_in').value") == "")
+
+    v3 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s3 = new_server(v3, Env.cdp)
+    open_form(s3, H_ALPHA, "latecopy")
+    err, text = call(s3, "fill_password", ref=ref_by(s3, "textbox", "Password"), purpose="sign_in")
+    check("a copy made 120 ms LATER is caught too: refused", err and "copied the password into another field" in text, text)
+    time.sleep(0.4)
+    check("... target and mirror cleared (and nothing re-copied after the clear)", empty(s3, "lc_pw") and empty(s3, "lc_mirror"))
+
+
+def test_mask_restores_only_its_own():
+    print("\n[25] un-masking removes only the properties jobo set")
+    v = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "styles")
+    css_before = js(s, "document.getElementById('st_some').style.cssText")
+    s.browser.screenshot()
+    check("an input with no style attribute has none after a screenshot", js(s, "document.getElementById('st_none').hasAttribute('style') === false"))
+    check("an input with its own style attribute gets exactly that string back",
+          js(s, "document.getElementById('st_some').style.cssText") == css_before and "color: red !important" in css_before,
+          str(js(s, "document.getElementById('st_some').getAttribute('style')")))
+    check("computed colour is the page's again (red), not transparent",
+          js(s, "getComputedStyle(document.getElementById('st_some')).color") == "rgb(255, 0, 0)")
+    js(s, "document.getElementById('st_none').style.width='200px'")
+    s.browser.screenshot()
+    s.browser.screenshot()
+    check("a style the page added between captures survives, and two captures in a row change nothing more",
+          js(s, "document.getElementById('st_none').getAttribute('style')") == "width: 200px;",
+          str(js(s, "document.getElementById('st_none').getAttribute('style')")))
+
+
+def test_archived_and_folder_ambiguity():
+    print("\n[26] an archived site item never falls back to the standard password; two folders named jobo stop the job")
+    v = Vault([login_item(H_ALPHA, H_ALPHA, EMAIL, OLD_PW, archived=True, item_id="i-arch"), std_item()])
+    s = new_server(v, Env.cdp)
+    open_form(s, H_ALPHA, "signin")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("sign_in: the site's item is archived (bw hides it): refused with that reason, NOT the standard password",
+          err and text.startswith(f"refused: {bitwarden.ARCHIVED}") and empty(s, "si_pw"), text)
+    check("... a blocker is recorded for the needs-you list",
+          state_of(s)["bitwarden_blocker"] == {"reason": bitwarden.ARCHIVED, "host": H_ALPHA})
+    open_form(s, H_GAMMA, "signin")
+    err, text = call(s, "fill_password", ref=ref_by(s, "textbox", "Password"), purpose="sign_in")
+    check("control: another host without any item still gets the standard password", not err and holds(s, "si_pw", STD_PW), text)
+
+    two = [jobo_folder(), {"object": "folder", "id": "folder-jobo-2", "name": "jobo"}]
+    v2 = Vault([site_item(H_ALPHA), std_item()], folders=two)
+    s2 = new_server(v2, Env.cdp)
+    open_form(s2, H_ALPHA, "signin")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password"), purpose="sign_in")
+    check("two folders both named jobo: refused with a plain reason, nothing typed",
+          err and text.startswith(f"refused: {bitwarden.FOLDER_AMBIGUOUS}") and empty(s2, "si_pw"), text)
+    check("... recorded as a blocker (the job goes on the needs-you list with advice about the folders)",
+          state_of(s2)["bitwarden_blocker"]["reason"] == bitwarden.FOLDER_AMBIGUOUS)
+    open_form(s2, H_GAMMA, "signup")
+    err, text = call(s2, "fill_password", ref=ref_by(s2, "textbox", "Password", 0), purpose="create_account")
+    check("create_account with two jobo folders: refused, and no item and no third folder was created",
+          err and "folders" in text and len(v2.items()) == 2 and len(v2.folders()) == 2, text)
+
+
 def main() -> int:
     test_tool_surface()
     test_account_guard_and_audit()
@@ -1202,7 +1451,8 @@ def main() -> int:
             for fn in (test_refusals, test_sign_in, test_create_account, test_reset, test_unavailable, test_reset_link,
                        test_views_never_show_passwords, test_sentinel_leak, test_registry_invariants, test_folder_scope,
                        test_reset_gate, test_toggle_views, test_marker_survives_toggle, test_screenshot_masking, test_length_limit, test_focus_and_target, test_target_contract,
-                       test_blocker_cleared):
+                       test_blocker_cleared, test_spoofed_host, test_frame_record, test_toggle_new_element,
+                       test_other_fields_rule, test_mask_restores_only_its_own, test_archived_and_folder_ambiguity):
                 fn()
             test_concurrent_workers()
     finally:

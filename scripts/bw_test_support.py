@@ -13,13 +13,16 @@ The real `bw` is never run by any test. Importing this module:
                  "items": [<bw item JSON>...], "next_id": 1,
                  "folders": [{"object": "folder", "id": "folder-jobo", "name": "jobo"}], "next_folder_id": 1,
                  "sleep_sec": 0.0,            # every invocation sleeps this long (concurrency tests)
-                 "fail_commands": ["edit"]}   # these commands exit 1 (save-fails tests)
+                 "fail_commands": ["edit"],   # these commands exit 1 (save-fails tests)
+                 "premium": true,             # false: `list --archived` is silently ignored (bw: no Premium)
+                 "ignore_filters": false}     # true: `--folderid` selects everything (bw ORs it with other filters)
     argv.log    one JSON object per invocation: {"argv": [...], "stdin_bytes": N, "has_session": bool,
                                                   "overlap": bool}  (overlap: another invocation was running)
 
 The stub follows real bw 2026.11.2 where jobo depends on it: `--search` matches name / username / URI host /
-notes / id prefix (never the URI path), a search plus a filter is AND, two filters (--archived, --folderid)
-are OR, archived items are hidden unless --archived, and `edit item` ignores any sent passwordHistory and
+notes / id prefix (never the URI path), a search plus a filter is AND, the state filter (archived or not) applies to
+every list and is ANDed with --folderid (two of folderid/organizationid/collectionid would be OR), `--archived` is
+ignored when the account has no Premium, and `edit item` ignores any sent passwordHistory and
 appends the old password itself (keeping five). Items live in the folder "jobo" (JOBO_FOLDER_ID) by default.
 """
 
@@ -123,8 +126,10 @@ class Vault:
     """A stub vault in its own temp dir. `env()` is what a Client / tool server must run with."""
 
     def __init__(self, items=None, *, state: str = "unlocked", token: str = "stub-session-token-0001",
-                 folders=None, folder_exists: bool = True):
-        """folders: explicit folder list (wins); else the jobo folder, or none at all if folder_exists is False."""
+                 folders=None, folder_exists: bool = True, premium: bool = True, ignore_filters: bool = False):
+        """folders: explicit folder list (wins); else the jobo folder, or none at all if folder_exists is False.
+        premium=False: the account cannot archive, so `--archived` is ignored by bw. ignore_filters=True: `--folderid`
+        does not narrow the list (bw ORs it with other filters)."""
         self.tmp = guard_environment()
         self.dir = Path(tempfile.mkdtemp(prefix="vault-", dir=self.tmp))
         self.token = token
@@ -137,7 +142,7 @@ class Vault:
             folders = [{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}] if folder_exists else []
         self.write({"state": state, "session_token": token, "items": items, "next_id": len(items) + 1,
                     "folders": [dict(f) for f in folders], "next_folder_id": 1,
-                    "sleep_sec": 0.0, "fail_commands": []})
+                    "sleep_sec": 0.0, "fail_commands": [], "premium": premium, "ignore_filters": ignore_filters})
         self.argv_path.write_text("")
 
     # -- file access

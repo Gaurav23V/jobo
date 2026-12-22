@@ -169,21 +169,21 @@ def matches_search(item: dict, search: str) -> bool:
     return all(term_hits(t) for t in terms)
 
 
-def list_items(items: list[dict], opts: dict) -> list[dict]:
-    """list.command.ts: a normal list hides archived items; --archived lists the archived ones. Filters
-    (--archived, --folderid) are ORed together, a --search is ANDed with whatever they select."""
+def list_items(items: list[dict], opts: dict, config: dict | None = None) -> list[dict]:
+    """list.command.ts (bw 2026.11.2): the state filter applies to EVERY list: archived items only with --archived,
+    otherwise only non-archived ones (the client drops deleted items itself; trash is not modelled). --archived counts
+    only when the account can archive (Premium; vault.json "premium", default true): else bw ignores it and lists
+    the normal items.
+    The state filter is ANDed with --folderid and with --search; several of folderid/organizationid/collectionid
+    would be ORed with each other (the stub only has --folderid). vault.json "ignore_filters": true models a bw
+    that ORs the folder filter with another one (e.g. an organizationid): --folderid then selects everything that
+    matches the state and the search."""
+    config = config or {}
     folderid = opts["folderid"]
-    if opts["archived"]:
-        pool = list(items)  # the archived filter below (ORed with a folder filter) decides
-    else:
-        pool = [i for i in items if not i.get("archivedDate")]
-    filters = []
-    if opts["archived"]:
-        filters.append(lambda i: bool(i.get("archivedDate")))
-    if folderid is not None:
-        filters.append(lambda i: (i.get("folderId") is None) if folderid == "null" else i.get("folderId") == folderid)
-    if filters:
-        pool = [i for i in pool if any(f(i) for f in filters)]
+    archived = bool(opts["archived"]) and bool(config.get("premium", True))
+    pool = [i for i in items if bool(i.get("archivedDate")) == archived]
+    if folderid is not None and not config.get("ignore_filters"):
+        pool = [i for i in pool if ((i.get("folderId") is None) if folderid == "null" else i.get("folderId") == folderid)]
     return [i for i in pool if matches_search(i, opts["search"])]
 
 
@@ -237,7 +237,7 @@ def run(directory: Path, command: str, words: list[str], opts: dict, session: st
         everything = [{"object": "folder", "id": None, "name": "No Folder"}] + folders  # real bw lists this too
         print(json.dumps([f for f in everything if not needle or needle in fold(f.get("name"))]))
     elif command == "list":
-        print(json.dumps(list_items(items, opts)))
+        print(json.dumps(list_items(items, opts, data)))
     elif command == "get":
         found = next((i for i in items if len(words) > 2 and i.get("id") == words[2]), None)  # archived or not
         if found is None:

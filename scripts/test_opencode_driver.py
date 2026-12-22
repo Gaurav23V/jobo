@@ -1448,6 +1448,23 @@ def test_vault_isolation():
                                            "JOBO_BW_LOCK_FILE": "/tmp/l.lock", "JOBO_BW_TIMEOUT_SEC": "9"}.items()), str(te2))
     check("... and no session key, with or without a file", SESSION_SENTINEL not in json.dumps(te2) and "BW_SESSION" not in te2)
 
+    # JOBO_BW_FOLDER: the tool server's Client must work in the same folder as the driver's
+    with patch.dict(os.environ, {"JOBO_BW_FOLDER": "custom-folder"}):
+        te3 = od.tool_environment(cdp_url="http://x:1", job_id=1, resume_path="", cover_path=None, result_path=Path("/r"),
+                                  state_path=Path("/s"), log_path=Path("/l"), guard_file="", source_url="", company="")
+        driver_client = bitwarden.Client()
+    check("JOBO_BW_FOLDER is forwarded to the tool server", te3.get("JOBO_BW_FOLDER") == "custom-folder", str(te3))
+    check("a Client built from that tool environment uses the same folder as the driver's",
+          bitwarden.Client(env=te3).folder == "custom-folder" == driver_client.folder)
+    with patch.dict(os.environ, {"JOBO_BW_FOLDER": "   "}):
+        te4 = od.tool_environment(cdp_url="http://x:1", job_id=1, resume_path="", cover_path=None, result_path=Path("/r"),
+                                  state_path=Path("/s"), log_path=Path("/l"), guard_file="", source_url="", company="")
+    check("a blank JOBO_BW_FOLDER is not forwarded (the default folder applies on both sides)",
+          "JOBO_BW_FOLDER" not in te4 and bitwarden.Client(env=te4).folder == bitwarden.DEFAULT_FOLDER)
+    every_setting = {getattr(bitwarden, n) for n in dir(bitwarden) if n.endswith("_ENV") and isinstance(getattr(bitwarden, n), str)}
+    check("every setting bitwarden.py reads from the environment is forwarded (the session file has its own path)",
+          every_setting - {bitwarden.SESSION_FILE_ENV} == set(od.BW_TOOL_SETTINGS), str(every_setting ^ set(od.BW_TOOL_SETTINGS)))
+
     # a job with BW_SESSION in our env
     lines = fixture("normal")
     run = {"lines": lines, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(lines)}
@@ -1698,6 +1715,17 @@ def test_stale_private_dirs():
     check("a missing root is fine", od.clean_stale_private_dirs(root / "no-such-dir") == 0)
     check("the age limit is a parameter: with a huge one nothing is removed",
           od.clean_stale_private_dirs(root, max_age_sec=10 ** 9) == 0)
+
+    # only work dirs of THIS user are touched (a shared /tmp holds other users' dirs)
+    other_root = TMP / "stale_other_uid"
+    other_root.mkdir()
+    foreign = _fake_work_dir(other_root, "jobo-opencode-9-foreign", age=2 * 3600)
+    with patch.object(od.os, "getuid", return_value=os.getuid() + 1):
+        n_foreign = od.clean_stale_private_dirs(other_root)
+    check("a stale work dir owned by another uid is NOT touched (its private dir and key file stay)",
+          n_foreign == 0 and (foreign / "private" / "bw_session").read_text() == SESSION_SENTINEL, str(n_foreign))
+    check("... the same stale dir, owned by us, is cleaned (control for the uid check)",
+          od.clean_stale_private_dirs(other_root) == 1 and not (foreign / "private").exists())
 
     # the job start does it, in the temp dir the work dirs are made in
     left = _fake_work_dir(root, "jobo-opencode-88200-left-by-a-kill", age=3 * 3600)

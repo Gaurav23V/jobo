@@ -221,6 +221,7 @@ def main() -> int:
                 ("not_installed", bitwarden.NOT_INSTALLED, "install"),
                 ("unsafe_session", bitwarden.UNSAFE_SESSION, "chmod 600"),
                 ("no_answer", bitwarden.NO_ANSWER, "bw status"),
+                ("folder_ambiguous", bitwarden.FOLDER_AMBIGUOUS, "rename or delete one"),
                 ("no_standard_item", bitwarden.NO_STANDARD, "jobo passwords import"),
             ):
                 fakes.vault = bitwarden.VaultCheck(False, state, detail)

@@ -14,6 +14,8 @@
       created by a read, the folder is created over stdin once, names match exactly
   [10] archived items: hidden from lookups, found with archived=True, still folder-scoped
   [11] the stub itself behaves like real bw 2026.11.2 (search rule, filters, password history)
+  [12] --archived needs Premium (ignored without), two folders named jobo are refused, a nested jobo/sub
+       is ignored, and a bw that ORs the folder filter cannot make jobo see items outside the folder
 
 Offline: stub bw in a temp dir, no network, no browser, no model.
 """
@@ -606,8 +608,17 @@ check("NOT_INSTALLED text is 'Bitwarden CLI is not installed' (no parentheses)",
       bw.NOT_INSTALLED == "Bitwarden CLI is not installed" and "(" not in bw.NOT_INSTALLED and ")" not in bw.NOT_INSTALLED)
 check("no reason contains parentheses (the stored needs-you status strips them)",
       all("(" not in r and ")" not in r for r in bw.REASONS))
+# needs_you.status_for stores a reason as a hint cut at 60 characters; a longer one loses its advice there
+check("every reason is <= 55 characters (the stored needs-you hint is cut at 60)", all(len(r) <= 55 for r in bw.REASONS))
 check("ARCHIVED is a reason", bw.ARCHIVED in bw.REASONS and bw.ARCHIVED == "a matching Bitwarden item is archived")
 check("NO_STANDARD names the jobo folder", "jobo folder" in bw.NO_STANDARD)
+check("FOLDER_AMBIGUOUS is a reason with a fixed text", bw.FOLDER_AMBIGUOUS in bw.REASONS
+      and bw.FOLDER_AMBIGUOUS == "several Bitwarden folders have the jobo name")
+check("the reasons have their final texts", bw.REASONS == (
+    "Bitwarden is locked", "Bitwarden is not logged in", "Bitwarden CLI is not installed",
+    "Bitwarden session file is unsafe", "Bitwarden did not answer", "no job-site password item in the jobo folder",
+    "several Bitwarden items match this site", "Bitwarden could not save the password",
+    "a matching Bitwarden item is archived", "several Bitwarden folders have the jobo name"))
 check("reasons are distinct", len(set(bw.REASONS)) == len(bw.REASONS))
 
 # --- [9] the jobo folder ----------------------------------------------------------------
@@ -764,8 +775,8 @@ check("archived: find_site_login ignores archived items", ca.find_site_login("ar
 list_calls = [e["argv"] for e in va.argv_log() if e["argv"][1:3] == ["list", "items"]]
 arch_calls = [a for a in list_calls if "--archived" in a]
 norm_calls = [a for a in list_calls if "--archived" not in a]
-check("archived: the archived call is not combined with --folderid (bw would OR them)",
-      arch_calls and all("--folderid" not in a for a in arch_calls))
+check("archived: the archived call is combined with --folderid (bw ANDs the state filter with the folder)",
+      arch_calls and all("--folderid" in a and a[a.index("--folderid") + 1] == JOBO_FOLDER_ID for a in arch_calls))
 check("archived: the normal call uses --folderid and no --archived", norm_calls and all("--folderid" in a for a in norm_calls))
 check("archived: every archived call still has a --search", all("--search" in a for a in arch_calls))
 
@@ -811,8 +822,10 @@ check("stub: --folderid filters by folder", stub_ids(vs11, "--folderid", JOBO_FO
 check("stub: --folderid null is the items without a folder", stub_ids(vs11, "--folderid", "null") == ["s-beta"])
 check("stub: --search AND --folderid", stub_ids(vs11, "--search", "beta", "--folderid", JOBO_FOLDER_ID) == []
       and stub_ids(vs11, "--search", "alpha", "--folderid", JOBO_FOLDER_ID) == ["s-alpha"])
-check("stub: --archived with --folderid is a union of the two filters (bw ORs filters)",
-      stub_ids(vs11, "--archived", "--folderid", JOBO_FOLDER_ID) == ["s-alpha", "s-delta", "s-gamma"])
+check("stub: --archived with --folderid is the archived items OF that folder (state filter ANDed, real bw)",
+      stub_ids(vs11, "--archived", "--folderid", JOBO_FOLDER_ID) == ["s-gamma"]
+      and stub_ids(vs11, "--archived", "--folderid", "null") == ["s-delta"]
+      and stub_ids(vs11, "--archived", "--folderid", OTHER) == [])
 check("stub: get item returns an archived item", json.loads(stub(vs11, "get", "item", "s-gamma")[1])["id"] == "s-gamma")
 code_nf, _, err_nf = stub(vs11, "get", "item", "s-none")
 check("stub: get item of an unknown id fails", code_nf == 1 and "Not found" in err_nf)
@@ -846,6 +859,119 @@ check("stub create: a sent passwordHistory is ignored", "FORGED" not in out_c an
 check("stub create folder: stdin payload, folder-NNN id", json.loads(subprocess.run(
     [str(bw_test_support.FAKE_BW), "create", "folder"], env=vs11.env(), input=base64.b64encode(b'{"name": "x"}').decode(),
     capture_output=True, text=True).stdout)["id"] == "folder-001")
+
+# --- [12] --archived needs Premium; two folders named jobo; a bw that ORs the folder filter ---------------
+# [12a] real bw: `options.archived = userCanArchive && options.archived`. Without Premium --archived is ignored and
+# the NORMAL items are listed; the client's archivedDate check in code must then leave nothing.
+ARCH_ITEMS = [
+    login_item("old", "arch.example", "u", "pw-arch", item_id="p-arch", archived=True),
+    login_item("live", "live.example", "u", "pw-live", item_id="p-live"),
+    login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-arch", item_id="p-std", archived=True),
+]
+vpf = vault_with(ARCH_ITEMS, premium=False)
+check("stub premium=False: --archived is ignored, the normal items come back",
+      stub_ids(vpf, "--archived") == ["p-live"] and stub_ids(vpf, "--archived", "--search", "arch.example") == [])
+check("stub premium=False: a normal list is the same as always", stub_ids(vpf) == ["p-live"])
+vpt = vault_with(ARCH_ITEMS)  # premium defaults to True
+check("stub premium=True (default): --archived lists the archived items", stub_ids(vpt, "--archived") == ["p-arch", "p-std"])
+check("the vault.json premium key defaults to true and is written", vpt.read()["premium"] is True and vpf.read()["premium"] is False)
+
+cpf = bw.Client(vpf.env())
+check("no Premium: an archived item cannot be found (archived lookup -> [])", cpf.site_logins("arch.example", archived=True) == [])
+check("no Premium: ... and a normal lookup does not show it either", cpf.site_logins("arch.example") == [])
+check("no Premium: the archived listing never returns a LIVE item bw listed instead (code filters on archivedDate)",
+      cpf.site_logins("live.example", archived=True) == [])
+check("no Premium: standard_logins(archived=True) -> [] and the archived standard item is not usable",
+      cpf.standard_logins(archived=True) == [] and cpf.standard_logins() == [] and reason(cpf.standard_login) == bw.NO_STANDARD)
+check("no Premium: a live item is still found", [x.item_id for x in cpf.site_logins("live.example")] == ["p-live"])
+check("no Premium: the client did send --archived (it cannot know)",
+      any("--archived" in e["argv"] for e in vpf.argv_log() if e["argv"][1:3] == ["list", "items"]))
+cpt = bw.Client(vpt.env())
+check("Premium: the archived item is found, flagged archived",
+      [(x.item_id, x.archived) for x in cpt.site_logins("arch.example", archived=True)] == [("p-arch", True)])
+check("Premium: a live item is not returned by the archived lookup", cpt.site_logins("live.example", archived=True) == [])
+check("Premium: the archived standard item is listed by standard_logins(archived=True)",
+      [x.item_id for x in cpt.standard_logins(archived=True)] == ["p-std"])
+
+# [12b] two folders called jobo: refuse everything, create nothing; a nested folder is another name
+TWO = [{"object": "folder", "id": "folder-a", "name": "jobo"}, {"object": "folder", "id": "folder-b", "name": "jobo"}]
+vtw = vault_with([login_item("a", "twice.example", "u", "pw-a", item_id="t-a", folder_id="folder-a"),
+                  login_item("b", "twice.example", "u", "pw-b", item_id="t-b", folder_id="folder-b"),
+                  login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-two", item_id="t-std", folder_id="folder-a")],
+                 folders=TWO)
+before_tw = (vtw.read()["items"], vtw.folders())
+ctw = bw.Client(vtw.env())
+for label, fn, args in [
+        ("site_logins", ctw.site_logins, ("twice.example",)),
+        ("site_logins(archived)", lambda h: ctw.site_logins(h, archived=True), ("twice.example",)),
+        ("find_site_login", ctw.find_site_login, ("twice.example", EMAIL)),
+        ("standard_logins", ctw.standard_logins, ()),
+        ("standard_login", ctw.standard_login, ()),
+        ("folder_id", ctw.folder_id, ()),
+        ("update_password", ctw.update_password, ("t-a", SENTINEL))]:
+    check(f"two jobo folders: {label} -> FOLDER_AMBIGUOUS", reason(fn, *args) == bw.FOLDER_AMBIGUOUS)
+check("two jobo folders: folder_id(create=True) -> FOLDER_AMBIGUOUS, never a third folder",
+      reason(ctw.folder_id, create=True) == bw.FOLDER_AMBIGUOUS)
+check("two jobo folders: create_login -> FOLDER_AMBIGUOUS", reason(ctw.create_login, "new.example", EMAIL, SENTINEL) == bw.FOLDER_AMBIGUOUS)
+check("two jobo folders: create_standard -> FOLDER_AMBIGUOUS", reason(ctw.create_standard, SENTINEL) == bw.FOLDER_AMBIGUOUS)
+check("two jobo folders: a fresh client says the same", reason(bw.Client(vtw.env()).site_logins, "twice.example") == bw.FOLDER_AMBIGUOUS)
+check("two jobo folders: check_vault says folder_ambiguous with the plain reason",
+      bw.check_vault(vtw.env()).state == "folder_ambiguous" and bw.check_vault(vtw.env()).detail == bw.FOLDER_AMBIGUOUS)
+log_tw = vtw.argv_log()
+check("two jobo folders: no create and no edit was ever sent",
+      not any(e["argv"][1] in ("create", "edit") for e in log_tw if len(e["argv"]) > 1))
+check("two jobo folders: no items were listed (nothing is read from a guessed folder)",
+      not any(e["argv"][1:3] == ["list", "items"] for e in log_tw))
+check("two jobo folders: the vault is unchanged", (vtw.read()["items"], vtw.folders()) == before_tw)
+check("two jobo folders: no password reached argv", not argv_leaks(vtw, SENTINEL))
+
+# nested jobo/sub is a different name: not used, not an error
+VNEST = [{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, {"object": "folder", "id": "folder-sub", "name": "jobo/sub"}]
+vne = vault_with([login_item("top", "nest.example", "u", "pw-top", item_id="n-top"),
+                  login_item("sub", "subonly.example", "u", "pw-sub", item_id="n-sub", folder_id="folder-sub"),
+                  login_item("sub2", "nest.example", "u2", "pw-sub2", item_id="n-sub2", folder_id="folder-sub")], folders=VNEST)
+cne = bw.Client(vne.env())
+check("nested folder: only the item in `jobo` is returned, the one in `jobo/sub` is invisible",
+      [x.item_id for x in cne.site_logins("nest.example")] == ["n-top"] and cne.site_logins("subonly.example") == [])
+check("nested folder: the folder is the exact jobo one", cne.folder_id() == JOBO_FOLDER_ID)
+check("nested folder: a subfolder item is not editable", reason(cne.update_password, "n-sub", SENTINEL) == bw.SAVE_FAILED)
+vns = vault_with([login_item("sub", "subonly.example", "u", "pw-sub", item_id="s1", folder_id="folder-sub")],
+                 folders=[{"object": "folder", "id": "folder-sub", "name": "jobo/sub"}])
+cns = bw.Client(vns.env())
+check("only jobo/sub exists: reads find nothing and are not an ambiguity",
+      cns.site_logins("subonly.example") == [] and cns.folder_id() == "")
+cns.create_login("made-sub.example", EMAIL, SENTINEL)
+check("only jobo/sub exists: a real folder named jobo is created and used, not the subfolder",
+      sorted(f["name"] for f in vns.folders()) == ["jobo", "jobo/sub"]
+      and (vns.item_named("made-sub.example") or {}).get("folderId") not in ("folder-sub", None))
+
+# [12c] a bw that ORs --folderid with another filter returns items from everywhere: the code filter must hold
+OUT = "folder-out"
+IGN_ITEMS = [
+    login_item("inside", "ign-in.example", "u", "pw-in", item_id="g-in"),
+    login_item("outside", "ign-out.example", "u", "pw-out", item_id="g-out", folder_id=OUT),
+    login_item("nofolder", "ign-out.example", "u2", "pw-nf", item_id="g-nf", folder_id=None),
+    login_item("outside-old", "ign-arch.example", "u", "pw-oa", item_id="g-oa", folder_id=OUT, archived=True),
+    login_item(bw.DEFAULT_STANDARD_ITEM, None, "", "pw-std-out", item_id="g-std", folder_id=OUT),
+]
+vig = vault_with(IGN_ITEMS, ignore_filters=True,
+                 folders=[{"object": "folder", "id": JOBO_FOLDER_ID, "name": "jobo"}, {"object": "folder", "id": OUT, "name": "out"}])
+check("stub ignore_filters: --folderid no longer narrows the list (positive control for the client test below)",
+      stub_ids(vig, "--search", "ign-out.example", "--folderid", JOBO_FOLDER_ID) == ["g-nf", "g-out"]
+      and stub_ids(vig, "--search", "ign-arch.example", "--archived", "--folderid", JOBO_FOLDER_ID) == ["g-oa"])
+check("stub ignore_filters: off by default", stub_ids(vault_with(IGN_ITEMS), "--search", "ign-out.example", "--folderid", JOBO_FOLDER_ID) == [])
+cig = bw.Client(vig.env())
+check("ignore_filters: an item OUTSIDE the folder with the exact host is not returned",
+      cig.site_logins("ign-out.example") == [] and cig.find_site_login("ign-out.example", "u") is None)
+check("ignore_filters: nor an archived one outside the folder", cig.site_logins("ign-arch.example", archived=True) == [])
+check("ignore_filters: nor the standard item outside the folder",
+      cig.standard_logins() == [] and reason(cig.standard_login) == bw.NO_STANDARD)
+check("ignore_filters: an item inside the folder is still returned", [x.item_id for x in cig.site_logins("ign-in.example")] == ["g-in"])
+before_ig = vig.read()["items"]
+check("ignore_filters: update_password on the item outside the folder -> SAVE_FAILED",
+      reason(cig.update_password, "g-out", SENTINEL) == bw.SAVE_FAILED)
+check("ignore_filters: the outside item is unchanged and no edit was sent",
+      vig.read()["items"] == before_ig and not any("edit" in e["argv"] for e in vig.argv_log()))
 
 bw_test_support.cleanup()
 print(f"{PASSED}/{PASSED + FAILED} passed")

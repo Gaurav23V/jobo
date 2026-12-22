@@ -127,6 +127,7 @@ BITWARDEN_FIXES = {
     "not_installed": "install the Bitwarden CLI (https://bitwarden.com/help/cli/) or set JOBO_BW_BIN",
     "unsafe_session": "keep the session file outside the repo, a regular file, mode 600: chmod 600 ~/.config/jobo/bw_session",
     "no_answer": "run `bw status` yourself to see why it does not answer",
+    "folder_ambiguous": "two Bitwarden folders have the jobo name: rename or delete one (JOBO_BW_FOLDER names the folder jobo uses)",
 }
 
 

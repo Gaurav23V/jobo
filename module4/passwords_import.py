@@ -9,7 +9,8 @@ Job-site passwords now live only in Bitwarden (module4/bitwarden.py); jobo ignor
 
 Everything is read and written in jobo's Bitwarden folder only (JOBO_BW_FOLDER, default "jobo"): an item with
 the same host outside that folder does not count as existing (jobo could not use it), while an ARCHIVED item
-in the folder does (bw hides archived items, and a second item would only confuse). The folder is created
+in the folder does (bw hides archived items, and a second item would only confuse; without Bitwarden Premium bw cannot
+list archived items at all, so there such an item is not seen and a duplicate is created). The folder is created
 by `--yes` when the first item is saved; a dry run never creates it.
 
 The default is a DRY RUN: it prints which items it would create or skip and writes nothing. `--yes`

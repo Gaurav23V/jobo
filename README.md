@@ -566,13 +566,19 @@ As a second net, that tool-server process remembers every password it handles
 and scrubs it from what it writes: the replies sent to the model, its call log,
 the finish result and its state file. The driver process does not know the
 passwords, and its own logs are not scrubbed against them (it has none to scrub).
+Page views and `list_fields` never show a password field's value. A screenshot
+is taken with every password box, every field jobo filled and every field or text
+that holds one of this job's passwords drawn transparent (a site's "show
+password" button that builds a new element is covered too); if jobo cannot
+confirm the hiding, there is no screenshot.
 
 jobo only sees login items in one Bitwarden **folder**, named `jobo` (change it
 with `JOBO_BW_FOLDER`). Items outside that folder are invisible: never typed,
 never edited. A job-site login you want jobo to reuse must be **moved** into
 that folder (Bitwarden web or desktop app: open the item, Edit, Folder, `jobo`,
 Save). The standard item and `jobo passwords import` use the same folder; jobo
-creates it if it is missing.
+creates it if it is missing. Only a folder with exactly that name counts: items
+in a subfolder such as `jobo/work` are invisible too.
 
 **One-time setup**
 
@@ -604,11 +610,15 @@ creates it if it is missing.
 - *Sign in*: the item for the site, else the standard password. A site's item
   is a login in the `jobo` folder whose URI has exactly the host of the page the
   password field is on
-  (lowercase, `www.` removed). Subdomains are different sites: one
+  (lowercase, `www.` removed). That host comes from Chrome's own record of the
+  frame the field is in, never from what the page's JavaScript says about itself,
+  and the scripts that set and check the field run in an isolated JavaScript world
+  the page cannot tamper with. Subdomains are different sites: one
   `*.myworkdayjobs.com` employer never gets another's password. If two items
   match, the one whose username is your email wins; if that does not decide it,
-  the job needs you. Bitwarden hides archived items from its lists, so jobo does not
-  see an archived item and never types its password: unarchive the item.
+  the job needs you. Bitwarden hides archived items from a normal list, so jobo does not
+  see an archived item and never types its password: unarchive the item (see
+  "Limits" below: without Premium jobo cannot even detect one).
 - *New account*: jobo first saves a login item for the host and your email
   (the standard password) to Bitwarden, and only then types it. If the save
   fails nothing is typed. The item exists even if the site then rejects the
@@ -621,13 +631,43 @@ creates it if it is missing.
   succeeded for the same host in the same job: otherwise nothing is generated or
   saved and `fill_password` answers `refused`. Bitwarden itself keeps the last 5
   old passwords in the item's history.
-- *Bitwarden locked, logged out, not installed, unreachable, or the standard item
-  missing from the folder*:
+- *Bitwarden locked, logged out, not installed, unreachable, the standard item
+  missing from the folder, or two folders both named `jobo`*:
   the job goes on the `jobo needs` list with a plain reason (for example
-  "Bitwarden is locked"), is never charged an attempt and is never retried by
-  itself. Unlock, then `jobo needs answer <job> done` to queue it once more.
+  "Bitwarden is locked" or "several Bitwarden folders have the jobo name"), is never
+  charged an attempt and is never retried by
+  itself. Unlock (or fix the folders), then `jobo needs answer <job> done` to queue it once more.
   Jobs that meet no password field are not affected. A guessed or old password
   is never used as a fallback.
+
+**Limits**
+
+- *Typing is by script, not by keys.* jobo sets the password on the field and fires
+  `input` and `change` events, but it sends no key events (no keydown or keyup). A
+  site whose Sign in or Create account button only enables on real key presses stays
+  disabled after `filled`; the job then ends stuck and lands on the `jobo needs`
+  list. What you can do: sign in or create the account yourself once (for a new
+  account the item in the `jobo` folder already holds the password jobo would
+  have used), or drop the job with `jobo needs skip <job>` if the site cannot be
+  automated.
+- *Archived items need Bitwarden Premium to be listed at all.* On an account
+  without Premium the `bw` command silently ignores the archived filter, so an
+  archived item (left over from a lapsed Premium) can neither be used nor detected.
+  jobo then sees no item for that site and may create a duplicate. Unarchive the
+  item in Bitwarden.
+- *Folders.* Only the folder named exactly `jobo` (or `JOBO_BW_FOLDER`) is used.
+  Items in a subfolder such as `jobo/work` are invisible. If two folders have that
+  exact name, jobs that need a password stop with "several Bitwarden folders have
+  the jobo name" and nothing is created; rename or delete one.
+- *Cross-origin iframes.* A password box inside an iframe from another site (some
+  embedded sign-in widgets) is not reachable for `fill_password`; the job ends
+  stuck and needs you.
+
+The apply process passes `JOBO_BW_BIN`, `JOBO_BW_FOLDER`, `JOBO_BW_STANDARD_ITEM`,
+`JOBO_BW_LOCK_FILE` and `JOBO_BW_TIMEOUT_SEC` on to its tool server, so both sides
+work in the same folder with the same item name. The unlock session goes to the
+tool server only, as a file path (never the key itself); the model's process
+never gets it.
 
 | Setting | Default | What |
 | ------- | ------- | ---- |

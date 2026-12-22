@@ -1269,13 +1269,45 @@ def test_save_answer_file():
         FACTS.chmod(0o644)
 
 
+def test_bitwarden_reasons():
+    print("\n[19] every Bitwarden reason survives the stored needs-you status")
+    from module4 import bitwarden
+
+    # status_for keeps the hint (need.why) cut at 60 characters; a longer reason lost its advice once
+    check("every Bitwarden reason is <= 55 characters (the stored hint is cut at 60)",
+          all(len(r) <= 55 for r in bitwarden.REASONS), str([r for r in bitwarden.REASONS if len(r) > 55]))
+    check("the Bitwarden reasons are not empty and distinct",
+          all(bitwarden.REASONS) and len(set(bitwarden.REASONS)) == len(bitwarden.REASONS))
+    for reason in bitwarden.REASONS:
+        detail = f"needs an account password: x.example.test ({reason}) [model: m]"
+        need = needs_you.need_for_outcome("stuck", detail)
+        check(f"{reason!r}: a stuck verdict is a sign-in need with that reason",
+              need is not None and need.kind == needs_you.SIGNIN and need.why == reason, str(need))
+        if need is None:
+            continue
+        check(f"{reason!r}: the advice is the Bitwarden one",
+              "Bitwarden" in need.needed and need.needed.startswith("Fix Bitwarden for jobo") and reason in need.needed,
+              need.needed)
+        stored = needs_you.status_for(need, detail)
+        back = needs_you.need_for_status(stored)
+        check(f"{reason!r}: the stored status gives the same reason and the Bitwarden advice back",
+              back is not None and back.kind == needs_you.SIGNIN and back.why == reason and "Bitwarden" in back.needed
+              and back.needed.startswith("Fix Bitwarden for jobo") and reason in back.reason, f"{stored!r} -> {back}")
+        check(f"{reason!r}: stored status survives a second round trip unchanged",
+              back is not None and needs_you.status_for(back, detail) == stored)
+    check("a sign-in need with no Bitwarden reason keeps the generic advice",
+          (needs_you.need_for_outcome("stuck", "needs an account password: x.example.test (made up)") or needs_you.Need("", "", "")).needed
+          .startswith("Sign in or create the account yourself"))
+
+
 def main() -> int:
     """Entrypoint. The isolated regression runner imports this module and calls main()."""
     print("the needs-you list")
     for t in (test_classification, test_queue_and_plan, test_runner_fresh, test_runner_stored, test_answers, test_cli,
               test_check, test_misc,
               test_run_wide_and_breaker, test_health, test_skip_is_final, test_triage_null_status, test_detail_and_hints, test_answer_values,
-              test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file):
+              test_cloudflare_outage, test_named_and_requeue, test_prompts_wording, test_save_answer_file,
+              test_bitwarden_reasons):
         t()
     total = PASS + FAIL
     print(f"\n{PASS}/{total} passed, {FAIL} failed")

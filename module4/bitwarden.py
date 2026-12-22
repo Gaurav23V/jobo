@@ -58,12 +58,15 @@ NOT_LOGGED_IN = "Bitwarden is not logged in"
 NOT_INSTALLED = "Bitwarden CLI is not installed"  # no parentheses: the stored needs-you status strips them
 UNSAFE_SESSION = "Bitwarden session file is unsafe"
 NO_ANSWER = "Bitwarden did not answer"
-NO_STANDARD = "no standard job-site password item in the Bitwarden jobo folder"
+NO_STANDARD = "no job-site password item in the jobo folder"
 AMBIGUOUS = "several Bitwarden items match this site"
 SAVE_FAILED = "Bitwarden could not save the password"
 ARCHIVED = "a matching Bitwarden item is archived"
+FOLDER_AMBIGUOUS = "several Bitwarden folders have the jobo name"
+# Every reason must stay short (<= 55 characters, no parentheses): module4/needs_you.py stores it as a
+# 60-character hint in the needs-you status and recognises it again from there.
 REASONS = (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION, NO_ANSWER, NO_STANDARD, AMBIGUOUS, SAVE_FAILED,
-           ARCHIVED)
+           ARCHIVED, FOLDER_AMBIGUOUS)
 
 BIN_ENV = "JOBO_BW_BIN"
 SESSION_FILE_ENV = "JOBO_BW_SESSION_FILE"
@@ -403,10 +406,16 @@ class Client:
         key = self.require_unlocked()
         with self.serialized():
             found = self._json(["list", "folders", "--search", self.folder], session=key)
-            for f in found if isinstance(found, list) else []:
-                if isinstance(f, dict) and f.get("id") and str(f.get("name") or "") == self.folder:
-                    self._folder_id = str(f["id"])
-                    return self._folder_id
+            same = [str(f["id"]) for f in (found if isinstance(found, list) else [])
+                    if isinstance(f, dict) and f.get("id") and str(f.get("name") or "") == self.folder]
+            if len(same) > 1:
+                # two folders with this exact name: which one is meant is the user's call, and a third
+                # must never be created. (`jobo/sub` is another name: --search finds it, the exact
+                # match drops it, so items in a subfolder stay invisible.)
+                raise BitwardenUnavailable(FOLDER_AMBIGUOUS)
+            if same:
+                self._folder_id = same[0]
+                return self._folder_id
             if not create:
                 return ""
             try:
@@ -426,9 +435,13 @@ class Client:
             folder = self.folder_id()
             if not folder:
                 return []
-            # one filter + search: bw ANDs a search with a filter but ORs two filters, so --archived
-            # is not combined with --folderid; the folder is enforced in code below.
-            args = ["list", "items", "--search", text] + (["--archived"] if archived else ["--folderid", folder])
+            # bw 2026.11.2 (list.command.ts): the state filter (archived or not, never deleted) applies
+            # to every list and is ANDed with --folderid and with --search; only the folder / organization
+            # / collection filters are ORed with each other. So --archived --folderid = archived items of
+            # the folder. On an account without Premium bw ignores --archived and lists the normal
+            # items: the archivedDate check in code then leaves nothing, so an archived item cannot be
+            # seen at all there (README, Job-site passwords: Limits). The folder is enforced in code too.
+            args = ["list", "items", "--search", text, "--folderid", folder] + (["--archived"] if archived else [])
             items = self._json(args, session=key)
         return [i for i in items if isinstance(i, dict) and i.get("folderId") == folder
                 and bool(i.get("archivedDate")) == archived] if isinstance(items, list) else []
@@ -482,7 +495,7 @@ class Client:
         try:
             item["folderId"] = self.folder_id(create=True)
         except BitwardenUnavailable as e:
-            if e.reason in (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION):
+            if e.reason in (LOCKED, NOT_LOGGED_IN, NOT_INSTALLED, UNSAFE_SESSION, FOLDER_AMBIGUOUS):
                 raise
             raise BitwardenUnavailable(SAVE_FAILED) from None
         try:
@@ -524,7 +537,9 @@ class Client:
                     raise BitwardenUnavailable(SAVE_FAILED)
                 item["login"]["password"] = new_password
                 done = self._json(["edit", "item", item_id], session=key, stdin_text=_encode(item))
-        except BitwardenUnavailable:
+        except BitwardenUnavailable as e:
+            if e.reason == FOLDER_AMBIGUOUS:
+                raise
             raise BitwardenUnavailable(SAVE_FAILED) from None
         if not isinstance(done, dict) or not done.get("id"):
             raise BitwardenUnavailable(SAVE_FAILED)
@@ -536,7 +551,7 @@ class Client:
 @dataclass(frozen=True)
 class VaultCheck:
     ok: bool
-    state: str  # ready | locked | not_logged_in | not_installed | unsafe_session | no_answer | no_standard_item
+    state: str  # ready | locked | not_logged_in | not_installed | unsafe_session | no_answer | no_standard_item | folder_ambiguous
     detail: str  # a plain sentence; never a value
 
 
@@ -551,6 +566,7 @@ def check_vault(env: Mapping | None = None, *, standard_item: bool = True) -> Va
             client.standard_login()
     except BitwardenUnavailable as e:
         state = {LOCKED: "locked", NOT_LOGGED_IN: "not_logged_in", NOT_INSTALLED: "not_installed",
-                 UNSAFE_SESSION: "unsafe_session", NO_STANDARD: "no_standard_item"}.get(e.reason, "no_answer")
+                 UNSAFE_SESSION: "unsafe_session", NO_STANDARD: "no_standard_item",
+                 FOLDER_AMBIGUOUS: "folder_ambiguous"}.get(e.reason, "no_answer")
         return VaultCheck(False, state, e.reason)
     return VaultCheck(True, "ready", "Bitwarden is unlocked" + (" and the standard job-site password item exists" if standard_item else ""))

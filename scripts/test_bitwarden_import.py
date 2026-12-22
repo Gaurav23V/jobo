@@ -420,6 +420,26 @@ r = cli("passwords", "import", "--help")
 check("main.py import --help mentions --yes and the dry run", r.returncode == 0 and "--yes" in r.stdout
       and "dry run" in r.stdout.lower())
 
+# two folders named jobo: refuse, with the fixed reason, and create nothing (not even a third folder)
+set_secrets(secrets_all())
+v = Vault([], folders=[{"object": "folder", "id": "folder-a", "name": "jobo"},
+                       {"object": "folder", "id": "folder-b", "name": "jobo"}])
+for yes in (False, True):
+    code, out = do(v, yes=yes)
+    check(f"two jobo folders (yes={yes}): non-zero and the fixed reason", code != 0 and out == [f"Cannot import: {bw.FOLDER_AMBIGUOUS}."])
+check("two jobo folders: nothing was created", not calls(v, "create") and v.items() == [] and len(v.folders()) == 2)
+check("two jobo folders: no sentinel anywhere", no_secret(v.argv_text(), *out))
+
+# no Premium: bw cannot list archived items, so an archived item of the folder is not seen (documented limit):
+# the import plans a new item for it, exactly like a site jobo has never met
+v = Vault([login_item("a", "a.example", EMAIL, "pw-arch-a", item_id="x-a", archived=True)], premium=False)
+code, out = do(v)
+check("no Premium: an archived item in the folder is not seen, the host is planned as new",
+      code == 0 and "would create: a.example" in out and "skip (exists, archived): a.example" not in out)
+v = Vault([login_item("a", "a.example", EMAIL, "pw-arch-a", item_id="x-a", archived=True)])
+check("Premium: the same archived item is seen and skipped", "skip (exists, archived): a.example" in do(v)[1])
+set_secrets({})
+
 shutil.rmtree(PERSONAL, ignore_errors=True)
 bw_test_support.cleanup()
 print(f"{PASSED}/{PASSED + FAILED} passed")

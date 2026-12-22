@@ -975,6 +975,8 @@ class ToolServer:
             if site:
                 self._fits(site.password, max_len)
                 return site.password
+            if client.site_logins(host, archived=True):  # an archived item is this site's: never fall back to the standard one
+                raise bitwarden.BitwardenUnavailable(bitwarden.ARCHIVED)
             std = client.standard_login()
             self._have(std)
             self._fits(std.password, max_len)
@@ -1021,7 +1023,7 @@ class ToolServer:
         "not_password": "that field is not a password field (any more), disabled or read-only",
         "too_long": "the password does not fit this field's length limit",
         "not_kept": "the page did not keep the typed password (the field changed or cleared it)",
-        "other_changed": "the page copied or moved the password into another field; it was cleared again",
+        "other_changed": "the page copied the password into another field; it was cleared again",
     }
 
     def t_fill_password(self, a: dict) -> dict:
@@ -1042,8 +1044,8 @@ class ToolServer:
             return self._refused("that field is not a password field")
         if info.get("disabled") or info.get("readOnly") or not info.get("visible"):
             return self._refused("that password field is disabled or hidden")
-        raw_host = str(info.get("host") or "")
-        host = bitwarden.site_host(raw_host)
+        # The host comes from Chrome's own frame record (cdp_browser._frame_of), never from page JavaScript.
+        host = bitwarden.site_host(str(info.get("host") or ""))
         if not host:
             return self._refused("cannot tell which site this password field belongs to")
         if account_guard._is_protected_host(host):
@@ -1065,7 +1067,7 @@ class ToolServer:
             return self._refused(str(e))
         submission_audit.register_secret(password)
         try:
-            status = self.browser.type_secret(ref, password, raw_host)
+            status = self.browser.type_secret(ref, password, host)
         except cdp_browser.CdpError as e:
             self.browser.clear_secret(ref)
             return self._refused("could not type into that field: " + submission_audit.scrub_passwords(str(e))[:120])

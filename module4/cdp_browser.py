@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -32,6 +33,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from module4 import submission_audit
+from module4.bitwarden import site_host as bitwarden_site_host
 
 try:  # websocket-client is a project dependency
     import websocket
@@ -41,6 +43,9 @@ except ImportError:  # pragma: no cover
 CALL_TIMEOUT_SEC = 30.0
 # Cap for one rendered view; a longer page is cut with a note saying so.
 MAX_VIEW_CHARS = 60000
+
+
+logger = logging.getLogger("jobo.cdp_browser")
 
 
 class CdpError(RuntimeError):
@@ -299,94 +304,135 @@ _FOCUS_SELECT_JS = """function() {
   try { this.select(); } catch (e) { try { this.value = ''; } catch (e2) {} }
 }"""
 _READ_JS = "function() { return this.value !== undefined ? String(this.value) : String(this.innerText || ''); }"
-# fill_password: what the element IS right now, and the host of the document it lives in
-# (a same-process iframe's own host, not the top page's).
+# --- secrets: everything below runs in an ISOLATED WORLD -----------------------------------
+# A page can redefine almost anything in its own world: ownerDocument, location, Node.prototype,
+# Array.prototype.some, the input value setter, Event. The scripts that read where a password is going,
+# set it, verify it and hide it therefore run in an isolated world (Page.createIsolatedWorld): same DOM,
+# separate JavaScript globals and prototypes that the page cannot reach. The HOST a password is typed for
+# is not read from the page at all: it comes from Chrome's own frame record (Page.getFrameTree), matched
+# to the element through Chrome's DOM tree (Browser._frame_of).
+_WORLD_NAME = "jobo-secrets"
+_MASK_PROPS = ("-webkit-text-fill-color", "color", "text-shadow", "caret-color", "transition")
+_ROOTS_JS = """
+  const gather = () => {
+    const roots = [], seen = new Set();
+    const add = (r) => {
+      if (!r || seen.has(r)) return;
+      seen.add(r); roots.push(r);
+      let all; try { all = r.querySelectorAll('*'); } catch (e) { return; }
+      for (const n of all) {
+        if (n.shadowRoot) add(n.shadowRoot);
+        if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') { try { if (n.contentDocument) add(n.contentDocument); } catch (e) {} }
+      }
+    };
+    let top = null; try { top = window.top.document; } catch (e) {}
+    add(top); add(document);
+    return roots;
+  };
+  const fieldsOf = () => gather().flatMap(r => [...r.querySelectorAll('input,textarea,select')]);
+"""
+# what the element IS right now (the host is NOT asked of the page)
 _PASSWORD_INFO_JS = """function() {
   const tag = this.tagName ? this.tagName.toLowerCase() : '';
   const r = this.getBoundingClientRect();
-  const cs = window.getComputedStyle(this);
-  const doc = this.ownerDocument;
+  const cs = this.ownerDocument.defaultView.getComputedStyle(this);
   return {tag, type: String(this.type || '').toLowerCase(), disabled: !!this.disabled, readOnly: !!this.readOnly,
           visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none',
-          host: String((doc && doc.location && doc.location.hostname) || ''), maxLength: this.maxLength};
+          maxLength: this.maxLength};
 }"""
-# Set a password on THIS element only (native setter + input/change), in the element's own document,
-# and prove it from inside the page: the target holds exactly the text, no other field of this page or of
-# any same-origin frame changed. Returns a short status word, never a value. On any failure everything
-# that could have received the text is cleared again.
+_HOLDS_JS = "function(t) { return this.value === t; }"
+# Set a password on THIS element only (native setter + input/change), and prove it from inside the page:
+# the target holds exactly the text, and no OTHER field (any same-origin frame, any open shadow root)
+# holds the password, now or a moment later. Other fields that merely changed (a strength meter, a CSRF
+# token) are counted, not refused. On failure everything that could have received the text is put back.
+# Returns {status, otherChanged}, never a value.
 _SET_SECRET_JS = """async function(text, expectedHost) {
   const el = this;
-  if (!el.isConnected || !(el instanceof HTMLInputElement)) return 'gone';
+  __ROOTS__
+  const norm = h => String(h || '').toLowerCase().replace(/[.]$/, '').replace(/^www[.]/, '');
+  if (!el.isConnected || el.tagName !== 'INPUT') return {status: 'gone'};
   const doc = el.ownerDocument;
-  if (String((doc.location && doc.location.hostname) || '') !== expectedHost) return 'moved';
-  if (el.type !== 'password' || el.disabled || el.readOnly) return 'not_password';
-  if (el.maxLength >= 0 && text.length > el.maxLength) return 'too_long';
-  const docs = [];
-  const gather = (d) => { docs.push(d);
-    for (const f of d.querySelectorAll('iframe,frame')) { try { if (f.contentDocument) gather(f.contentDocument); } catch (e) {} } };
-  let root = doc; try { root = window.top.document; } catch (e) {}
-  gather(root); if (!docs.includes(doc)) gather(doc);
-  const fields = () => docs.flatMap(d => [...d.querySelectorAll('input,textarea,select')]);
-  const before = new Map(fields().map(f => [f, f.value]));
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  if (norm(doc.location && doc.location.hostname) !== norm(expectedHost)) return {status: 'moved'};
+  if (el.type !== 'password' || el.disabled || el.readOnly) return {status: 'not_password'};
+  if (el.maxLength >= 0 && text.length > el.maxLength) return {status: 'too_long'};
+  const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLInputElement.prototype, 'value').set;
   const fire = (n) => { n.dispatchEvent(new Event('input', {bubbles: true})); n.dispatchEvent(new Event('change', {bubbles: true})); };
+  const before = new Map(fieldsOf().map(f => [f, f.value]));
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const changed = (f) => (before.has(f) ? before.get(f) !== f.value : f.value !== '');
+  const wipe = (copies) => {
+    try { setter.call(el, ''); fire(el); } catch (e) { try { el.value = ''; } catch (e2) {} }
+    for (const f of copies) { try { f.value = before.get(f) || ''; fire(f); } catch (e) {} }
+  };
+  // Elements this script has filled (kept in this world's own global, which the page cannot reach): the
+  // confirm box of a sign-up legitimately holds the same password as the first box.
+  const G = globalThis;
+  const filled = (G.__joboFilled = G.__joboFilled || new Set());
   el.setAttribute('data-jobo-secret', '1');
   setter.call(el, text);
   fire(el);
-  await new Promise(r => setTimeout(r, 60));   // let the page's own handlers run before judging
-  const others = fields().filter(f => f !== el);
-  const changed = (f) => (before.has(f) ? before.get(f) !== f.value : f.value !== '');
-  const moved = others.some(changed);
-  const kept = el.isConnected && el.value === text;
-  if (kept && !moved) return 'ok';
-  const wipe = (n) => { try { setter.call(n, ''); fire(n); } catch (e) { n.value = ''; } };
-  wipe(el);
-  for (const f of others) { if (changed(f) && String(f.value).includes(text)) { try { f.value = before.get(f) || ''; fire(f); } catch (e) {} } }
-  return moved ? 'other_changed' : 'not_kept';
-}"""
+  for (const wait of [60, 240]) {   // let the page's own handlers (and a late copy) run before judging
+    await sleep(wait);
+    const copies = fieldsOf().filter(f => f !== el && !filled.has(f) && String(f.value).includes(text));
+    if (copies.length) { wipe(copies); return {status: 'other_changed'}; }
+    if (!el.isConnected || el.value !== text) { wipe([]); return {status: 'not_kept'}; }
+  }
+  filled.add(el);
+  return {status: 'ok', otherChanged: fieldsOf().filter(f => f !== el && changed(f)).length};
+}""".replace("__ROOTS__", _ROOTS_JS)
 _CLEAR_SECRET_JS = """function() {
   try {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const setter = Object.getOwnPropertyDescriptor(this.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set;
     setter.call(this, '');
     this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true}));
   } catch (e) {}
   return true;
 }"""
-# Screenshot mask: glyphs of password boxes (and of every element fill_password filled, whatever its type
-# is now) are drawn transparent while the picture is taken; the previous inline style is put back after.
-_MASK_ONE_JS = """function() {
-  if (this.__joboPrevStyle !== undefined) return true;
-  this.__joboPrevStyle = this.getAttribute('style');
-  for (const [k, v] of [['-webkit-text-fill-color', 'transparent'], ['color', 'transparent'],
-                        ['text-shadow', 'none'], ['caret-color', 'transparent']]) this.style.setProperty(k, v, 'important');
-  return true;
-}"""
-_UNMASK_ONE_JS = """function() {
-  if (this.__joboPrevStyle === undefined) return true;
-  const prev = this.__joboPrevStyle; delete this.__joboPrevStyle;
-  if (prev === null) this.removeAttribute('style'); else this.setAttribute('style', prev);
-  return true;
-}"""
-_MASK_PAGE_JS = """(function(mask) {
-  const docs = [];
-  const gather = (d) => { docs.push(d);
-    for (const f of d.querySelectorAll('iframe,frame')) { try { if (f.contentDocument) gather(f.contentDocument); } catch (e) {} } };
-  try { gather(window.top.document); } catch (e) { gather(document); }
-  let n = 0;
-  for (const d of docs) for (const el of d.querySelectorAll('input[type=password],[data-jobo-secret]')) {
-    if (mask) {
-      if (el.__joboPrevStyle !== undefined) continue;
-      el.__joboPrevStyle = el.getAttribute('style');
-      for (const [k, v] of [['-webkit-text-fill-color', 'transparent'], ['color', 'transparent'],
-                            ['text-shadow', 'none'], ['caret-color', 'transparent']]) el.style.setProperty(k, v, 'important');
-      n++;
-    } else if (el.__joboPrevStyle !== undefined) {
-      const prev = el.__joboPrevStyle; delete el.__joboPrevStyle;
-      if (prev === null) el.removeAttribute('style'); else el.setAttribute('style', prev);
+# Screenshot mask. Draws transparent the text of: every password input, every element jobo filled, EVERY
+# input/textarea whose value contains one of this job's passwords (a "show password" toggle that builds a new
+# element, or swaps outerHTML, is caught by its value), and every leaf element whose text contains one. Only
+# the properties it sets are touched, and put back one by one (a style attribute that did not exist does not
+# come back empty). Reports how many it masked and how many it could not confirm (computed style).
+_MASK_JS = """function(mask, passwords, props) {
+  const G = globalThis;
+  G.__joboMasked = G.__joboMasked || new Map();
+  __ROOTS__
+  if (!mask) {
+    let n = 0;
+    for (const [el, rec] of [...G.__joboMasked]) {
+      try {
+        for (const [p, v, pr] of rec.props) { if (v === '') el.style.removeProperty(p); else el.style.setProperty(p, v, pr); }
+        if (!rec.hadStyle && el.getAttribute('style') === '') el.removeAttribute('style');
+      } catch (e) {}
+      G.__joboMasked.delete(el); n++;
+    }
+    return {restored: n};
+  }
+  const pws = passwords.filter(p => p && p.length >= 4);
+  const has = (t) => { t = String(t || ''); return pws.some(p => t.includes(p)); };
+  const targets = new Set();
+  for (const r of gather()) {
+    for (const el of r.querySelectorAll('input,textarea')) {
+      if ((el.tagName === 'INPUT' && el.type === 'password') || el.hasAttribute('data-jobo-secret') || (G.__joboFilled && G.__joboFilled.has(el))
+          || has(el.value)) targets.add(el);
+    }
+    if (pws.length) for (const el of r.querySelectorAll('*')) {
+      if (el.children.length === 0 && !['INPUT', 'TEXTAREA', 'SCRIPT', 'STYLE'].includes(el.tagName) && has(el.textContent)) targets.add(el);
     }
   }
-  return n;
-})"""
+  let bad = 0;
+  for (const el of targets) {
+    if (!G.__joboMasked.has(el)) {
+      G.__joboMasked.set(el, {hadStyle: el.hasAttribute('style'),
+        props: props.map(p => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)])});
+      for (const p of props) el.style.setProperty(p, p === 'transition' ? 'none' : (p === 'text-shadow' ? 'none' : 'transparent'), 'important');
+    }
+    const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+    const clear = (v) => /^rgba[(][^)]*,\\s*0[)]$/.test(v) || v === 'transparent';
+    if (!(clear(cs.color) && clear(cs.webkitTextFillColor))) bad++;
+  }
+  return {masked: targets.size, bad};
+}""".replace("__ROOTS__", _ROOTS_JS)
 
 
 def _decode_json(text: str):
@@ -680,10 +726,76 @@ class Browser:
             return f"typed, but the field now reads {now[:80]!r} (the page may have reformatted or wiped it)"
         return f"typed; the field reads {now[:80]!r}"
 
+    # -- secrets: Chrome's own frame record + an isolated world ------------------------
+
+    def _frames(self) -> tuple[str, dict]:
+        """(main frame id, {frame id: Chrome's frame record}) from Page.getFrameTree."""
+        tree = self._s().call("Page.getFrameTree")["frameTree"]
+        frames: dict = {}
+
+        def flat(t: dict) -> None:
+            frames[t["frame"]["id"]] = t["frame"]
+            for c in t.get("childFrames") or []:
+                flat(c)
+
+        flat(tree)
+        return tree["frame"]["id"], frames
+
+    def _frame_of(self, backend: int) -> tuple[str, str]:
+        """(frame id, the frame's URL) of the document that owns the node, from Chrome's records only:
+        the DOM tree (an iframe element names its child frame; documentURL is the DOM agent's record) and
+        the frame tree. Nothing here asks the page. Raises CdpError when the node is not found (it is in
+        a cross-process frame, or it is gone) or when Chrome's two records disagree."""
+        s = self._s()
+        main_id, frames = self._frames()
+        root = s.call("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+        stack = [(root, main_id, str(root.get("documentURL") or ""))]
+        while stack:
+            node, frame_id, doc_url = stack.pop()
+            if node.get("backendNodeId") == backend:
+                record = frames.get(frame_id)
+                if record is None:
+                    raise CdpError("the frame of that element is not known to the browser")
+                if bitwarden_site_host(record.get("url", "")) != bitwarden_site_host(doc_url):
+                    raise CdpError("the frame's address changed while it was being read")
+                return frame_id, str(record.get("url") or "")
+            for key in ("children", "shadowRoots"):
+                for child in node.get(key) or []:
+                    stack.append((child, frame_id, doc_url))
+            content = node.get("contentDocument")
+            if content is not None:
+                stack.append((content, str(node.get("frameId") or ""), str(content.get("documentURL") or "")))
+        raise CdpError("that element is not in a frame this browser session can reach")
+
+    def _iso_context(self, frame_id: str) -> int:
+        return int(self._s().call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": _WORLD_NAME,
+                                                              "grantUniveralAccess": False})["executionContextId"])
+
+    def _iso_call(self, backend: int, frame_id: str, fn: str, args: tuple = ()):
+        """Run `fn` with `this` = the node, in the isolated world of the frame that owns it."""
+        s = self._s()
+        ctx = self._iso_context(frame_id)
+        try:
+            obj = s.call("DOM.resolveNode", {"backendNodeId": backend, "executionContextId": ctx})["object"]["objectId"]
+        except (CdpError, KeyError):
+            raise StaleRef("that element is gone: the page changed since view_page. "
+                           "Call view_page for fresh refs.") from None
+        r = s.call("Runtime.callFunctionOn", {"objectId": obj, "functionDeclaration": fn,
+                                              "arguments": [{"value": a} for a in args],
+                                              "returnByValue": True, "awaitPromise": True})
+        if r.get("exceptionDetails"):
+            raise CdpError("page script failed: " + json.dumps(r["exceptionDetails"])[:200])
+        return (r.get("result") or {}).get("value")
+
     def password_input_info(self, ref) -> dict:
-        """tag / type / disabled / readOnly / visible / host of the element behind `ref`, read live."""
+        """tag / type / disabled / readOnly / visible / maxLength of the element behind `ref` (read in an
+        isolated world), plus `host` and `frame_id` from Chrome's frame record. `host` is '' when the
+        frame has no usable address (about:blank, srcdoc, data:)."""
         backend = self.ref_info(ref)["backend"]
-        return dict(self._call_on(backend, _PASSWORD_INFO_JS) or {})
+        frame_id, frame_url = self._frame_of(backend)
+        info = dict(self._iso_call(backend, frame_id, _PASSWORD_INFO_JS) or {})
+        info.update(host=bitwarden_site_host(frame_url), frame_id=frame_id)
+        return info
 
     def is_secret(self, ref) -> bool:
         """Did fill_password fill the element behind this ref? (it stays secret whatever its type becomes)"""
@@ -694,19 +806,37 @@ class Browser:
 
     def type_secret(self, ref, text: str, expected_host: str) -> str:
         """Put `text` (a password) into the input behind `ref`, and ONLY into it: no focus, no key events,
-        no `Input.insertText` (those go to whatever has focus, which a page can move). The page-side script
-        sets the value on this element itself and proves, in the page, that it holds exactly the text and
-        that no other field changed (it clears everything again otherwise). Returns 'ok' or a short reason
-        word (gone / moved / not_password / too_long / not_kept / other_changed). Nothing here returns,
-        logs or raises with the text; CDP params are never printed by Session.call or CdpError."""
+        no `Input.insertText` (those go to whatever has focus, which a page can move). Immediately before
+        setting, the host of the element's frame is read again from Chrome's frame record and must still be
+        `expected_host`. The script that sets and verifies runs in an isolated world, sets the value on this
+        element itself and proves, in the page, that it holds exactly the text and that no other field
+        holds it (it clears everything again otherwise). Returns 'ok' or a short reason word (gone / moved /
+        not_password / too_long / not_kept / other_changed). Nothing here returns, logs or raises with the
+        text; CDP params are never printed by Session.call or CdpError."""
         backend = self.ref_info(ref)["backend"]
         self.secret_backends.add(backend)  # from now on never shown, even if the call below fails half way
-        return str(self._call_on(backend, _SET_SECRET_JS, (text, expected_host)) or "gone")
+        try:
+            frame_id, frame_url = self._frame_of(backend)
+        except CdpError:
+            return "gone"
+        if bitwarden_site_host(frame_url) != bitwarden_site_host(expected_host):
+            return "moved"
+        try:
+            res = self._iso_call(backend, frame_id, _SET_SECRET_JS, (text, expected_host)) or {}
+        except StaleRef:
+            return "gone"
+        status = str(res.get("status") or "gone") if isinstance(res, dict) else "gone"
+        if status == "ok" and res.get("otherChanged"):
+            logger.info("fill_password: %s other field(s) changed while the password was set (not refused: "
+                        "none of them holds it)", res.get("otherChanged"))
+        return status
 
     def clear_secret(self, ref) -> None:
         """Best effort: empty the element behind `ref` (after a failure that may have left a password in it)."""
         try:
-            self._call_on(self.ref_info(ref)["backend"], _CLEAR_SECRET_JS)
+            backend = self.ref_info(ref)["backend"]
+            frame_id, _ = self._frame_of(backend)
+            self._iso_call(backend, frame_id, _CLEAR_SECRET_JS)
         except CdpError:
             pass
 
@@ -740,24 +870,35 @@ class Browser:
         time.sleep(0.3)
 
     def _mask_secrets(self, mask: bool) -> None:
-        """Draw the text of every password box (and every element fill_password filled) transparent, or
-        put it back. Never raises: a page that cannot be reached just stays as it is."""
+        """Draw the text of every password box, every element fill_password filled and every field or leaf
+        element that holds one of this job's passwords transparent (mask=True), or put the page's own
+        style back (mask=False). Masking RAISES CdpError when it cannot be confirmed (the computed style of
+        every masked element is transparent); un-masking never raises."""
         try:
-            self._s().evaluate(f"({_MASK_PAGE_JS})({'true' if mask else 'false'})")
-        except CdpError:
-            pass
-        for backend in list(self.secret_backends):
-            try:
-                self._call_on(backend, _MASK_ONE_JS if mask else _UNMASK_ONE_JS)
-            except CdpError:
-                pass
+            main_id, _ = self._frames()
+            ctx = self._iso_context(main_id)
+            pws = [p for p in submission_audit._known_passwords() if len(p) >= 4]
+            r = self._s().call("Runtime.callFunctionOn", {
+                "executionContextId": ctx, "functionDeclaration": _MASK_JS,
+                "arguments": [{"value": bool(mask)}, {"value": pws}, {"value": list(_MASK_PROPS)}],
+                "returnByValue": True, "awaitPromise": True})
+            if r.get("exceptionDetails"):
+                raise CdpError("mask script failed")
+            out = (r.get("result") or {}).get("value") or {}
+        except (CdpError, KeyError, ValueError):
+            if mask:
+                raise CdpError("screenshot refused: could not hide the password fields on this page") from None
+            return
+        if mask and (not isinstance(out, dict) or out.get("bad")):
+            raise CdpError("screenshot refused: could not confirm that the password fields are hidden")
 
     def screenshot(self) -> bytes:
         self.sync(follow_new=True)
         # A screenshot shows the glyphs of a password box (bullets: their number is the password's length,
-        # and a "show password" toggle shows the password itself). Hide them for the capture only.
-        self._mask_secrets(True)
+        # and a "show password" toggle shows the password itself, in the same element or in a new one). Hide
+        # them for the capture only; if hiding cannot be confirmed there is no screenshot.
         try:
+            self._mask_secrets(True)
             data = self._s().call("Page.captureScreenshot", {"format": "jpeg", "quality": 60}).get("data") or ""
         finally:
             self._mask_secrets(False)

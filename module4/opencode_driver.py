@@ -106,9 +106,12 @@ STRIPPED_ENV = frozenset(bitwarden.SECRET_ENV_NAMES) | {
     "JOBO_REVIEW_WEBHOOK_SECRET",
 }
 SECRET_JOBO_ENV_RE = re.compile(r"^JOBO_.*(PASSWORD|SECRET|TOKEN)", re.I)
-# Non-secret Bitwarden settings the tool server needs (it does the vault work).
+# Non-secret Bitwarden settings the tool server needs (it does the vault work). Every other *_ENV
+# name in module4/bitwarden.py must be here: the tool server builds its Client from this environment,
+# so a setting left out silently falls back to the default (JOBO_BW_FOLDER once did).
+# The session file path is the exception: it is set per job (bw_session_file) and never copied from ours.
 BW_TOOL_SETTINGS = (bitwarden.BIN_ENV, bitwarden.STANDARD_ITEM_ENV, bitwarden.LOCK_FILE_ENV,
-                    bitwarden.TIMEOUT_ENV)
+                    bitwarden.TIMEOUT_ENV, bitwarden.FOLDER_ENV)
 PRIVATE_DIR = "private"
 
 
