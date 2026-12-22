@@ -236,6 +236,8 @@ class Stubs:
             return self.agent_outcome(kw["job_id"], kw["source_url"])
 
         self._set(runner.opencode_driver, "run_apply_agent", agent)
+        # The agent is a stub, so this machine's opencode install must not decide whether the stage starts.
+        self._set(runner.opencode_driver, "preflight_problem", lambda *a, **k: None)
         return self
 
     def __exit__(self, *exc):

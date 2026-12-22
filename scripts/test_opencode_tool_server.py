@@ -220,35 +220,35 @@ def test_tool_words():
 
 def test_caps_and_budget():
     print("\n[6] per-tool caps and the overall call budget")
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1", JOBO_TOOL_RESUME=str(REPO / "personal.example/resume.pdf"))
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534", JOBO_TOOL_RESUME=str(REPO / "personal.example/resume.pdf"))
     with patch.object(agent_driver, "_resolve_upload", return_value="UPLOAD_FAILED: nothing"):
         res = [call(s, "upload_file", kind="resume")[0] for _ in range(agent_driver.MAX_UPLOAD_ROUNDS + 1)]
     check(f"upload_file stops after {agent_driver.MAX_UPLOAD_ROUNDS}", res == [False] * 4 + [True], str(res))
     with patch.object(agent_driver, "_resolve_upload", return_value="UPLOAD_DONE: ALREADY_ATTACHED x"):
-        s2 = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+        s2 = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
         res = [call(s2, "upload_file", kind="resume")[0] for _ in range(10)]
     check("'already attached' answers are refunded, up to MAX_ALREADY_REFUNDS",
           res.count(True) == 10 - (agent_driver.MAX_UPLOAD_ROUNDS + agent_driver.MAX_ALREADY_REFUNDS), str(res))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_click", return_value="CLICKED: x"):
         res = [call(s, "click_button", label="Next")[0] for _ in range(agent_driver.MAX_CLICK_ROUNDS + 1)]
     check(f"click_button stops after {agent_driver.MAX_CLICK_ROUNDS}", res == [False] * 5 + [True], str(res))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_slider", return_value="SLIDER_SOLVED"):
         res = [call(s, "solve_slider")[0] for _ in range(3)]
     check("solve_slider stops after 2", res == [False, False, True], str(res))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_fields_listing", return_value="FIELDS_LISTED: 3 control(s)"):
         res = [call(s, "list_fields")[0] for _ in range(agent_driver.MAX_FIELD_LIST_ROUNDS + 1)]
     check(f"list_fields stops after {agent_driver.MAX_FIELD_LIST_ROUNDS}",
           res == [False] * agent_driver.MAX_FIELD_LIST_ROUNDS + [True], str(res))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1", JOBO_TOOL_MAX_CALLS="3")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534", JOBO_TOOL_MAX_CALLS="3")
     with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text("a page")):
         res = [call(s, "view_page")[0] for _ in range(4)]
     err, text = call(s, "finish", status="stuck", detail="out of calls")
     check("past JOBO_TOOL_MAX_CALLS everything is refused except finish",
           res == [False] * 3 + [True] and not err, str(res))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     long_text = "y" * 30000
     with patch.object(tool_server.ToolServer, "t_view_page", lambda self, a: tool_server._text(long_text)):
         err, text = call(s, "view_page")
@@ -261,7 +261,7 @@ def test_password_refusal_and_listing_helpers():
     print("\n[7] set_field refuses password fields and never leaks the standard password")
     from module4 import form_filler
 
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     boom = patch.object(agent_driver, "_resolve_field", side_effect=AssertionError("must not run"))
     with boom, patch.object(form_filler, "listed_field", return_value=("password", "Password *")):
         err, text = call(s, "set_field", number=4, value="Whatever1!")
@@ -297,7 +297,7 @@ def test_password_refusal_and_listing_helpers():
 
 def test_email_code_stub():
     print("\n[8] get_email_code at the otp_lookup seam (stub, never Gmail)")
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # JOBO_MAIL_TOOLS unset: on by default
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")  # JOBO_MAIL_TOOLS unset: on by default
     calls: list[dict] = []
 
     def fake(**kw):
@@ -318,10 +318,10 @@ def test_email_code_stub():
               "OTP_REFUSED" in text and len(calls) == 2, text)
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
         check("after a refusal no further codes are given", err and "limit" in text.lower(), text)
-    s = new_server(JOBO_MAIL_TOOLS="0", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_MAIL_TOOLS="0", JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
     check("with JOBO_MAIL_TOOLS=0 the tool does not exist", err and "Unknown tool" in text, text)
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(otp_lookup, "wait_for_code", return_value=otp_lookup.OtpResult(code=None, error="no mail")):
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
     check("no mail -> a plain 'could not be retrieved' reply", "No verification code could be retrieved" in text, text)
@@ -334,25 +334,25 @@ def state_of() -> dict:
 def test_action_counting():
     print("\n[8b] every call that could send the application is counted (the fallback re-run depends on it)")
     for label in ("Next", "Confirm", "Done", "Review", "Complete", "Submit application", "Continue"):
-        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
         with patch.object(agent_driver, "_resolve_click", return_value="CLICKED: x"):
             call(s, "click_button", label=label)
         st = state_of()
         check(f"click_button {label!r} is counted", st["actions"].get("click_button") == 1 and st["action_total"] == 1, str(st["actions"]))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_click", return_value="Submit refused, resume not verified: x"):
         call(s, "click_button", label="Submit application")
     st = state_of()
     check("a submit the resume gate refused sent nothing and is not counted", st["action_total"] == 0, str(st))
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_slider", return_value="SLIDER_SOLVED"):
         call(s, "solve_slider")
     check("solve_slider is counted", state_of()["actions"] == {"solve_slider": 1})
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_upload", return_value="UPLOAD_FAILED: none"):
         call(s, "upload_file", kind="resume")
     check("upload_file is counted", state_of()["actions"] == {"upload_file": 1})
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(agent_driver, "_resolve_fields_listing", return_value="FIELDS_LISTED: 1 control(s)"), \
             patch.object(agent_driver, "_resolve_field", return_value="FIELD_SET: a | text | a = 'b'"), \
             patch.object(form_filler, "listed_field", return_value=("text", "Notes")):
@@ -379,11 +379,11 @@ def test_action_counting():
         c.deadline = None
         return c
 
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     check("all three CDP helper clients are counted", all(getattr(c, "_jobo_counted", False)
                                                          for c in (uploader._Cdp, form_filler._Cdp, tool_server.clicker._Cdp)))
     for cls in (form_filler._Cdp, uploader._Cdp):
-        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+        s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
         cdp = fake_cdp(cls)
         cdp.call("Input.insertText", {"text": "typing"})
         cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter"})
@@ -908,7 +908,7 @@ def test_otp_handoff_rules():
         return otp_lookup.OtpResult(code=code, sender="mail.acme-ats.com", message_id=f"id{code}",
                                     received_at=(now + timedelta(minutes=minutes)).isoformat())
 
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     seen_kw: list[dict] = []
     codes = [fresh("100001", 1), fresh("100002", 2), fresh("100003", 3), fresh("100004", 4)]
 
@@ -934,7 +934,7 @@ def test_otp_handoff_rules():
     check("the next request is refused with the limit message, without asking the mailbox",
           err and "request limit reached" in text and len(seen_kw) == agent_driver.MAX_OTP_ROUNDS, text)
 
-    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:1")
+    s = new_server(JOBO_MAIL_TOOLS="1", JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")
     with patch.object(otp_lookup, "wait_for_code", return_value=fresh("200001", 1)) as stub:
         call(s, "finish", status="stuck", detail="gave up")
         err, text = call(s, "get_email_code", sender_domain="acme-ats.com")
@@ -975,7 +975,7 @@ class FakeBrowser:
 def fake_server(browser: FakeBrowser, *, resume: bool = True):
     resume_file = TMP / "resume_for_gate.pdf"
     resume_file.write_bytes(b"%PDF-1.4 stub")
-    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1", **({"JOBO_TOOL_RESUME": str(resume_file)} if resume else {}))
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534", **({"JOBO_TOOL_RESUME": str(resume_file)} if resume else {}))
     s.browser = browser
     return s
 
@@ -1014,7 +1014,7 @@ def test_workday_gate_through_server():
         s3 = fake_server(FakeBrowser(), resume=False)  # no resume file: not inside a jobo apply run
         err, text = call(s3, "click", ref="e9")
         check("outside an apply run (no resume) the Workday guard stays out of the way", not err, text[:160])
-    new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:1")  # clears JOBO_UPLOAD_RESUME_NAME again
+    new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534")  # clears JOBO_UPLOAD_RESUME_NAME again
 
 
 def test_view_page_filtering():
