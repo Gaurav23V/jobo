@@ -4,6 +4,7 @@
 # no real stage, no network, no real lock. Checks that
 #   - on macOS the script holds `caffeinate` only while it lives (normal exit,
 #     failed stage, TERM and kill -9), and Linux never calls it;
+#   - caffeinate never keeps the pipeline's lock, with flock or without;
 #   - the macOS PATH additions do not shadow the caller's tools.
 set -u
 REAL_REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,6 +55,7 @@ echo "$*" >> "$OUT/caf.args"
 pid=""
 while [ $# -gt 0 ]; do [ "$1" = "-w" ] && pid="$2"; shift; done
 echo $$ >> "$KILL_LIST"
+{ true >&9; } 2>/dev/null && echo yes > "$OUT/caf.fd9"
 echo $$ > "$OUT/caf.pid"
 while kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.1; done
 echo released >> "$OUT/released"
@@ -63,7 +65,14 @@ cat > "$TMP/bin/ps" <<'EOF'
 #!/bin/sh
 echo "/usr/bin/Xwayland -auth /run/user/1/.mutter-Xwaylandauth.TEST"
 EOF
-chmod +x "$TMP"/bin/*
+# A flock that answers FAKE_FLOCK_RC (only on PATH where a case asks for it), so
+# the flock branch and a held lock are checked on a machine without flock too.
+mkdir -p "$TMP/flockbin"
+cat > "$TMP/flockbin/flock" <<'EOF'
+#!/bin/sh
+exit "${FAKE_FLOCK_RC:-0}"
+EOF
+chmod +x "$TMP"/bin/* "$TMP"/flockbin/*
 
 fail=0
 check() {
@@ -127,16 +136,17 @@ echo "5. The lock a killed run left is reclaimed by the next one"
 reset; in_env Darwin daily_pipeline.sh > "$OUT/log" 2>&1; rc=$?
 check "$(yes_if test "$rc" -eq 0 -a "$(stage_count)" = 8)" "next run goes ahead (rc=$rc)"
 
-echo "6. A skipped (overlapping) run never calls caffeinate"
-reset
-mkdir -p "$TMP/pipeline.lock.d" && echo $$ > "$TMP/pipeline.lock.d/pid"
-if ! command -v flock >/dev/null 2>&1; then
-  in_env Darwin daily_pipeline.sh NO_WAIT=1 > "$OUT/log" 2>&1
-  check "$(yes_if test ! -e "$OUT/caf.args" -a "$(stage_count)" = 0)" "skipped: no stage, no caffeinate"
-else
-  check yes "skipped-run case needs the macOS mkdir lock (flock is present here)"
-fi
-rm -rf "$TMP/pipeline.lock.d"
+echo "6. With flock: caffeinate holds no lock descriptor; a skipped run never calls it"
+for script in daily_pipeline.sh collect_sources.sh; do
+  reset
+  in_env Darwin "$script" PATH="$TMP/flockbin:$TMP/bin:/usr/bin:/bin" > "$OUT/log" 2>&1; rc=$?
+  check "$(yes_if wait_for "$OUT/caf.pid")" "$script: caffeinate started (rc=$rc)"
+  check "$(yes_if released)" "$script: released"
+  check "$(yes_if test ! -e "$OUT/caf.fd9")" "$script: caffeinate did not inherit fd 9"
+  reset
+  in_env Darwin "$script" PATH="$TMP/flockbin:$TMP/bin:/usr/bin:/bin" FAKE_FLOCK_RC=1 NO_WAIT=1 > "$OUT/log" 2>&1
+  check "$(yes_if test ! -e "$OUT/caf.args" -a "$(stage_count)" = 0)" "$script: lock held -> no stage, no caffeinate"
+done
 
 echo "7. Linux: no caffeinate, X11 variables as before, PATH untouched"
 reset; in_env Linux daily_pipeline.sh NO_WAIT=1 > "$OUT/log" 2>&1; rc=$?

@@ -63,7 +63,7 @@ fi
 
 # macOS: stay awake while this run lives (released however it ends).
 if [ "$OS" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1; then
-  caffeinate -i -w $$ >/dev/null 2>&1 &
+  caffeinate -i -w $$ >/dev/null 2>&1 9>&- &
 fi
 
 if [ "${JOBO_JOBFOUND_ENABLED:-1}" = "0" ]; then

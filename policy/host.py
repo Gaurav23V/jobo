@@ -43,12 +43,17 @@ def find_chrome(
 ) -> str | None:
     """The Chrome/Chromium binary jobo should start, None when there is none.
 
-    `override` (JOBO_CHROME_BIN) wins when it exists. macOS keeps browsers in
-    app bundles that are not on PATH, so those are looked at before PATH.
+    `override` (JOBO_CHROME_BIN) wins when it is a file; a macOS `.app` stands
+    for the binary inside it. macOS keeps browsers in app bundles that are not
+    on PATH, so those are looked at before PATH.
     """
     override = (override or "").strip()
-    if override and Path(override).exists():
-        return override
+    if override:
+        path = Path(override)
+        if path.suffix == ".app":
+            path = path / "Contents" / "MacOS" / path.stem
+        if path.is_file():
+            return str(path)
     if is_macos(platform):
         for binary in MAC_APP_BINARIES:
             for folder in mac_app_dirs() if app_dirs is None else app_dirs:

@@ -287,7 +287,8 @@ What is different on macOS:
   offer cron, `jobo doctor` and `jobo status` do not expect a schedule, and jobo
   installs no launchd job.
 - While a run script is going, `caffeinate` keeps the Mac and its display awake;
-  it lets go when the script ends, however it ends.
+  it lets go when the script ends, however it ends. Closing the lid still
+  sleeps a MacBook.
 - jobo's browser is a **visible** Chrome window (up to four during apply with
   the default three form workers), with jobo's own profiles. Your own browser
   and its profile are not used. It is started with `--use-mock-keychain`, the

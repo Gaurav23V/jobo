@@ -128,8 +128,9 @@ fi
 # macOS: keep the machine (and the display jobo's visible browser draws on)
 # awake for as long as this script lives. `-w $$` ties it to this process, so it
 # lets go on a normal exit, a failure, Ctrl-C or a kill, with nothing to undo.
+# 9>&- : it must not inherit the flock descriptor, or it would hold the lock.
 if [ "$OS" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1; then
-  caffeinate -di -w $$ >/dev/null 2>&1 &
+  caffeinate -di -w $$ >/dev/null 2>&1 9>&- &
 fi
 
 STAGE_RC=0

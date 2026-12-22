@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,6 +80,12 @@ def lookup(base: Path) -> None:
     own = exe(base / "own-browser")
     check("JOBO_CHROME_BIN (override) wins", find(override=own) == own)
     check("a JOBO_CHROME_BIN that does not exist is ignored", find(override=str(base / "no")) == system_chrome)
+    bundle = base / "Picked" / "Google Chrome.app"
+    inner = exe(bundle / "Contents" / "MacOS" / "Google Chrome")
+    check("JOBO_CHROME_BIN naming a .app means the binary inside it", find(override=str(bundle)) == inner,
+          find(override=str(bundle)))
+    check("JOBO_CHROME_BIN naming a folder is not a browser", find(override=str(base / "Picked")) == system_chrome,
+          find(override=str(base / "Picked")))
     check("Linux never looks in app bundles", find("linux") == on_path["google-chrome"], find("linux"))
     check("Linux: the override wins too", find("linux", override=own) == own)
 
@@ -281,6 +288,13 @@ def schedule(base: Path) -> None:
                   run_status.schedule_slots(env={}, crontab_text=cron, root=REPO)[1] == "crontab")
             check(f"{name}: JOBO_RUN_HOURS still wins",
                   run_status.schedule_slots(env={"JOBO_RUN_HOURS": "8"}, crontab_text="")[1] == "JOBO_RUN_HOURS")
+
+    for name, expected in (("darwin", "was a run started"), ("linux", "cron installed")):
+        with patch.object(run_status, "missed_slots", lambda *a: [datetime(2026, 12, 22, 10, 0)]), platform(name):
+            lines = run_status.missed_run_problems(
+                [], base / "none.jsonl", datetime(2026, 12, 22, 12, 0),
+                slots=([(10, 0, None)], "JOBO_RUN_HOURS"))
+        check(f"{name}: a missed run asks the right question", lines and expected in lines[0], lines)
 
     print("7. Clearing a search box (Ctrl+A) really selects all on macOS")
     with platform("darwin"):

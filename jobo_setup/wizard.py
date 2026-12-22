@@ -395,8 +395,9 @@ class Wizard:
         self.note("uv", "OK" if which("uv") else "TODO",
                   which("uv") or ("install: brew install uv" if mac
                                   else "install: curl -LsSf https://astral.sh/uv/install.sh | sh"))
-        chrome = self.probe.chrome(env_value(self.env_path, "JOBO_CHROME_BIN")
-                                   or os.environ.get("JOBO_CHROME_BIN", ""))
+        # Environment over .env, like the doctor and a real run.
+        chrome = self.probe.chrome(os.environ.get("JOBO_CHROME_BIN", "")
+                                   or env_value(self.env_path, "JOBO_CHROME_BIN"))
         if chrome:
             self.note("chromium", "OK", chrome)
         elif mac:

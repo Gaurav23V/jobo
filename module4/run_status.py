@@ -628,10 +628,11 @@ def missed_run_problems(
     if found is None:
         return []
     starts = [r.start for r in runs] + _verdict_starts(verdicts_path)
+    ask = ("Is the machine on and was a run started?" if _on_macos()
+           else "Is the machine on and cron installed? `jobo doctor` checks cron.")
     return [
         f"missed run: nothing started for the {slot:%H:%M} slot on {slot:%a %d %b} "
-        f"(slot from {SOURCE_WORDS.get(source, source)}). Is the machine on and cron installed? "
-        "`jobo doctor` checks cron."
+        f"(slot from {SOURCE_WORDS.get(source, source)}). {ask}"
         for slot in missed_slots(starts, found, now)
     ]
 
