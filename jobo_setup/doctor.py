@@ -184,8 +184,13 @@ def settings(root: Path) -> dict[str, str]:
 
 
 def linkedin_signed_in(profile: Path) -> bool:
-    """li_at cookie present in the profile (name only; values stay encrypted)."""
-    db = profile / "Default" / "Cookies"
+    """li_at cookie present in the profile (name only; values stay encrypted).
+
+    Newer Chrome keeps the cookie database in Default/Network/, older in Default/."""
+    return any(_has_li_at(profile / "Default" / rel) for rel in ("Network/Cookies", "Cookies"))
+
+
+def _has_li_at(db: Path) -> bool:
     if not db.is_file():
         return False
     try:

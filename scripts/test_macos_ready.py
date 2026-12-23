@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 from datetime import datetime
@@ -271,6 +272,30 @@ class _Done:
     returncode = 0
 
 
+def cookies(base: Path) -> None:
+    print("7. jobo doctor: the LinkedIn cookie, wherever this Chrome keeps it")
+
+    def store(path: Path, name: str, domain: str = ".linkedin.com") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as con, con:
+            con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
+            con.execute("INSERT INTO cookies VALUES (?, ?, ?)", (domain, name, b"opaque"))
+
+    for where in ("Default/Cookies", "Default/Network/Cookies"):
+        profile = base / where.replace("/", "-")
+        store(profile / where, "li_at")
+        check(f"li_at in {where}: signed in", doctor.linkedin_signed_in(profile))
+    profile = base / "moved"
+    store(profile / "Default/Cookies", "lang")
+    store(profile / "Default/Network/Cookies", "li_at")
+    check("a stale old database does not hide the new one", doctor.linkedin_signed_in(profile))
+    profile = base / "signed-out"
+    store(profile / "Default/Network/Cookies", "lang")
+    store(profile / "Default/Cookies", "li_at", ".example.com")
+    check("no LinkedIn li_at in either: not signed in", not doctor.linkedin_signed_in(profile))
+    check("no profile at all: not signed in", not doctor.linkedin_signed_in(base / "nothing"))
+
+
 def schedule(base: Path) -> None:
     print("6. jobo status: no missed runs on a manual-only Mac")
     cron = f"0 9 * * * {REPO}/scripts/daily_pipeline.sh\n"
@@ -358,7 +383,7 @@ def runner(base: Path) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="jobo-macos-") as tmp:
         base = Path(tmp).resolve()
-        for part in (lookup, starting, enrich, checks_and_setup, schedule, runner):
+        for part in (lookup, starting, enrich, checks_and_setup, schedule, runner, cookies):
             sub = base / part.__name__
             sub.mkdir()
             part(sub)
