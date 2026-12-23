@@ -29,7 +29,9 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import Base, JobModel  # noqa: E402
 from module2 import posting_check  # noqa: E402
 from module3 import job_bundle, prompts, runner, scoring_prep  # noqa: E402
-from module3.schema import CoverLetterOutput, FitDecisionOutput  # noqa: E402
+from module3 import context_loader, letter_check, pdf  # noqa: E402
+from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput  # noqa: E402
+from policy import personal  # noqa: E402
 from module4 import preflight, prompts_tools, runner as m4runner  # noqa: E402
 from module4 import outcome_taxonomy  # noqa: E402
 from module4.guards import fact_guard  # noqa: E402
@@ -563,6 +565,19 @@ class FakePdf:
         return out_pdf
 
 
+def _valid_letter(user_text: str) -> str:
+    """A letter that passes the code checks for whatever job is in the prompt."""
+    company = re.search(r"(?m)^company_name:\s*(.*)$", user_text or "")
+    title = re.search(r"(?m)^job_title:\s*(.*)$", user_text or "")
+    country = personal.home_country() or "India"
+    return (
+        "Dear hiring team,\n\n"
+        f"I am based in {country} and work remotely. "
+        f"I am applying for the {title.group(1).strip() if title else 'Backend Engineer'} role at "
+        f"{company.group(1).strip() if company else 'ExampleCo'}. I build backend services and data pipelines."
+    )
+
+
 def jf_meta(desc: str, location: str = "USA", **extra) -> dict:
     return {
         "employment_type": "Full-time", "location": location,
@@ -702,7 +717,10 @@ def test_runner_ten_cases() -> None:
             )
         if response_model is CoverLetterOutput:
             calls.append(("cover_letter", jid))
-            return CoverLetterOutput(cover_letter="A letter.")
+            return CoverLetterOutput(cover_letter=_valid_letter(user_text))
+        if response_model is CoverLetterCheckOutput:
+            calls.append(("letter_check", jid))
+            return CoverLetterCheckOutput(supported=True, problems=[])
         raise AssertionError(response_model)
 
     posting_check.read_employer_page = fake_read
@@ -899,8 +917,288 @@ def test_verdict_helper() -> None:
     check("model score already 0-1 stays", score == 1 and "Remote - US" in reasoning)
 
 
+# ---------------------------------------------------------------------------
+# [8] Part C: honest cover letters (code checks, prompt hygiene, fact-check, retries)
+# ---------------------------------------------------------------------------
+
+GOOD_LETTER = (
+    "Dear hiring team,\n\nI am based in USA and work remotely. I am applying for the "
+    "Backend Engineer role at RetryCo. I build backend services and data pipelines."
+)
+
+
+def test_honest_letters() -> None:
+    print("\n[8] cover letters: code checks, prompt hygiene, fact-check and retries")
+    sources = (
+        "Alex Example worked at Example Corp (Jun 2023 - present) building a Python/PostgreSQL order "
+        "service and an event-driven reporting pipeline. Budget Bot cached lookups cut page loads."
+    )
+    ok = letter_check.code_problems(
+        GOOD_LETTER, company="RetryCo", title="Backend Engineer", country="USA", sources=sources
+    )
+    check("compliant letter passes the code checks", ok == [], str(ok))
+
+    cases = [
+        ("missing greeting", GOOD_LETTER.replace("Dear hiring team,\n\n", ""), "greeting"),
+        ("missing company", GOOD_LETTER.replace("RetryCo", "the company"), "company name"),
+        ("missing role title", GOOD_LETTER.replace("Backend Engineer", "engineering"), "role title"),
+        ("missing country", GOOD_LETTER.replace("based in USA and ", ""), "based"),
+        ("mentions country but not based there",
+         GOOD_LETTER.replace("I am based in USA and work remotely.", "I work remotely and saw your USA office."),
+         "based/living"),
+        ("missing remote", GOOD_LETTER.replace(" and work remotely", ""), "works remotely"),
+        ("banned 'I'll be upfront'", GOOD_LETTER + " I'll be upfront: I like your team.", "banned phrase"),
+        ("banned 'excited to apply'", GOOD_LETTER + " I am excited to apply.", "banned phrase"),
+        ("banned 'passionate about'", GOOD_LETTER + " I am passionate about payments.", "banned phrase"),
+        ("currency USD", GOOD_LETTER + " I would like a USD salary.", "pay/currency"),
+        ("currency LPA", GOOD_LETTER + " I am targeting 30 LPA.", "pay/currency"),
+        ("dollar sign", GOOD_LETTER + " Expect $150k.", "pay/currency"),
+        ("company nationality claim", GOOD_LETTER + " RetryCo is a US company.", "nationality"),
+        ("placeholder [Company]", GOOD_LETTER.replace("RetryCo", "[Company]"), "company name"),
+        ("placeholder {{role}}", GOOD_LETTER + " {{role}}", "placeholder"),
+        ("placeholder TODO", GOOD_LETTER + " TODO add a story.", "placeholder"),
+        ("automated mention", GOOD_LETTER + " This letter was generated automatically.", "automated"),
+        ("AI mention", GOOD_LETTER + " It was written by an AI.", "automated"),
+        ("frequency claim not in sources", GOOD_LETTER + " I write Python daily.", "duration/frequency"),
+        ("duration claim not in sources", GOOD_LETTER + " I spent the last year on security.", "duration/frequency"),
+    ]
+    for label, text, needle in cases:
+        probs = letter_check.code_problems(
+            text, company="RetryCo", title="Backend Engineer", country="USA", sources=sources
+        )
+        check(f"code check catches: {label}", any(needle in p for p in probs), f"{needle!r} in {probs}")
+
+    allowed = letter_check.code_problems(
+        GOOD_LETTER + " At Example Corp I worked on the order service.",
+        company="RetryCo", title="Backend Engineer", country="USA",
+        sources=sources + " daily",
+    )
+    check("a duration word the sources do state is allowed", allowed == [], str(allowed))
+
+    # India is the real candidate's country: code checks use whatever personal settings say.
+    india_letter = (
+        "Dear hiring team,\n\nI am based in Bengaluru, India and work remotely from India. "
+        "I am applying for the Backend Engineer role at RetryCo. I build Go and MongoDB services."
+    )
+    check("India letter passes with country 'India'",
+          letter_check.code_problems(india_letter, company="RetryCo", title="Backend Engineer",
+                                     country="India", sources="Go, MongoDB") == [])
+    check("India letter without India fails",
+          any("India" in p for p in letter_check.code_problems(
+              india_letter.replace("India", "home"), company="RetryCo", title="Backend Engineer",
+              country="India", sources="Go, MongoDB")))
+
+    # Prompt hygiene: the profile's "What I'm Looking For" and job search rules never reach the letter prompt.
+    old_env = os.environ.get("JOBO_PERSONAL_DIR")
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        pdir = Path(tmp.name)
+        (pdir / "candidate.json").write_text(json.dumps({"full_name": "Asha Example", "first_name": "Asha",
+                                                          "location": "Pune, Maharashtra, India"}), encoding="utf-8")
+        os.environ["JOBO_PERSONAL_DIR"] = str(pdir)
+        personal.reload()
+        profile = """# Introduction
+
+Hi, I'm Asha Example, a backend engineer in Pune, India.
+
+**What I'm Looking For**
+
+My highest priority is a US-based organisation paid in USD. For India-based organisations I want 40 LPA.
+
+**Characteristic Traits**
+
+- Detail-oriented
+
+# Job search criteria
+
+**Hard exclusions:** any India-based role below 40 LPA; no USD means no.
+
+# Experience
+
+Backend Engineer at Example Corp.
+"""
+        safe = context_loader.get_letter_intro_markdown(profile)
+        check("letter intro keeps the factual first paragraph", "Pune, India" in safe)
+        check("letter intro drops What I'm Looking For and its pay/nationality text",
+              "What I'm Looking For" not in safe and "40 LPA" not in safe and "USD" not in safe
+              and "highest priority" not in safe, safe)
+        system = prompts.cover_letter_system(
+            introduction_markdown=profile,
+            resume_latex="\\section{Experience} Example Corp \\& Co -- built Go services.",
+        )
+        check("letter prompt has no What I'm Looking For / job search criteria / pay or currency text",
+              all(x not in system for x in ("What I'm Looking For", "Job search criteria", "40 LPA", "USD", "highest priority")),
+              [x for x in ("What I'm Looking For", "Job search criteria", "40 LPA", "USD", "highest priority") if x in system])
+        check("letter prompt names the candidate's country and requires the based-in + remote statement",
+              "based in India and works remotely from India" in system and "Asha" in system)
+        for label, needle in (
+            ("prompt requires greeting", "Start with a greeting line"),
+            ("prompt requires exact company and title", "Name the company exactly"),
+            ("prompt forbids pay/currency", "No pay, salary, CTC, currency"),
+            ("prompt forbids automation mention", "no mention of AI, automation"),
+            ("prompt forbids duration claims", "No duration or frequency claims"),
+            ("prompt requires claims tied to right employer/dates", "Tie each result, tool and language to the employer and dates"),
+            ("prompt forbids employer nationality claims", "Do not guess or state the company's nationality"),
+        ):
+            check(label, needle in system, needle)
+        check("fact-check prompt names the country and demands source support",
+              "strict factual checker" in prompts.letter_check_system() and "based in India" in prompts.letter_check_system())
+        check("fact-check user prompt includes letter, sources and posting",
+              "Cover letter to check" in prompts.letter_check_user_prompt(letter="L", sources="S", job_bundle="J")
+              and "Candidate sources" in prompts.letter_check_user_prompt(letter="L", sources="S", job_bundle="J"))
+    finally:
+        if old_env is None:
+            os.environ.pop("JOBO_PERSONAL_DIR", None)
+        else:
+            os.environ["JOBO_PERSONAL_DIR"] = old_env
+        personal.reload()
+        tmp.cleanup()
+
+    # PDF header and no page number (fake pandoc captures the args and the written temp files).
+    saved_which, saved_run = pdf.shutil.which, pdf.subprocess.run
+    captured = {}
+
+    def fake_which(name):
+        return "/fake/pandoc"
+
+    def fake_run(args, **kw):
+        captured["args"] = list(args)
+        md = Path(args[1]).read_text(encoding="utf-8")
+        hdr = Path(args[args.index("--include-in-header") + 1]).read_text(encoding="utf-8")
+        captured["md"], captured["hdr"] = md, hdr
+        Path(args[args.index("-o") + 1]).write_bytes(b"%PDF-fake")
+        return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    out_pdf = Path(tempfile.mkdtemp()) / "cover.pdf"
+    try:
+        pdf.shutil.which, pdf.subprocess.run = fake_which, fake_run
+        pdf.cover_to_pdf("Dear hiring team,\n\nBody.", out_pdf)
+    finally:
+        pdf.shutil.which, pdf.subprocess.run = saved_which, saved_run
+    check("PDF document starts with the candidate's name from personal settings",
+          captured.get("md", "").startswith("**Alex Example**"), captured.get("md", "")[:80])
+    check("PDF contact line comes from personal settings",
+          "alex.example@example.com" in captured.get("md", "") and "Springfield, USA" in captured.get("md", ""))
+    check("PDF turns page numbering off", "\\pagenumbering{gobble}" in captured.get("hdr", ""), captured.get("hdr"))
+    check("PDF passes the header include to pandoc",
+          "--include-in-header" in captured.get("args", []))
+    check("PDF keeps the letter text after the header", "Dear hiring team" in captured.get("md", ""))
+    import shutil as _shutil
+    _shutil.rmtree(out_pdf.parent, ignore_errors=True)
+
+    # Runner: code failures retry with the problems named; a fact-check failure retries too;
+    # three failures produce no PDF and leave the job queued.
+    session, db_path = temp_db()
+    art = tempfile.TemporaryDirectory()
+    saved = (posting_check.read_employer_page, preflight.check_job_open, runner.pdf,
+             runner.llm.generate_structured)
+    saved_env = {k: os.environ.get(k) for k in (
+        "JOBO_BASE_RESUME_TEX", "JOBO_DEFAULT_RESUME_PDF", "JOBO_ARTIFACTS_DIR",
+        "JOBO_TRIAGE_WORKERS", "JOBO_LLM_BACKEND",
+        "JOBO_PERSONAL_DIR")}
+    calls: list[tuple] = []
+    letter_attempts: dict[int, int] = {}
+    check_attempts: dict[int, int] = {}
+    check_prompts: dict[int, list[str]] = {}
+    retry_prompts: dict[int, list[str]] = {}
+    code_valid_other = (
+        "Dear hiring team,\n\nI am based in USA and work remotely. I am applying for the "
+        "Backend Engineer role at RetryCo. I built backend systems."
+    )
+
+    def fake_llm_letters(*, system_instruction, user_text, response_model, model=None):
+        m = re.search(r"job_id:\s*(\d+)", user_text or "")
+        jid = int(m.group(1)) if m else -1
+        calls.append((response_model.__name__, jid, system_instruction, user_text))
+        if response_model is FitDecisionOutput:
+            return FitDecisionOutput(fit_score=4, reasoning="ok", highlighted_project_names=[])
+        if response_model is CoverLetterOutput:
+            n = letter_attempts.get(jid, 0) + 1
+            letter_attempts[jid] = n
+            if n > 1:
+                retry_prompts.setdefault(jid, []).append(user_text or "")
+            if jid == 301 and n == 1:
+                return CoverLetterOutput(
+                    cover_letter="I am excited to apply for this role. I write Python daily."
+                )
+            if jid == 302 and n == 1:
+                return CoverLetterOutput(
+                    cover_letter=GOOD_LETTER + " At OnePercent Club I led the payments platform rebuild."
+                )
+            if jid == 303:
+                return CoverLetterOutput(cover_letter=code_valid_other)
+            return CoverLetterOutput(cover_letter=GOOD_LETTER)
+        if response_model is CoverLetterCheckOutput:
+            n = check_attempts.get(jid, 0) + 1
+            check_attempts[jid] = n
+            check_prompts.setdefault(jid, []).append(user_text or "")
+            if jid == 303 or (jid == 302 and n == 1):
+                return CoverLetterCheckOutput(
+                    supported=False,
+                    problems=["the sources do not mention leading a payments platform rebuild"],
+                )
+            return CoverLetterCheckOutput(supported=True, problems=[])
+        raise AssertionError(response_model)
+
+    posting_check.read_employer_page = lambda url, **kw: (_ for _ in ()).throw(AssertionError("not called"))
+    preflight.check_job_open = lambda url, **kw: preflight.PreflightResult(closed=False, reason="open", checked=True)
+    runner.pdf = FakePdf
+    runner.llm.generate_structured = fake_llm_letters
+    os.environ.update(
+        JOBO_BASE_RESUME_TEX=str(REPO / "personal.example" / "resume.tex"),
+        JOBO_DEFAULT_RESUME_PDF=str(REPO / "personal.example" / "resume.pdf"),
+        JOBO_ARTIFACTS_DIR=art.name, JOBO_TRIAGE_WORKERS="2",
+    )
+    os.environ.pop("JOBO_LLM_BACKEND", None)
+    os.environ["JOBO_PERSONAL_DIR"] = str(REPO / "personal.example")
+    personal.reload()
+    try:
+        for jid in (301, 302, 303):
+            add_job(session, jid, "RetryCo", "Backend Engineer", f"https://www.linkedin.com/jobs/view/{jid}/",
+                    source="linkedin", meta={"description_full": "Backend Engineer. Remote role. Build services. " + "x" * 200})
+        result = runner.run_module3(session)
+        rows = {j.id: j for j in session.query(JobModel).all()}
+        check("code-failing letter was retried and the second letter was saved",
+              rows[301].module3_cover_pdf_path and Path(rows[301].module3_cover_pdf_path).is_file()
+              and letter_attempts.get(301) == 2 and check_attempts.get(301) == 1,
+              repr((rows[301].module3_cover_pdf_path, letter_attempts, check_attempts)))
+        check("retry prompt for the code failure names the problem",
+              any("greeting" in x or "excited" in x or "banned phrase" in x for x in retry_prompts.get(301, [])),
+              str(retry_prompts.get(301, []))[:200])
+        check("fact-check failure retried with the problem named and the corrected letter saved",
+              rows[302].module3_cover_pdf_path and Path(rows[302].module3_cover_pdf_path).is_file()
+              and letter_attempts.get(302) == 2 and check_attempts.get(302) == 2
+              and "payments platform rebuild" in " ".join(retry_prompts.get(302, [])),
+              repr((rows[302].module3_cover_pdf_path, letter_attempts, check_attempts, retry_prompts.get(302, []))))
+        check("fact-check prompt carries the letter, the candidate sources and the job posting",
+              all(("Cover letter to check" in x and "Candidate sources" in x and "Job posting" in x)
+                  for x in check_prompts.get(302, [])),
+              str(check_prompts.get(302, []))[:100])
+        check("fact-check system prompt is the strict checker",
+              any("strict factual checker" in c[2] for c in calls if c[0] == "CoverLetterCheckOutput"))
+        check("three failed attempts produce no PDF, keep the job queued and count a failure",
+              not rows[303].module3_cover_pdf_path and rows[303].should_apply is True
+              and letter_attempts.get(303) == 3 and result.failed == 1
+              and any("cover letter failed checks after 3 attempt(s)" in e for e in result.errors),
+              repr((rows[303].module3_cover_pdf_path, letter_attempts.get(303), result.failed, result.errors[:2])))
+        check("only the two passed letters count as phase 2 work",
+              result.phase2_run == 2, str((result.phase2_run, result.phase2_closed)))
+    finally:
+        posting_check.read_employer_page, preflight.check_job_open, runner.pdf, \
+            runner.llm.generate_structured = saved
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        personal.reload()
+        session.close()
+        os.unlink(db_path)
+        art.cleanup()
+
+
 def main() -> int:
-    print("India-fit location rules, closed postings and employer page regressions")
+    print("India-fit location rules, closed postings, employer page and cover letter regressions")
     test_location_rules()
     test_employer_pages()
     test_ats_apis()
@@ -908,6 +1206,7 @@ def main() -> int:
     test_eligibility_guards()
     test_runner_ten_cases()
     test_verdict_helper()
+    test_honest_letters()
     total = PASS + FAIL
     print(f"\n{PASS}/{total} passed, {FAIL} failed")
     return 1 if FAIL else 0

@@ -25,6 +25,7 @@ from module3 import (
     context_loader,
     exclusions,
     job_bundle,
+    letter_check,
     llm,
     manifest,
     pdf,
@@ -36,7 +37,7 @@ from module3 import (
 from policy import location_rules, personal
 from module3.claude_auth import AUTH_EXIT, FIX_HINT, ClaudeAuthError
 from module3.llm import ModelsOutOfUsage
-from module3.schema import CoverLetterOutput, FitDecisionOutput
+from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput
 from module4 import persist as apply_persist
 from module4 import preflight
 
@@ -48,6 +49,11 @@ AUTH_FAILURE_LIMIT = 3
 
 # `jobo triage` exit status when both models are out of usage and the stage stopped early.
 MODELS_OUT_EXIT = 6
+
+# First try plus up to two retries, each naming the problems the code checks or the
+# model fact-check found. A letter that still fails is not written (no PDF, no
+# application); the job stays queued for the next run, as any failed letter does.
+MAX_LETTER_ATTEMPTS = 3
 
 
 @dataclass
@@ -222,7 +228,10 @@ def run_module3(
     if not tex_path.is_file():
         raise RuntimeError(f"resume source not found: {tex_path} (cover letters are written from it)")
     resume_latex = tex_path.read_text(encoding="utf-8", errors="replace")
-    intro_md = context_loader.get_introduction_markdown(profile_md)
+    # The letter prompt gets the introduction with job-search preferences removed
+    # ("What I'm Looking For", pay/currency/visa/country priority); the fit prompt
+    # still gets the full profile.
+    intro_md = context_loader.get_letter_intro_markdown(profile_md)
 
     # Everything identical across jobs goes in the system prompt, which the
     # backend caches; only the job-specific text goes in the user message.
@@ -233,6 +242,7 @@ def run_module3(
     cover_system = prompts.cover_letter_system(
         introduction_markdown=intro_md, resume_latex=resume_latex
     )
+    check_system = prompts.letter_check_system()
 
     last_auth_error = ""
 
@@ -491,6 +501,20 @@ def run_module3(
             [str(x) for x in project_list],
         )
 
+        letter_sources = letter_check.source_text(
+            resume_latex=resume_latex,
+            intro_markdown=intro_md,
+            project_excerpts=project_excerpts,
+        )
+        company = fresh.company_name or ""
+        title = fresh.job_title or ""
+        country = personal.home_country()
+
+        def letter_problems(text: str) -> list[str]:
+            return letter_check.code_problems(
+                text, company=company, title=title, country=country, sources=letter_sources
+            )
+
         try:
             letter, letter_model = llm.structured_call(
                 system_instruction=cover_system,
@@ -500,6 +524,47 @@ def run_module3(
                 ),
                 response_model=CoverLetterOutput,
             )
+            attempts = 1
+            problems = letter_problems(letter.cover_letter or "")
+            # Code checks catch what a regex can prove; one model fact-check pass
+            # compares every claim with the sources. Every attempt must pass both.
+            while True:
+                if not problems:
+                    verdict, _check_model = llm.structured_call(
+                        system_instruction=check_system,
+                        user_text=prompts.letter_check_user_prompt(
+                            letter=letter.cover_letter or "",
+                            sources=letter_sources,
+                            job_bundle=bundle,
+                        ),
+                        response_model=CoverLetterCheckOutput,
+                    )
+                    if verdict.supported and not verdict.problems:
+                        break
+                    problems = list(verdict.problems) or [
+                        "the fact-check found an unsupported claim"
+                    ]
+                if attempts >= MAX_LETTER_ATTEMPTS:
+                    raise RuntimeError(
+                        f"cover letter failed checks after {attempts} attempt(s): "
+                        + "; ".join(str(p) for p in problems[:6])
+                    )
+                logger.info(
+                    "job_id=%s: cover letter attempt %s failed checks (%s); retrying.",
+                    jid, attempts, "; ".join(str(p) for p in problems[:4]),
+                )
+                letter, letter_model = llm.structured_call(
+                    system_instruction=cover_system,
+                    user_text=prompts.letter_retry_user_prompt(
+                        job_bundle=bundle,
+                        project_excerpts=project_excerpts,
+                        previous_letter=letter.cover_letter or "",
+                        problems=problems,
+                    ),
+                    response_model=CoverLetterOutput,
+                )
+                attempts += 1
+                problems = letter_problems(letter.cover_letter or "")
         except ModelsOutOfUsage as e:
             # Stop the stage: this job keeps its fit score and gets its cover letter next run.
             result.models_out = e.reason

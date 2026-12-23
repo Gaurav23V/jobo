@@ -101,7 +101,10 @@ def check_job_open(url: str, *, timeout: float = FETCH_TIMEOUT_SEC, get=None) ->
     if not _is_linkedin_job_url(url):
         from module2 import posting_check
 
-        chk = posting_check.check_posting(url, get=get)
+        try:
+            chk = posting_check.check_posting(url, get=get)
+        except Exception as e:  # an unreadable or malformed URL is never "closed"
+            return PreflightResult(closed=False, reason=f"check failed: {e}", checked=False)
         return PreflightResult(
             closed=bool(chk.closed),
             reason=chk.evidence or chk.reason or "no closed marker found",

@@ -30,6 +30,55 @@ def get_introduction_markdown(markdown: str) -> str:
     return body.strip()
 
 
+# Inside the introduction, these blocks are job-search preferences (pay,
+# currency, visa, country priority) that must never reach the cover letter
+# prompt: a letter may say where the candidate is based, never what they want
+# to be paid or which country's company they prefer.
+_PREF_HEADING_RE = re.compile(
+    r"(?i)^(?:\*\*)?\s*(?:what\s+i(?:'|’)?m\s+looking\s+for|what\s+i\s+want(?:\s+next)?|"
+    r"job\s+search(?:\s+criteria)?|preferences?|compensation|pay|salary)\b"
+)
+_PREF_HEADING_LINE_RE = re.compile(r"^\s*(?:\*\*[^*\n]+\*\*|#{2,6}\s+.+?)\s*$")
+_PREF_WORDS_RE = re.compile(
+    r"(?i)\b(?:lpa|lakh|crore|₹|\bUSD\b|dollars?|currency|salary|\bpay\b|\bpaid\b|"
+    r"\bCTC\b|visa|sponsorship|relocat\w*|highest\s+priority|"
+    r"US-based\s+organi[sz]ation|foreign\s+organi[sz]ation|India-based\s+organi[sz]ation)\b"
+)
+
+
+def _strip_job_search_preferences(body: str) -> str:
+    """Drop pay/currency/visa/country-priority preferences from intro text."""
+    kept: list[str] = []
+    skipping = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if _PREF_HEADING_LINE_RE.match(stripped):
+            skipping = bool(_PREF_HEADING_RE.match(stripped))
+            if skipping:
+                continue
+        if skipping:
+            continue
+        kept.append(line)
+    text = "\n".join(kept)
+    paragraphs = re.split(r"\n\s*\n", text)
+    safe = [p for p in paragraphs if not _PREF_WORDS_RE.search(p)]
+    return "\n\n".join(p for p in safe if p.strip()).strip()
+
+
+def get_letter_intro_markdown(markdown: str) -> str:
+    """The introduction for the cover letter prompt with job-search preferences removed.
+
+    ``markdown`` may be the whole profile (then ``# Introduction`` is read) or
+    the introduction body itself. "What I'm Looking For" (and any paragraph
+    naming pay, currency, visa, relocation or country priority) is dropped so
+    none of it can reach the letter.
+    """
+    body = get_introduction_markdown(markdown)
+    if not body:
+        body = str(markdown or "").strip()
+    return _strip_job_search_preferences(body)
+
+
 def parse_project_sections(markdown: str) -> dict[str, str]:
     """Map ## heading text -> body until next ## or EOF.
 

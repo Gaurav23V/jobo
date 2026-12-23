@@ -44,3 +44,21 @@ class CoverLetterOutput(BaseModel):
     cover_letter: str = Field(
         description="Concise personalized cover letter (plain text or markdown).",
     )
+
+
+class CoverLetterCheckOutput(BaseModel):
+    """The model's fact-check of one cover letter against the supplied sources."""
+
+    supported: bool = Field(
+        description=(
+            "True only when every factual claim in the letter is supported by the "
+            "candidate sources and job posting and no banned content is present."
+        ),
+    )
+    problems: list[str] = Field(
+        default_factory=list,
+        description=(
+            "One short sentence per problem, quoting the exact claim and saying what "
+            "the sources state (or that they do not state it). Empty when supported."
+        ),
+    )

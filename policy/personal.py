@@ -106,6 +106,18 @@ def email() -> str:
     return str(get("email", "")).strip()
 
 
+def home_country() -> str:
+    """The country part of the candidate's location ("..., India"), for letters.
+
+    Empty when the location is missing; callers then say "their home country"
+    rather than invent a name.
+    """
+    location = str(get("location", "")).strip()
+    if not location:
+        return ""
+    return location.rsplit(",", 1)[-1].strip() if "," in location else location
+
+
 def upload_slug() -> str:
     """File-name stem for uploads, e.g. Alex_Example (letters/digits/_ only)."""
     explicit = str(get("upload_slug", "")).strip()
