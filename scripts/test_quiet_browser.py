@@ -165,6 +165,15 @@ def guard_logic() -> None:
         check(f"apply: a user's own switch ({what}) is left alone even while armed",
               desk.front == APPLY_PID and not desk.log, desk.log)
 
+    for what in ("click", "cmd"):
+        desk, guard, step = guard_for("apply")
+        guard.launching(30)
+        setattr(desk, what, True)
+        step()
+        step(APPLY_PID)
+        check(f"launch: a {what} just before the browser appears does not let it keep the focus",
+              desk.front == USER, desk.log)
+
     desk, guard, step = guard_for("apply")
     step(APPLY_PID)
     guard.arm(3)
@@ -467,6 +476,10 @@ PAGES = {
     "/e": posting("Epsilon"),
     "/late": posting("Late"),
     "/popup": posting("Popup"),
+    **{f"/kept{n}": posting(f"Kept{n}", "<script>const k = sessionStorage.getItem('job') || window.name;"
+                            "if (k) document.querySelector('h1').textContent = k;"
+                            "sessionStorage.setItem('job', 'Title-Kept' + %d);"
+                            "window.name = 'Title-Kept' + %d</script>" % (n, n)) for n in (1, 2)},
     "/link": "<html><body><a href='/e' target='_blank' style='display:block;padding:20px'>Open</a></body></html>",
     "/empty": "<html><body></body></html>",
 }
@@ -620,6 +633,12 @@ def one_tab(base: Path) -> None:
             check("an address that would not reload the page still reads a fresh one",
                   row.job_title == "Title-Gamma", stored(row)[:200])
 
+        with database(base, [root + "/kept1", root + "/kept2"]) as session, enriching() as seen:
+            m2runner.run_enrich(session)
+            row = session.get(JobModel, 2)
+            check("what a page stored in the tab does not reach the next job",
+                  row.job_title == "Title-Kept2" and len(seen["tabs"]) == 1, stored(row)[:200])
+
         def crash(job, seen):
             if job.id == 1:
                 with contextlib.suppress(Exception):
@@ -667,17 +686,23 @@ def one_tab(base: Path) -> None:
         def second_tab(context):
             context.new_page().goto(root + "/e")
 
-        with database(base, [root + "/c"]) as session, enriching(on_context=second_tab) as seen, \
+        real_background = linkedin_fetch._background_page
+        opened: list = []
+
+        def background(context):
+            page = real_background(context)
+            opened.append(page is not None and page.context is context)
+            return page
+
+        with database(base, [root + "/c"]) as session, enriching(on_context=second_tab), \
                 patch.object(quiet_browser, "enabled", lambda *a: True), \
                 patch.object(quiet_browser, "watch", lambda *a, **k: quiet_browser.OFF), \
-                patch.object(quiet_browser, "launch_args", lambda kind: []):
-            with patch.object(linkedin_fetch, "_background_page",
-                              wraps=linkedin_fetch._background_page) as background:
-                m2runner.run_enrich(session)
+                patch.object(quiet_browser, "launch_args", lambda kind: []), \
+                patch.object(linkedin_fetch, "_background_page", background):
+            m2runner.run_enrich(session)
             row = session.get(JobModel, 1)
             check("a window is already open: the job is read in a background tab of it",
-                  background.call_count == 1 and row.job_title == "Title-Gamma"
-                  and seen["tabs"][0] is not seen["context"], stored(row)[:200])
+                  opened == [True] and row.job_title == "Title-Gamma", (opened, stored(row)[:200]))
 
 
 class StuckPage:
@@ -691,6 +716,9 @@ class StuckPage:
     def goto(self, url, **kw):
         if self.raises:
             raise RuntimeError("navigation interrupted")
+
+    def wait_for_function(self, js, **kw):
+        pass
 
     def wait_for_timeout(self, ms):
         pass
@@ -768,21 +796,34 @@ def apply_side(base: Path) -> None:
             while time.monotonic() < end and not any(p["url"].endswith("/e") for p in browser.pages()):
                 time.sleep(0.2)
             asked.clear()
+            armed.clear()
             browser.sync(follow_new=True)
             check("the new tab is followed and can be read", "Title-Epsilon" in browser.snapshot().text)
-            first = browser.pages()[0]["id"]
-            check("activation only for a tab that is not already the first one",
-                  any("/json/activate/" in p for p in asked) == (browser.target_id != first), (asked, first))
+            check("a followed tab that is not drawing is activated, with the guard armed first",
+                  armed[-1:] == ["apply"] and any("/json/activate/" in p for p in asked), (armed, asked))
             asked.clear()
             armed.clear()
-            browser.target_id, other = "gone", [p["id"] for p in browser.pages()][1]
+            other = [p["id"] for p in browser.pages()][1]
             browser._activate(other, first=False)
-            check("a tab that must be activated arms the guard first",
+            check("a tab that is not first is activated even if it draws",
                   armed == ["apply"] and f"/json/activate/{other}" in asked, (armed, asked))
             asked.clear()
             armed.clear()
-            browser._activate(other, first=True)
+            with patch.object(browser, "_draws", lambda: True):
+                browser._activate(other, first=True)
             check("the tab the browser itself switched to is not activated", not asked and not armed, (asked, armed))
+            with patch.object(browser, "_draws", lambda: False):
+                browser._activate(other, first=True)
+            check("a first tab that is not drawing is still activated",
+                  armed == ["apply"] and f"/json/activate/{other}" in asked, (armed, asked))
+            browser.sync(follow_new=False)
+            quiet_browser.open_tab(cdp, root + "/c#hidden")
+            end = time.monotonic() + 30
+            while time.monotonic() < end and not any(p["url"].endswith("#hidden") for p in browser.pages()):
+                time.sleep(0.2)
+            browser.sync(follow_new=True)
+            check("a followed background tab ends up drawing", visible(browser) == "visible",
+                  (visible(browser), browser.current_page()["url"]))
 
             # A visible Chrome sometimes never answers the release of a click that opens a tab.
             browser.navigate(root + "/link")

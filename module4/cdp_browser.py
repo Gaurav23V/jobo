@@ -544,17 +544,23 @@ class Browser:
         """Make the followed tab the browser's active one.
 
         Activating also brings the window to the front. On macOS a tab that is
-        already first in the list (the one the browser opened or switched to, and
-        the one the click and upload helpers take) is left alone.
+        already first in the list (the one the click and upload helpers take) and
+        already draws (the one the browser opened or switched to) is left alone.
         """
         if quiet_browser.enabled():
-            if first:
+            if first and self._draws():
                 return
             quiet_browser.watch(quiet_browser.APPLY, self.cdp_url).arm()
         try:
             self._http(f"/json/activate/{target_id}")
         except CdpError:
             pass
+
+    def _draws(self) -> bool:
+        try:
+            return self.session is not None and self.session.evaluate("document.visibilityState", timeout=3) == "visible"
+        except CdpError:
+            return False
 
     def current_page(self) -> dict:
         for p in self.pages():
@@ -713,6 +719,7 @@ class Browser:
             # A real click would open the OS file chooser, which nobody can answer.
             raise CdpError("that is a file input: a click only opens the computer's file chooser. "
                            "Use upload_file to attach the resume or cover letter.")
+        tabs = {p["id"] for p in self.pages()}  # before aiming: the page may move meanwhile
         point = self._center(info["backend"])
         if point is None:
             self._call_on(info["backend"], "function() { this.click(); }")
@@ -726,7 +733,6 @@ class Browser:
                            "dialog first, or use click_button with the control's label, which "
                            "scrolls and clears overlays.")
         self._mouse("mouseMoved", x, y)
-        tabs = {p["id"] for p in self.pages()}
         self._mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1)
         try:
             self._mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)

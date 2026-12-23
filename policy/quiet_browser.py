@@ -261,8 +261,11 @@ class Guard:
         kind = self._kind_of(front)
         if front != self._last:
             self._taken = now
-            self._chosen = self.desk.clicked() or (
-                self._command_at is not None and now - self._command_at < USER_INPUT_SEC)
+            # Nobody can have picked a browser that is still starting: a click or
+            # Command press just then was meant for something else.
+            starting = kind == self.kind and now < self._launch_until
+            self._chosen = not starting and (self.desk.clicked() or (
+                self._command_at is not None and now - self._command_at < USER_INPUT_SEC))
         # The focus moved a moment ago and the user did not move it.
         taken = not self._chosen and self._taken is not None and now - self._taken <= PENDING_SEC
         armed = self.hidden_app or now < self._armed_until

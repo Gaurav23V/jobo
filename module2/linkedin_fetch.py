@@ -328,8 +328,13 @@ def _background_page(context: BrowserContext) -> Optional[Page]:
     """A new tab that does not bring an already open browser window forward."""
     try:
         cdp = context.new_cdp_session(context.pages[0])
+        # Without its context id the tab would open outside this (not the default) context.
+        own = cdp.send("Target.getTargetInfo")["targetInfo"].get("browserContextId")
+        target = {"url": "about:blank", "background": True}
+        if own:
+            target["browserContextId"] = own
         with context.expect_page(timeout=10_000) as opened:
-            cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+            cdp.send("Target.createTarget", target)
         page = opened.value
         cdp.detach()
         return page
@@ -372,6 +377,16 @@ class JobTab:
 
     @staticmethod
     def _emptied(page: Page) -> bool:
+        # A tab keeps these across pages; a new one (as each job had) starts without.
+        # wait_for_function, not evaluate: it gives up on a hung or crashed tab.
+        try:
+            if not page.is_closed():
+                page.wait_for_function(
+                    "() => { window.name = ''; sessionStorage.clear(); return true; }",
+                    timeout=3_000, polling=50,
+                )
+        except Exception as e:  # about:blank below decides whether the tab still works
+            logger.debug("Could not clear the tab's storage: %s", e)
         for _ in range(3):
             try:
                 if page.is_closed():

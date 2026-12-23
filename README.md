@@ -302,7 +302,9 @@ What is different on macOS:
   To), starting it still flips the screen there once: macOS does that for every
   launch of a pinned app. jobo switches straight back. The LinkedIn browser stays
   running between runs, so it is launched rarely; enrich launches once per run
-  and each form worker once per apply run.
+  and each form worker once per apply run. While a browser is starting (a few
+  seconds) jobo may also send you back from an app you opened with the keyboard;
+  switch again, or click it.
 
 ## Setup
 
