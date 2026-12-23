@@ -430,6 +430,11 @@ def test_ats_apis() -> None:
 
 
 def test_bundle_and_prompts() -> None:
+    fields = list(FitDecisionOutput.model_json_schema()["properties"])
+    check("the model reasons before it scores, so the saved score follows the reasoning",
+          fields.index("reasoning") < fields.index("fit_score"))
+    check("the prompt lists the reasoning before the score",
+          prompts.FIT_SYSTEM.index("- **reasoning** (string)") < prompts.FIT_SYSTEM.index("- **fit_score** (integer"))
     print("\n[4] job_bundle keeps employer page apart; prompts carry the location rules")
     meta = {
         "location": "Global Remote",
