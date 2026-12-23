@@ -236,7 +236,7 @@ def test_module1_path() -> None:
         ]),
     ]
     real_fetch = m1_runner.fetch_emails
-    m1_runner.fetch_emails = lambda hours: emails
+    m1_runner.fetch_emails = lambda hours, mark_read=True: emails
     try:
         res = m1_runner.run(s, hours=24)
         check("collector counts new/duplicates", (res.jobs_extracted, res.new_jobs, res.duplicate_jobs) == (3, 2, 1),

@@ -85,7 +85,7 @@ SUITES = (
     'test_agent_breaker', 'test_triage_fallback', 'test_apply_model_switch',
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',
-    'test_jobfound_stages', 'test_run_report', 'test_hcaptcha_walls', 'test_identity_walls', 'test_address_park',
+    'test_jobfound_stages', 'test_collector_mailbox', 'test_run_report', 'test_hcaptcha_walls', 'test_identity_walls', 'test_address_park',
     'test_emailed_mail_lookup', 'test_reset_link_hosts', 'test_legacy_passwords',
     'test_workday_source_prompt', 'test_workday_step_budget',
     'test_external_resume_gate',

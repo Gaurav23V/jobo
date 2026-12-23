@@ -25,6 +25,10 @@ TOKEN_FILE = "credentials/token.json"  # Generated after OAuth flow
 # Gmail API scopes needed
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 
+# The only mail jobo collects: the query asks for this sender, and mail from
+# anyone else is never marked as read. The parser imports it from here.
+LINKEDIN_JOB_ALERT_SENDER = "jobalerts-noreply@linkedin.com"
+
 
 @dataclass
 class RawEmail:
@@ -103,8 +107,13 @@ def _load_credentials():
 
 
 def _build_query(hours: int) -> str:
-    """Build Gmail search query for emails newer than specified hours."""
-    return f"newer_than:{hours}h"
+    """Build Gmail search query for job alerts newer than specified hours."""
+    return f"from:{LINKEDIN_JOB_ALERT_SENDER} newer_than:{hours}h"
+
+
+def _is_job_alert(sender: str) -> bool:
+    """True only when the From *address* is the alert sender, whatever the display name says."""
+    return email.utils.parseaddr(sender)[1].lower() == LINKEDIN_JOB_ALERT_SENDER
 
 
 def _parse_date_to_iso(date_str: str) -> str:
@@ -208,12 +217,13 @@ def _fetch_message_with_retry(service, message_id: str, max_retries: int = 5) ->
     raise Exception(f"Failed to fetch message {message_id} after {max_retries} retries")
 
 
-def fetch_emails(hours: int = 24) -> list[RawEmail]:
+def fetch_emails(hours: int = 24, mark_read: bool = True) -> list[RawEmail]:
     """
     Fetch raw job-alert emails from Gmail for the specified time range.
 
     Args:
         hours: Number of hours to look back for emails
+        mark_read: Mark each returned alert as read; False leaves the mailbox untouched
 
     Returns:
         List of RawEmail objects containing email data
@@ -283,6 +293,11 @@ def fetch_emails(hours: int = 24) -> list[RawEmail]:
             }
 
             sender = headers.get("from", "")
+            # Gmail's `from:` search is looser than an exact address match.
+            if not _is_job_alert(sender):
+                logger.info(f"Leaving message {message_id} alone: not a job alert")
+                continue
+
             subject = headers.get("subject", "")
             date_str = headers.get("date", "")
             date_iso = _parse_date_to_iso(date_str) if date_str else ""
@@ -305,16 +320,17 @@ def fetch_emails(hours: int = 24) -> list[RawEmail]:
             links = _extract_links_from_html(body_html or "")
 
             # Mark the alert email as read (best-effort; never fail the run)
-            try:
-                service.users().messages().modify(
-                    userId="me",
-                    id=message_id,
-                    body={"removeLabelIds": ["UNREAD"]},
-                ).execute()
-            except Exception as mark_err:
-                logger.warning(
-                    f"Could not mark message {message_id} as read: {mark_err}"
-                )
+            if mark_read:
+                try:
+                    service.users().messages().modify(
+                        userId="me",
+                        id=message_id,
+                        body={"removeLabelIds": ["UNREAD"]},
+                    ).execute()
+                except Exception as mark_err:
+                    logger.warning(
+                        f"Could not mark message {message_id} as read: {mark_err}"
+                    )
 
             # Create RawEmail
             raw_email = RawEmail(

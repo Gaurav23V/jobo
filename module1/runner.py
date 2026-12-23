@@ -35,14 +35,14 @@ def run(session: Session, hours: int = 24, dry_run: bool = False) -> CollectorRe
     Args:
         session: SQLAlchemy session for database operations (provided by main.py)
         hours: Number of hours to look back for emails
-        dry_run: If True, parse without writing to DB
+        dry_run: If True, write nothing to the DB and leave the mailbox untouched
     """
     result = CollectorResult()
 
     logger.info(f"Starting collection for past {hours} hours")
 
     try:
-        emails = fetch_emails(hours)
+        emails = fetch_emails(hours, mark_read=not dry_run)
         result.emails_processed = len(emails)
         logger.info(f"Fetched {len(emails)} emails")
     except Exception as e:
