@@ -102,7 +102,7 @@ employment type. When a value is unclear, the job goes through to triage.
 | --- | --- | --- |
 | `internship` | job type is Internship, the Internship category is set, or the title matches the whole-word intern regex (`module3/exclusions.py`) | `INTERNSHIP_JOB_TYPES`, `INTERNSHIP_CATEGORIES` |
 | `qa_testing` | the Quality Assurance category is set, or the title is a QA/testing title | `QA_CATEGORIES`, `QA_TITLE_RE` |
-| `non_tech` | categories are known and none of them is tech. If the only categories are neutral ("Entry Level"), the title decides. | `TECH_CATEGORIES`, `NEUTRAL_CATEGORIES`, `TECH_TITLE_RE` |
+| `non_tech` | no category is tech, and either one is known non-tech or the title is not a tech title (see "Categories" below) | `TECH_CATEGORIES`, `NON_TECH_CATEGORIES`, `NEUTRAL_CATEGORIES`, `TECH_TITLE_RE` |
 | `too_senior` | the minimum years in the experience tag is at least 5 ("5++ years" counts) | `MAX_MIN_YEARS` |
 | `low_pay` | the salary is in LPA and its guaranteed (lower) end is below 24 ("20-25 LPA" is dropped, "24-30 LPA" and "24 LPA" are kept) | `MIN_BASE_LPA` |
 
@@ -112,6 +112,23 @@ triage's pay rule. `THIN_DESCRIPTION_CHARS` (300) is the description length
 below which jobfound fetches the job's own page for a fuller description.
 
 The intern exclusion in `module3/exclusions.py` stays in triage as a backstop.
+
+### Categories
+
+The `non_tech` rule goes through a job's categories in this order:
+
+| Categories | Current jobfound names | Result |
+| --- | --- | --- |
+| none at all | | kept |
+| any tech one | `Engineering` | kept |
+| any known non-tech one | `Finance`, `Operations`, `Customer Support`, `Marketing`, `Design` | dropped |
+| only neutral or unknown ones | `Data`, `Entry Level`, `Other` | the title decides |
+
+The lists also keep the older names (such as `Engineering and Development`).
+jobfound has renamed its categories before. A name that is in no list never
+drops a job by itself, and `jobo collect-jobfound` logs one warning naming such
+labels, so add them to `policy/job_filters.py`. The other rules above still
+apply to every job.
 
 ## jobfound.org
 

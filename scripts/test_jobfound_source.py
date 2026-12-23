@@ -11,6 +11,7 @@ Run: bash scripts/run_regression_tests.sh test_jobfound_source
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -224,6 +225,103 @@ def test_filters() -> None:
     for label, f, want in cases:
         got = jfl.drop_reason(f)
         check(label, got == want, f"got {got}")
+
+
+def test_category_names() -> None:
+    print("\n[9] renamed and unknown categories")
+    new, unknown = "Engineering", "Product and Technology"
+    cases = [
+        ("Engineering: Software Engineer kept", facts("Software Engineer", new), None),
+        ("Engineering + Entry Level: SDE II kept", facts("SDE II", new, "Entry Level"), None),
+        ("Data: Data Analyst kept (title)", facts("Data Analyst", "Data"), None),
+        ("Data: Data Entry Clerk dropped", facts("Data Entry Clerk", "Data"), "non_tech"),
+        ("Data + Entry Level: Credit Analyst dropped", facts("Credit Analyst", "Data", "Entry Level"), "non_tech"),
+        ("Other: Backend Developer kept", facts("Backend Developer", "Other"), None),
+        ("Other: Office Coordinator dropped", facts("Office Coordinator", "Other"), "non_tech"),
+        ("unknown category: tech title kept", facts("Software Engineer", unknown), None),
+        ("unknown + Entry Level: tech title kept", facts("Python Developer", unknown, "Entry Level"), None),
+        ("unknown category: non-tech title dropped", facts("Account Manager", unknown), "non_tech"),
+        ("known non-tech + unknown: still dropped", facts("Software Engineer", "Finance", unknown), "non_tech"),
+        ("Engineering + Finance: tech category wins", facts("Software Engineer", new, "Finance"), None),
+        ("Finance: Financial Analyst dropped", facts("Financial Analyst", "Finance"), "non_tech"),
+        ("Customer Support: Support Associate dropped", facts("Support Associate", "Customer Support"), "non_tech"),
+        ("Operations: Operations Executive dropped", facts("Operations Executive", "Operations"), "non_tech"),
+        ("Operations + Entry Level: dropped", facts("Operations Executive", "Operations", "Entry Level"), "non_tech"),
+        ("Marketing: Content Writer dropped", facts("Content Writer", "Marketing"), "non_tech"),
+        ("Design: Graphic Designer dropped", facts("Graphic Designer", "Design"), "non_tech"),
+        ("Finance: tech title still dropped", facts("Software Engineer", "Finance"), "non_tech"),
+        ("old name Data & AI kept", facts("Research Associate", "Data & AI"), None),
+        ("old name Software Engineer kept", facts("Member of Technical Staff", "Software Engineer"), None),
+        ("Engineering: internship still dropped", facts("Software Engineer Intern", new), "internship"),
+        ("Engineering: QA still dropped", facts("QA Engineer", new), "qa_testing"),
+        ("Engineering: 5+ years still dropped", facts("Software Engineer", new, "Experience: 5++ years"), "too_senior"),
+        ("Engineering: low base still dropped", facts("Software Engineer", new, "Salary: 12-30 LPA"), "low_pay"),
+    ]
+    for label, f, want in cases:
+        got = jfl.drop_reason(f)
+        check(label, got == want, f"got {got}")
+
+
+def _feed_of(*jobs) -> bytes:
+    """A minimal feed: ``(title, category labels...)`` per job."""
+    desc = "Build and run services for our customers. " * 10
+    entries = "".join(
+        f'<entry><id>urn:jobfound:job:cafe{i:04d}</id><title>{title}</title>'
+        f'<author><name>Acme Analytics</name></author><published>2026-10-17T1{i % 10}:00:00.000Z</published>'
+        f'<link rel="alternate" href="https://jobfound.org/job/synthetic-{i}"/>'
+        f'<link rel="related" title="Apply" href="https://careers.acme.example/jobs/{i}"/>'
+        + "".join(f'<category term="{c}" label="{c}"/>' for c in cats)
+        + f"<content>{desc}</content></entry>"
+        for i, (title, *cats) in enumerate(jobs)
+    )
+    return f'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode()
+
+
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def _collect_warnings(name: str, feed: bytes):
+    _, session = temp_db(name)
+    client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=feed)))
+    seen = _Records()
+    jf.logger.addHandler(seen)
+    try:
+        res = jf.collect(session, dry_run=True, gap_fill=False, fetcher=jf.Fetcher(client, sleep=lambda s: None), now=NOW)
+    finally:
+        jf.logger.removeHandler(seen)
+        session.close()
+    return res, seen.messages
+
+
+def test_unknown_category_warning() -> None:
+    print("\n[10] collect warns about category names it does not know")
+    res, warnings = _collect_warnings("unknown.db", _feed_of(
+        ("Software Engineer", "Product and Technology"),
+        ("Backend Engineer", "Product and Technology", "Entry Level"),
+        ("Account Manager", "Growth &amp; Partnerships"),
+        ("Software Engineer Intern", "Campus Hiring"),
+        ("Data Analyst", "Data", "Job Type: Full-time", "Location: India"),
+        ("Financial Analyst", "Finance"),
+    ))
+    check("unknown-category tech titles kept", res.kept == 3, f"{res.kept} {res.dropped_by_reason}")
+    check("one warning", len(warnings) == 1, repr(warnings))
+    msg = warnings[0] if warnings else ""
+    check("warning names every unknown label once, also on dropped jobs",
+          all(msg.count(c) == 1 for c in ("Product and Technology", "Growth & Partnerships", "Campus Hiring")), msg)
+    check("warning names no known label or tag",
+          not any(c in msg for c in ("Finance", "Entry Level", "Data", "Full-time", "India")), msg)
+    _, quiet = _collect_warnings("known.db", _feed_of(
+        ("Software Engineer", "Engineering"), ("Data Analyst", "Data"), ("Python Developer", "Entry Level"),
+        ("Operations Executive", "Operations"), ("Financial Analyst", "Finance"), ("Office Coordinator", "Other"),
+        ("Support Associate", "Customer Support"), ("Graphic Designer", "Design"), ("Content Writer", "Marketing"),
+    ))
+    check("no warning for the current category names", quiet == [], repr(quiet))
 
 
 def test_page_and_text() -> None:
@@ -440,6 +538,8 @@ def main() -> int:
     test_collect()
     test_dry_run()
     test_cli()
+    test_category_names()
+    test_unknown_category_warning()
     print(f"\n{PASS}/{PASS + FAIL} passed")
     return 1 if FAIL else 0
 
