@@ -4,14 +4,17 @@ from pydantic import BaseModel, Field
 
 
 class FitDecisionOutput(BaseModel):
+    # Field order matters: the model writes the fields in this order, so the score
+    # comes after the reasoning it must follow. Scored first, a job could be saved
+    # as 1 while its reasoning concluded 4.
+    reasoning: str = Field(
+        description="Unstructured explanation: good fit, bad fit, gaps, preferences.",
+    )
     fit_score: int = Field(
         ge=0,
         le=5,
-        description="Integer 0-5: how strong a fit this job is for the candidate.",
-    )
-    reasoning: str = Field(
-        default="",
-        description="Unstructured explanation: good fit, bad fit, gaps, preferences.",
+        description="Integer 0-5: how strong a fit this job is for the candidate. "
+        "Must be the score the reasoning concludes.",
     )
     highlighted_project_names: list[str] = Field(
         default_factory=list,

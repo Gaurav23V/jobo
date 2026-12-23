@@ -29,14 +29,14 @@ The candidate works remotely from their own country only (the profile names it) 
 
 ## Output fields
 
-- **fit_score** (integer 0–5): Strength of fit for this candidate and this job.
+- **reasoning** (string): Concise explanation: why this score, what matches, what does not, caveats. Write this first and end it with the score it leads to. No JSON inside this string.
+
+- **fit_score** (integer 0–5): Strength of fit for this candidate and this job. It must be the score the reasoning ends with.
   - 0–1: Poor fit (major skill/domain or level mismatch, blocking gaps).
   - 2: Weak fit (some overlap; large gaps or misalignment).
   - 3: Moderate fit (reasonable overlap; notable gaps or uncertainties).
   - 4: Strong fit (most must-haves covered; minor gaps).
   - 5: Excellent fit (clear alignment; gaps small or optional).
-
-- **reasoning** (string): Concise explanation: why this score, what matches, what does not, caveats. No JSON inside this string.
 
 - **highlighted_project_names** (list of strings): Up to a few project names exactly as in the project index; emphasize projects most relevant to the job. Empty list is valid.
 
