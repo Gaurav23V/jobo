@@ -828,7 +828,7 @@ def test_runner_ten_cases() -> None:
         add_job(session, 177, "Staffing Example", "ReactJS Frontend Developer",
                 "https://jobs.staffingco.example/jobs/177", source="jobfound",
                 meta=jf_meta("ReactJS Frontend Developer, full-time. Build React applications. " + "x" * 250))
-        add_job(session, 178, "North Cloud Example", "Software Engineer, Frontend",
+        add_job(session, 178, "Northwind Example", "Software Engineer, Frontend",
                 "https://ats.rippling.com/example/jobs/0000-1111", source="jobfound",
                 meta=jf_meta("Work setup\nHybrid role based in New York City.\nOR Remote US\nBenefits\nUnlimited PTO. " + "x" * 200))
         add_job(session, 188, "Dune Example", "Solutions Engineer",
