@@ -1,0 +1,8 @@
+{"title": "Backend Engineer",
+ "location": {"name": "Remote - India"},
+ "content": "&lt;p&gt;Build backend services and data pipelines with Python and PostgreSQL.&lt;/p&gt;&lt;p&gt;Fully remote, open to candidates in India.&lt;/p&gt;",
+ "questions": [
+   {"label": "Are you legally authorized to work in the United States?", "required": true},
+   {"label": "Will you now or in the future require sponsorship for employment visa status?", "required": true},
+   {"label": "Why do you want to work here?", "required": false}
+ ]}

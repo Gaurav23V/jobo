@@ -20,6 +20,24 @@ class FitDecisionOutput(BaseModel):
             "markdown; their write-ups ground the cover letter."
         ),
     )
+    location_restricted: bool = Field(
+        default=False,
+        description=(
+            "True only when the posting says the candidate must live in, be based in or "
+            "be authorized to work in another country or region (e.g. Remote - US, "
+            "US-based, must be authorized to work in the US, no visa sponsorship, a US "
+            "state list, US East or Europe, a required time zone). A US company, USD "
+            "pay, US offices/benefits, overlap hours, or a bare board label 'USA' are "
+            "NOT restrictions."
+        ),
+    )
+    location_evidence: str = Field(
+        default="",
+        description=(
+            "Short quote from the posting that states the location restriction, when "
+            "location_restricted is true; empty otherwise."
+        ),
+    )
 
 
 class CoverLetterOutput(BaseModel):

@@ -1,0 +1,18 @@
+{"jobs": [
+  {"id": "00000000-0000-4000-8000-000000000188",
+   "title": "Solutions Engineer",
+   "department": "Go To Market",
+   "employmentType": "FullTime",
+   "location": "East Coast US & Europe (Remote)",
+   "secondaryLocations": [],
+   "isRemote": true,
+   "workplaceType": "Remote",
+   "descriptionPlain": "About Example Data\n\nExample Data provides blockchain data and intelligence for institutions and analysts. The Solutions Engineer connects customer needs with Example Data, supporting technical evaluations and implementations while feeding customer insights back to Product.\n\nRequirements\n\n - Experience with SQL, APIs and a scripting language.\n - Based either in the US east or Europe (preference for NYC or London).\n\nNice to haves\n\n - Experience with cloud data warehouses.\n\n#LI-Remote"},
+  {"id": "11111111-1111-4111-8111-111111111111",
+   "title": "Another Job",
+   "employmentType": "FullTime",
+   "location": "India",
+   "isRemote": true,
+   "workplaceType": "Remote",
+   "descriptionPlain": "A different role on the same board."}
+]}

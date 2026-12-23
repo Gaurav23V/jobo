@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from module2 import posting_check  # noqa: E402
 from module4 import preflight  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -75,9 +76,15 @@ OFFLINE_CASES = [
         False,
     ),
     (
-        "non_linkedin_url_never_checked",
-        "LinkedIn job " + "x" * 600 + " no longer accepting applications",
+        "non_linkedin_page_closed_checked",
+        "Greenhouse job opening " + "x" * 600 + " no longer accepting applications",
         "https://boards.greenhouse.io/foo/jobs/123",
+        True,
+    ),
+    (
+        "linkedin_closure_alone_never_closed",
+        "LinkedIn job " + "x" * 600 + " Easy Apply " + "y" * 200,
+        "https://www.linkedin.com/jobs/view/123/",
         False,
     ),
 ]
@@ -93,6 +100,9 @@ def run_offline() -> bool:
         class FakeResp:
             def __init__(self, body: bytes):
                 self._b = body
+                self.status_code = 200
+                self.text = body.decode("utf-8", errors="replace")
+                self.url = None
 
             def read(self, *a):
                 return self._b
@@ -103,17 +113,53 @@ def run_offline() -> bool:
             def __exit__(self, *a):
                 return False
 
+        original_get = posting_check._default_get
         preflight.urllib.request.urlopen = lambda req, timeout=None: FakeResp(text.encode())
+        posting_check._default_get = lambda u, timeout=15: FakeResp(text.encode())
         try:
             r = preflight.check_job_open(url)
         finally:
             preflight.urllib.request.urlopen = original
+            posting_check._default_get = original_get
 
         good = r.should_skip == expect_skip
         ok = ok and good
         print(
             f"  {'PASS' if good else 'FAIL'}  {label:34s} "
             f"should_skip={r.should_skip!s:5s} (want {expect_skip}) {r.reason[:40]}"
+        )
+    # Employer-page status codes: 404/410 closed; 403/429/500/temporary never closed.
+    class FakeStatusResp:
+        def __init__(self, status, body=""):
+            self.status_code = status
+            self.text = body
+            self.content = body.encode()
+            self.url = None
+
+    for label, status, body, expect in (
+        ("employer_404_closed", 404, "", True),
+        ("employer_410_closed", 410, "", True),
+        ("employer_429_temporary", 429, "Too Many Requests", False),
+        ("employer_403_temporary", 403, "Forbidden", False),
+        ("employer_500_temporary", 500, "Server error", False),
+        ("employer_page_filled", 200, "Careers " + "x" * 400 + " This position has been filled.", True),
+        ("employer_page_filled_redirect_only", 200, "Careers listing " + "x" * 400, False),
+    ):
+        url = "https://boards.example.com/acme/jobs/9"
+        original_get = posting_check._default_get
+        posting_check._default_get = lambda u, timeout=15, _s=status, _b=body: (
+            FakeStatusResp(_s, _b) if "redirect_only" not in label else
+            type("R", (FakeStatusResp,), {"url": "https://boards.example.com/acme/careers"})(_s, _b)
+        )
+        try:
+            r = preflight.check_job_open(url)
+        finally:
+            posting_check._default_get = original_get
+        good = r.should_skip == expect
+        ok = ok and good
+        print(
+            f"  {'PASS' if good else 'FAIL'}  {label:34s} "
+            f"should_skip={r.should_skip!s:5s} (want {expect}) {r.reason[:50]}"
         )
     return ok
 

@@ -1,9 +1,48 @@
 """Persist Module 3 phase 1 / phase 2 to SQLite."""
 
+import json
+
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module4 import persist as apply_persist
 from module4.constants import max_attempts_per_job
+
+
+def save_employer_page(session: Session, job: JobModel, page: dict, *, dry_run: bool = False) -> None:
+    """Store what the employer's own page said as metadata_json['_employer_page'].
+
+    Kept apart from the board summary in the same object (module3/job_bundle.py
+    shows it as its own authoritative section); other keys are untouched.
+    """
+    try:
+        meta = json.loads(job.metadata_json or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["_employer_page"] = page
+    job.metadata_json = json.dumps(meta, ensure_ascii=False, default=str)
+    if dry_run:
+        return
+    session.add(job)
+    session.commit()
+
+
+def mark_posting_closed(session: Session, job: JobModel, evidence: str, *, dry_run: bool = False) -> str:
+    """A posting found closed BEFORE scoring: no fit score, no model call, no letter.
+
+    Records ``closed:posting_closed: <evidence>`` (module4_outcome = closed),
+    leaves ``module3_fit_score`` empty (nothing was scored) and puts the
+    evidence in module3_fit_reasoning for a reader.
+    """
+    text = (evidence or "").strip() or "posting_closed"
+    if not text.startswith("posting_closed"):
+        text = f"posting_closed: {text}"
+    job.module3_fit_reasoning = text
+    job.should_apply = False
+    apply_persist.mark_closed(session, job, status="closed", detail=text, dry_run=dry_run)
+    return text
 
 
 def apply_phase1_fit(

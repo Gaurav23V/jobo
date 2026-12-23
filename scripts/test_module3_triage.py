@@ -319,7 +319,9 @@ def test_runner(real_pdf: bool):
 
     try:
         fits = [c for c in first_calls if c[0] == "FitDecisionOutput"]
-        check("5 fit calls", len(fits) == 5, str(len(fits)))
+        # Job 3 is closed: found BEFORE scoring, so it never gets a fit call.
+        check("4 fit calls (the closed job gets none)", len(fits) == 4, str(len(fits)))
+        check("no fit call for the closed job", 3 not in [c[1] for c in fits], str([c[1] for c in fits]))
         first_end = min(fits, key=lambda c: c[2])[-1]
         others_start = sorted(c[2] for c in fits)[1:]
         check("first fit call finished before the others started",
@@ -345,18 +347,25 @@ def test_runner(real_pdf: bool):
         check("cover letter prompt keeps the voice rules",
               "No em dashes" in system and "No AI-tell phrasing" in system and personal.first_name() in system)
 
-        check("result counters", (result.phase1_run, result.phase2_run, result.phase2_closed, result.failed) == (5, 1, 1, 1),
-              str((result.phase1_run, result.phase2_run, result.phase2_closed, result.failed, result.errors)))
-        check("preflight only for jobs heading to a cover letter", sorted(preflight_seen[:3]) == [1, 3, 4],
+        check("result counters",
+              (result.phase1_run, result.phase1_closed, result.phase2_run, result.phase2_closed, result.failed)
+              == (4, 1, 1, 0, 1),
+              str((result.phase1_run, result.phase1_closed, result.phase2_run, result.phase2_closed, result.failed, result.errors)))
+        # every job about to be scored is checked; the picked ones are checked again before the letter
+        check("liveness checked before scoring and again before the letter",
+              sorted(preflight_seen) == sorted([1, 2, 3, 4, 7, 1, 4]),
               str(preflight_seen))
 
         rows = {j.id: j for j in session.query(JobModel).all()}
         check("poor fit not queued", rows[2].should_apply is False)
         check("internship not queued despite fit 5",
               rows[7].should_apply is False and rows[7].module3_fit_score == 5)
-        check("dead listing marked closed, no cover letter",
+        check("dead listing marked closed before scoring, no cover letter",
               rows[3].module4_closed_at is not None and rows[3].should_apply is False
-              and not rows[3].module3_cover_pdf_path)
+              and rows[3].module3_fit_score is None
+              and str(rows[3].module4_last_status).startswith("closed:posting_closed:")
+              and not rows[3].module3_cover_pdf_path,
+              repr((rows[3].module4_closed_at, rows[3].should_apply, rows[3].module3_fit_score, rows[3].module4_last_status)))
         check("picked job gets its cover letter",
               rows[1].module3_cover_pdf_path == str((Path(art.name) / "1" / "cover.pdf").resolve())
               and Path(rows[1].module3_cover_pdf_path).is_file())

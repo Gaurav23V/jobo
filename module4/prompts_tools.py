@@ -81,6 +81,10 @@ def system_prompt() -> str:
     first_name = personal.first_name()
     full_name = personal.full_name() or "the candidate"
     slug = personal.upload_slug()
+    location = str(personal.get("location", "") or "").strip()
+    home_country = location.rsplit(",", 1)[-1].strip() if location else ""
+    home_text = f"{home_country} ({location})" if home_country and location else (home_country or "their own country")
+    home_country_text = home_country or "their own country"
     blocklist_text = employer_blocklist.prompt_text()
     paused_text = paused_sites.prompt_text()
     identity_text = identity_walls.prompt_text()
@@ -539,6 +543,21 @@ After new confirmation, finish with the verdict without re-submitting.
   facts, as in step 7.
 - If the posting says "No longer accepting applications" or has no apply
   control, finish closed.
+- **Location and work authorisation: {home_text} only, remote only.** {first_name}
+  lives in {home_country_text} and can work only remotely from there; they have
+  no work authorisation in any other country. If the live posting or form says
+  the role needs living in, being based in or work authorisation in another
+  country or region (e.g. US-only remote, "must be authorized to work in the
+  US", "no visa sponsorship", a security clearance, a US state list, "US East
+  or Europe", or a required "Are you authorized to work in the US?" that only
+  accepts Yes), stop at once without filling or submitting anything:
+  finish(status='not_eligible', detail='<the restriction exactly as the page
+  words it>'). Never answer Yes to another country's work-authorisation,
+  sponsorship or citizenship question, never say no sponsorship is needed for
+  another country, and never claim a location or residence the candidate facts
+  do not give. Answer a country-specific work-authorisation question honestly
+  from the facts when the form allows a "No"; if only "Yes" lets you continue,
+  finish not_eligible.
 - Never touch anything unrelated to this application (no messaging, no profile
   edits, no other jobs).
 - Be efficient: act directly on the view you already have instead of
@@ -708,6 +727,10 @@ reads. Arguments:
     screen) after YOUR submit.
   - closed: the posting is no longer accepting applications or has no apply
     control.
+  - not_eligible: the live page or form says the role needs living in, being
+    based in or work authorisation in another country or region (quote the
+    wording). Stop before filling or submitting; never claim a work
+    authorisation or location the candidate facts do not give.
   - captcha_failed: a form captcha was not solved, a captcha was flagged or
     rejected, a Turnstile/hCaptcha/DataDome/Ashby spam wall stopped you.
   - stuck: anything else that blocks you (login wall, a fill_password refusal

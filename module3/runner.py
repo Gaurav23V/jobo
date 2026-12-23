@@ -14,6 +14,7 @@ import logging
 import os
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
@@ -30,13 +31,14 @@ from module3 import (
     prompts,
     persist,
     query,
+    scoring_prep,
 )
+from policy import location_rules, personal
 from module3.claude_auth import AUTH_EXIT, FIX_HINT, ClaudeAuthError
 from module3.llm import ModelsOutOfUsage
 from module3.schema import CoverLetterOutput, FitDecisionOutput
 from module4 import persist as apply_persist
 from module4 import preflight
-from policy import personal
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,8 @@ class Module3Result:
     attempted: int = 0
     phase1_run: int = 0
     phase1_skipped: int = 0
+    # Closed postings found before scoring: no model call, no letter, terminal closed.
+    phase1_closed: int = 0
     phase2_run: int = 0
     phase2_skipped: int = 0
     phase2_closed: int = 0
@@ -74,7 +78,11 @@ class Module3Result:
 
     @property
     def succeeded(self) -> int:
-        return self.phase1_run + self.phase2_run + self.phase2_closed
+        return self.phase1_run + self.phase1_closed + self.phase2_run + self.phase2_closed
+
+    @property
+    def closed_total(self) -> int:
+        return self.phase1_closed + self.phase2_closed
 
 
 @dataclass
@@ -117,6 +125,69 @@ def _workers() -> int:
     return 12
 
 
+def _prepare_batch(jobs) -> dict:
+    """Read the employer page / liveness for each job about to be scored.
+
+    Network reads run in the same worker pool as the fit calls, on detached
+    snapshots (no ORM object is touched off the main thread). Returns
+    ``{job_id: scoring_prep.PrepResult}``.
+    """
+    if not jobs:
+        return {}
+    rows = [
+        SimpleNamespace(
+            id=j.id, job_url=j.job_url, metadata_json=j.metadata_json,
+            source_platform=j.source_platform,
+        )
+        for j in jobs
+    ]
+
+    def work(row):
+        try:
+            return row.id, scoring_prep.prepare_job(row)
+        except Exception as e:  # an unreadable page must never stop the batch
+            logger.warning("job_id=%s: pre-score check failed: %s", row.id, e)
+            return row.id, scoring_prep.PrepResult()
+
+    out: dict = {}
+    with ThreadPoolExecutor(max_workers=min(_workers(), max(1, len(rows)))) as ex:
+        for jid, prep in ex.map(work, rows):
+            out[jid] = prep
+    return out
+
+
+def _evidence(text: str) -> str:
+    text = (text or "").strip() or "posting_closed"
+    return text if text.startswith("posting_closed") else f"posting_closed: {text}"
+
+
+def _apply_location_verdict(fit, code_evidence: str | None) -> tuple[int, str]:
+    """Enforce the location hard exclusion on the model's own verdict.
+
+    The model judges the wording (``location_restricted`` + ``location_evidence``);
+    a high-precision code rule (policy/location_rules.py) can only add a
+    restriction, never remove one, and can never drop a job that doesn't state one.
+    """
+    score = int(fit.fit_score)
+    reasoning = fit.reasoning or ""
+    evidence = (code_evidence or "").strip()
+    restricted = bool(getattr(fit, "location_restricted", False)) or bool(evidence)
+    if not restricted:
+        return score, reasoning
+    if not evidence:
+        evidence = (getattr(fit, "location_evidence", "") or "").strip()
+    if not evidence:
+        evidence = "the posting requires living or working in another country or region"
+    if score > 1:
+        score = 1
+    prefix = (
+        "Location restriction (not eligible: the candidate works remotely from "
+        f"their own country only): {evidence}"
+    )
+    detailed = f"{prefix}. {reasoning}" if reasoning and prefix not in reasoning else (reasoning or prefix)
+    return score, detailed
+
+
 def run_module3(
     session: Session,
     *,
@@ -156,7 +227,8 @@ def run_module3(
     # Everything identical across jobs goes in the system prompt, which the
     # backend caches; only the job-specific text goes in the user message.
     fit_system = prompts.fit_system(
-        profile_markdown=context_loader.build_fit_profile(profile_md)
+        profile_markdown=context_loader.build_fit_profile(profile_md),
+        home_location=str(personal.get("location", "") or ""),
     )
     cover_system = prompts.cover_letter_system(
         introduction_markdown=intro_md, resume_latex=resume_latex
@@ -176,6 +248,29 @@ def run_module3(
             continue  # decide apply after the fit call lands
         if bool(job.should_apply):
             apply_jobs.append(job.id)
+
+    employer_pages: dict = {}
+    if to_fit:
+        # Closed postings are terminal BEFORE any fit call; jobfound rows get the
+        # employer's own page read and stored apart from the board summary.
+        preps = _prepare_batch(to_fit)
+        kept = []
+        for job in to_fit:
+            prep = preps.get(job.id) or scoring_prep.PrepResult()
+            if prep.employer_page is not None:
+                persist.save_employer_page(session, job, prep.employer_page, dry_run=dry_run)
+                employer_pages[job.id] = prep.employer_page
+            if prep.closed_evidence:
+                evidence = persist.mark_posting_closed(
+                    session, job, prep.closed_evidence, dry_run=dry_run
+                )
+                result.phase1_closed += 1
+                logger.info(
+                    "job_id=%s: closed before scoring (%s); no fit call.", job.id, evidence
+                )
+                continue
+            kept.append(job)
+        to_fit = kept
 
     if to_fit:
         logger.info(
@@ -282,11 +377,20 @@ def run_module3(
                 job = session.get(JobModel, jid)
                 if job is None:
                     continue
-                should_apply = fit.fit_score >= threshold
+                # Location hard exclusion: the model judges the wording; the cheap
+                # rules can only add a restriction, never drop a job that states none.
+                code_ev = location_rules.cheap_restriction(
+                    text=scoring_prep.restriction_text(job, employer_pages.get(jid)),
+                    applicant_location_requirements=(
+                        scoring_prep.applicant_location_requirements(job, employer_pages.get(jid))
+                    ),
+                )
+                fit_score, fit_reasoning = _apply_location_verdict(fit, code_ev)
+                should_apply = fit_score >= threshold
                 excluded = exclusions.exclusion_reason(str(job.job_title or ""))
                 if excluded and should_apply:
                     logger.info(
-                        "job_id=%s: fit %s but not queued: %s.", jid, fit.fit_score, excluded
+                        "job_id=%s: fit %s but not queued: %s.", jid, fit_score, excluded
                     )
                     should_apply = False
                 hl_json = json.dumps(fit.highlighted_project_names, ensure_ascii=False)
@@ -294,8 +398,8 @@ def run_module3(
                     persist.apply_phase1_fit(
                         session,
                         job,
-                        fit_score=fit.fit_score,
-                        reasoning=fit.reasoning or "",
+                        fit_score=fit_score,
+                        reasoning=fit_reasoning,
                         highlighted_projects_json=hl_json,
                         should_apply=should_apply,
                         dry_run=dry_run,
@@ -351,18 +455,27 @@ def run_module3(
             result.phase2_skipped += 1
             continue
 
-        # Same cheap dead-listing check module4 runs before an apply agent
-        # (see module4/preflight.py: only a provably closed LinkedIn posting is
-        # skipped, anything ambiguous falls through). Running it here too
-        # stops us paying for a cover letter nobody will ever send:
-        # ~150 of the first 595 were for postings already dead.
-        pf = preflight.check_job_open(str(fresh.job_url or ""))
-        if pf.should_skip:
+        # Same cheap dead-listing checks module4 runs before an apply agent (a
+        # cached expired validThrough, then only a provably closed LinkedIn
+        # posting; anything ambiguous falls through). Running them here too stops
+        # us paying for a cover letter nobody will ever send: ~150 of the first
+        # 595 material sets were for postings already dead.
+        closed_vt = scoring_prep.valid_through_closed_evidence(fresh)
+        if closed_vt:
             apply_persist.mark_closed(
-                session, fresh, status="closed", detail=pf.reason, dry_run=dry_run
+                session, fresh, status="closed", detail=closed_vt, dry_run=dry_run
             )
             result.phase2_closed += 1
-            logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, pf.reason)
+            logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, closed_vt)
+            continue
+        pf = preflight.check_job_open(str(fresh.job_url or ""))
+        if pf.should_skip:
+            evidence = _evidence(pf.reason)
+            apply_persist.mark_closed(
+                session, fresh, status="closed", detail=evidence, dry_run=dry_run
+            )
+            result.phase2_closed += 1
+            logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, evidence)
             continue
 
         bundle = job_bundle.build_job_bundle_text(fresh)

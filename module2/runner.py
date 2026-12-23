@@ -23,6 +23,7 @@ from module2.linkedin_fetch import (
 from module2.page_fetch import extract_job_page, is_linkedin_url
 from module2.persist import save_enrichment_result
 from module2.query import list_jobs_for_enrichment
+from module4 import persist as apply_persist
 from policy import job_filters
 from sources.base import FACTS_KEY
 
@@ -34,6 +35,8 @@ class EnrichResult:
     attempted: int = 0
     succeeded: int = 0
     failed: int = 0
+    # Rows the page proved closed (posting_closed evidence): recorded closed, no model call.
+    closed: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -143,6 +146,14 @@ def _save_one(
             save_enrichment_result(
                 session, job, enrichment=None, error_message=f"scrape: {ext.error}"
             )
+        if ext.error.startswith("posting_closed"):
+            # A dead posting is terminal: recorded closed with its evidence, never
+            # scored, never given a letter or an application.
+            job.module3_fit_reasoning = ext.error
+            apply_persist.mark_closed(
+                session, job, status="closed", detail=ext.error, dry_run=dry_run
+            )
+            logger.info("job_id=%s: posting closed during enrich (%s).", job.id, ext.error)
         return msg
 
     enrichment, read_by = build_enrichment(ext)
@@ -191,6 +202,8 @@ def run_enrich(
                 else:
                     result.failed += 1
                     result.errors.append(failure)
+                    if ext.error and ext.error.startswith("posting_closed"):
+                        result.closed += 1
 
     logger.info(
         f"Enrich done: attempted={result.attempted} ok={result.succeeded} "

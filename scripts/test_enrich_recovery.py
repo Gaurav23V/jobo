@@ -88,7 +88,9 @@ def test_fill_from_guest():
 
     closed = linkedin_fetch._fill_from_guest(
         URL, None, None, None, None, fetch=lambda u: linkedin_guest.parse_guest_posting(CLOSED_HTML))
-    check("closed guest page -> posting_closed", closed is not None and closed.error == "posting_closed")
+    check("closed guest page -> posting_closed with evidence",
+          closed is not None and str(closed.error).startswith("posting_closed:")
+          and "no longer accepting" in closed.error, repr(closed.error if closed else None))
 
     check("guest fetch failure -> None (caller keeps its error)",
           linkedin_fetch._fill_from_guest(URL, None, None, None, None, fetch=lambda u: None) is None)

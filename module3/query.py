@@ -38,6 +38,8 @@ def list_jobs_for_module3(
     "skipped:" with should_apply false: `jobo needs skip`, the photo rule).
     """
     q = session.query(JobModel).filter(JobModel.module2_enriched_at.isnot(None))
+    # A posting found closed is terminal: no re-score, no model call, no letter.
+    q = q.filter(JobModel.module4_closed_at.is_(None))
     if job_id is not None:
         q = q.filter(JobModel.id == job_id)
     if not (force and job_id is not None):

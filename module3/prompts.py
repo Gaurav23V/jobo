@@ -16,6 +16,16 @@ FIT_SYSTEM = """You are an expert hiring advisor helping one software engineer d
 - If the profile states explicit application preferences (e.g. which experience bands to still consider), follow them when scoring — do not treat those roles as poor fit solely for that reason.
 - If the profile lists **hard exclusions** (e.g. internships, or a minimum stated salary), they override stack fit: a posting that hits one scores 0–1 and the reasoning names the exclusion. A posting that states no salary does not fail a salary floor for that reason alone; but when an exclusion or rule explicitly requires the posting to state the salary (such as a country-specific pay gate), apply it as written.
 
+## Location eligibility (hard exclusion)
+
+The candidate works remotely from their own country only (the profile names it) and has no work authorisation anywhere else.
+
+- A posting is **OUT** — fit_score **0 or 1**, `location_restricted` **true**, `location_evidence` quoting the wording, and the restriction named in reasoning — when it says the candidate must live in, be based in or be authorised to work in another country or region. Examples: "Remote - US", "US-based", "anywhere within the United States", a list of US states, "US East or Europe", "must be authorized to work in the US", "no visa sponsorship", citizenship or security-clearance requirements, or residence in a given time zone. This holds even when the posting or a summary lists it under "preferred" or "nice to have" rather than required.
+- These are **NOT** restrictions; do not set `location_restricted` and do not lower the score for them: the employer being a US (or other foreign) company, paying in USD, mentioning US offices or benefits, asking for some overlap hours, or a bare country label from a job board such as location "USA". A job-location field, office address or benefits country is not a statement that the candidate must live there.
+- If the posting does not say whether the candidate's country is allowed, treat it as allowed: apply directly. Do not lower the score for that, do not set `location_restricted`, and do not ask for a manual check.
+- A **foreign** (non-domestic) organisation hiring remotely in the candidate's country counts as foreign, even when the posting states no pay. A domestic-organisation pay gate (e.g. a higher LPA threshold for roles at organisations in the candidate's own country) applies only to organisations in the candidate's own country; the general guaranteed-base floor applies whenever pay is stated, to any organisation. A missing salary never fails the floor by itself.
+- When the job bundle has a separate **`employer_page`** section (read from the employer's own site or its public job API), that text and its application questions are authoritative: they win over a job board's rewritten summary (`metadata_json`) wherever the two differ. A restriction that only the employer's page states still counts.
+
 ## Output fields
 
 - **fit_score** (integer 0–5): Strength of fit for this candidate and this job.
@@ -29,6 +39,10 @@ FIT_SYSTEM = """You are an expert hiring advisor helping one software engineer d
 
 - **highlighted_project_names** (list of strings): Up to a few project names exactly as in the project index; emphasize projects most relevant to the job. Empty list is valid.
 
+- **location_restricted** (boolean): True only for a location restriction as defined above. Default false.
+
+- **location_evidence** (string): The phrase from the posting that states the restriction when `location_restricted` is true (empty otherwise).
+
 ## Style example (illustrative; do not copy these facts)
 
 Posting emphasizes backend Python and APIs; profile shows strong Python and an API-heavy project named `Payments API`.
@@ -40,10 +54,21 @@ Posting is a poor domain match with no overlapping stack; profile has no relevan
 fit_score: 1 — reasoning explains mismatch; highlighted_project_names: []."""
 
 
-def fit_system(*, profile_markdown: str) -> str:
+def fit_system(*, profile_markdown: str, home_location: str = "") -> str:
     """FIT_SYSTEM plus the (compact) profile: identical for every job, so it is
-    sent as the system prompt and cached across the parallel fit calls."""
-    return f"""{FIT_SYSTEM}
+    sent as the system prompt and cached across the parallel fit calls.
+
+    ``home_location`` (from the candidate settings) names where the candidate
+    lives in the location rule, so the prompt says it explicitly without
+    hard-coding one person's country in the shared text.
+    """
+    system = FIT_SYSTEM
+    if home_location.strip():
+        system = system.replace(
+            "The candidate works remotely from their own country only (the profile names it)",
+            f"The candidate lives in {home_location.strip()} and works remotely from their own country only",
+        )
+    return f"""{system}
 
 ## Candidate profile
 

@@ -928,7 +928,9 @@ def test_skip_is_final():
             calls.append(kw.get("user_text", "")[:40])
             return FitDecisionOutput(fit_score=5, reasoning="stub", highlighted_project_names=[])
 
-        with patch.object(m3runner.llm, "generate_structured", side_effect=fake_fit):
+        open_pf = type("Pf", (), {"should_skip": False, "reason": "open", "closed": False})()
+        with patch.object(m3runner.llm, "generate_structured", side_effect=fake_fit), \
+                patch.object(m3runner.preflight, "check_job_open", return_value=open_pf):
             r = m3runner.run_module3(s, force=True, min_score=99)
         s.expire_all()
         check("stubbed model: the skipped job is not re-scored, the eligible old-skipped job is",

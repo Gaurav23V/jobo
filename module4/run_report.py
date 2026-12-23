@@ -428,6 +428,24 @@ class RunReport:
         return asdict(self)
 
 
+def _triage_closed(log_path: Path) -> int:
+    """Dead postings Module 3 closed before scoring, from the triage stage's own counter."""
+    in_triage = False
+    with log_path.open(errors="replace") as f:
+        for line in f:
+            if "=== triage starting ===" in line:
+                in_triage = True
+                continue
+            if not in_triage:
+                continue
+            if "=== triage " in line and "starting" not in line:
+                break
+            m = re.match(r"^\s*Closed \(dead listing\):\s+(\d+)\s*$", line)
+            if m:
+                return int(m.group(1))
+    return 0
+
+
 def _run_ts(verdict: dict | None, log_path: Path) -> str:
     if verdict and verdict.get("ts"):
         return str(verdict["ts"])
@@ -506,6 +524,7 @@ def build_report(
         funnel={
             "should_apply_total": funnel.should_apply_total,
             "closed": funnel.closed,
+            "closed_at_triage": _triage_closed(run_log),
             "still_open": funnel.still_open,
             "submitted": funnel.submitted,
             "stuck": funnel.stuck,
@@ -711,9 +730,11 @@ def render_text(report: RunReport, cap: int = TEXT_CLUSTER_CAP) -> str:
         lines.append(f"    fix: {FIX_HINT}")
     f = report.funnel
     rate = "undefined" if f["apply_rate"] is None else f"{f['apply_rate']:.1%}"
+    triage_closed = f.get("closed_at_triage", 0)
     lines.append(
         f"  funnel (jobs first seen this run): apply rate {rate} ({f['submitted']}/{f['still_open']} still open;"
-        f" stuck {f['stuck']}, not attempted {f['not_attempted']}, closed {f['closed']})"
+        f" stuck {f['stuck']}, not attempted {f['not_attempted']}, closed {f['closed']}"
+        + (f", closed at triage {triage_closed}" if triage_closed else "") + ")"
     )
     if report.replies:
         from module5.funnel import ReplyFunnel
