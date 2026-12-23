@@ -565,6 +565,7 @@ def collect(
     res.fetched = len(entries)
 
     dropped: Counter = Counter()
+    unknown: set[str] = set()
     cands: list[JobCandidate] = []
     for e in entries.values():
         cand, facts, fallback = entry_to_candidate(e)
@@ -595,6 +596,7 @@ def collect(
                 res.page_errors += 1
                 res.thin_fallback_errors += 1
                 cand.enrichment_error = f"thin description; job page fetch failed: {ex}"
+        unknown |= job_filters.unknown_categories(facts.categories)
         if reason is not None:
             dropped[reason] += 1
             continue
@@ -603,6 +605,12 @@ def collect(
     res.kept = len(cands)
     res.dropped_by_reason = dict(dropped)
     res.candidates = cands
+    if unknown:
+        logger.warning(
+            "jobfound: unknown category names %s (renamed on the site?); those jobs are judged "
+            "by title, update policy/job_filters.py",
+            ", ".join(repr(c) for c in sorted(unknown)),
+        )
 
     res.insert = store.insert_candidates(session, cands, dry_run=dry_run, now=now)
     if (

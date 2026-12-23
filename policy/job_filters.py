@@ -56,6 +56,7 @@ INTERNSHIP_CATEGORIES = frozenset({"internship"})
 # ANY of its categories is here. Compared case-insensitively after unescaping.
 TECH_CATEGORIES = frozenset(
     {
+        "engineering",
         "engineering and development",
         "software engineer",
         "software engineering",
@@ -84,10 +85,25 @@ TECH_CATEGORIES = frozenset(
     }
 )
 
-# Categories that say nothing about tech vs non-tech; ignored by the category
-# rule (Internship and Quality Assurance have their own rules). A job whose
-# only categories are neutral is decided by its title (TECH_TITLE_RE).
-NEUTRAL_CATEGORIES = frozenset({"entry level", "internship", "quality assurance"})
+# Categories that say nothing about tech vs non-tech (Internship and Quality
+# Assurance have their own rules; "data" also holds data-entry and credit
+# analyst jobs). The title decides (TECH_TITLE_RE).
+NEUTRAL_CATEGORIES = frozenset({"data", "entry level", "internship", "other", "quality assurance"})
+
+# Categories known to be non-tech: dropped unless a tech category is also set.
+# A category in none of these three lists never drops a job by itself (the title
+# decides) and `collect-jobfound` warns about it: the site may have renamed one.
+NON_TECH_CATEGORIES = frozenset(
+    {
+        "creatives and design",
+        "customer support",
+        "design",
+        "finance",
+        "marketing",
+        "operations",
+        "sales",
+    }
+)
 
 QA_CATEGORIES = frozenset({"quality assurance"})
 
@@ -105,8 +121,8 @@ QA_TITLE_RE = re.compile(
     re.I,
 )
 
-# Titles that look like a tech role; used only when a job's categories are all
-# neutral (e.g. only "Entry Level").
+# Titles that look like a tech role; used when a job's categories are neutral
+# (e.g. only "Entry Level") or unknown.
 TECH_TITLE_RE = re.compile(
     r"\b(?:engineer|engineering|developer|programmer|software|sde|swe|devops|sre"
     r"|full[\s-]?stack|front[\s-]?end|back[\s-]?end|data\s+(?:scientist|analyst|engineer)"
@@ -274,20 +290,25 @@ def is_qa(f: JobFacts) -> bool:
     return bool(QA_TITLE_RE.search(f.title or ""))
 
 
+def unknown_categories(categories: Iterable[str]) -> set[str]:
+    """The labels (unescaped, as written) that no category list knows."""
+    known = TECH_CATEGORIES | NEUTRAL_CATEGORIES | NON_TECH_CATEGORIES
+    return {u for c in categories if c and (u := _unescape(c)) and u.lower() not in known}
+
+
 def is_non_tech(f: JobFacts) -> bool:
-    """True only when categories are known and none is tech.
+    """True for a known non-tech category, or for a non-tech title.
 
     No categories at all (LinkedIn email rows) -> unknown -> kept.
-    Only neutral categories ("Entry Level") -> decided by the title.
+    A tech category -> kept. Else a known non-tech category -> dropped.
+    Else (neutral or unknown categories only) -> decided by the title.
     """
     cats = _norm_cats(f.categories)
-    if not cats:
+    if not cats or cats & TECH_CATEGORIES:
         return False
-    if cats & TECH_CATEGORIES:
-        return False
-    if cats <= NEUTRAL_CATEGORIES:
-        return not TECH_TITLE_RE.search(f.title or "")
-    return True
+    if cats & NON_TECH_CATEGORIES:
+        return True
+    return not TECH_TITLE_RE.search(f.title or "")
 
 
 def is_too_senior(f: JobFacts) -> bool:
