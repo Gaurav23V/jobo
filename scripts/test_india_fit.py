@@ -822,7 +822,7 @@ def test_runner_ten_cases() -> None:
         add_job(session, 186, "Harbor Health Example", "Associate Software Developer",
                 "https://jobs.harborhealth.example/job/186", source="jobfound",
                 meta=jf_meta("Associate Software Developer. Remote opportunity. " + "x" * 250))
-        add_job(session, 187, "Altimetrik Example", "Associate Security Engineer",
+        add_job(session, 187, "Acme Security Example", "Associate Security Engineer",
                 "https://www.linkedin.com/jobs/view/4504898627/", source="jobfound",
                 meta=jf_meta("Location: United States, REMOTE\n" + "x" * 250))
         add_job(session, 177, "Staffing Example", "ReactJS Frontend Developer",
@@ -840,13 +840,13 @@ def test_runner_ten_cases() -> None:
         add_job(session, 185, "Harbor Market Example", "CDN Engineer",
                 "https://jobs.harbormarket.example/us/en/job/185", source="jobfound",
                 meta=jf_meta("CDN Engineer. Remote roles are not eligible for U.S. visa sponsorship. " + "x" * 250))
-        add_job(session, 169, "Meridian Review Example", "Software Engineer",
+        add_job(session, 169, "Northwind Review Example", "Software Engineer",
                 "https://www.linkedin.com/jobs/view/4503131209/", source="jobfound",
                 meta=jf_meta("Software Engineer. Employment Type: Full-Time or Long-Term Contract. " + "x" * 250, location="India"))
         add_job(session, 175, "Example Bio", "Scientist, Scientific Data Engineer",
                 "https://jobs.examplebio.example/external/job/Research-Lab/Scientist_R3918", source="jobfound",
                 meta=jf_meta("Scientist, Scientific Data Engineer. Build data pipelines. " + "x" * 250, location="USA"))
-        add_job(session, 119, "Ascendion Example", "Python Agentic AI Engineer",
+        add_job(session, 119, "Apex Cloud Example", "Python Agentic AI Engineer",
                 "https://www.linkedin.com/jobs/view/4503489536/", source="linkedin",
                 meta={"employment_type": "Full-time", "description_full":
                       "Python Agentic AI Engineer.\nLocation: Remote (PAN India)\nJob Type: Full-time\n" + "x" * 250})
@@ -1253,7 +1253,7 @@ Backend Engineer at Example Corp.
                 )
             if jid == 302 and n == 1:
                 return CoverLetterOutput(
-                    cover_letter=GOOD_LETTER + " At OnePercent Club I led the payments platform rebuild."
+                    cover_letter=GOOD_LETTER + " At Initech Example I led the payments platform rebuild."
                 )
             if jid == 303:
                 return CoverLetterOutput(cover_letter=code_valid_other)
