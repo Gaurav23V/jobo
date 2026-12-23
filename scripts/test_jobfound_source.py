@@ -537,9 +537,9 @@ def main() -> int:
     test_fetcher()
     test_collect()
     test_dry_run()
-    test_cli()
     test_category_names()
     test_unknown_category_warning()
+    test_cli()  # last: its CliRunner leaves the root log handler on a closed stream
     print(f"\n{PASS}/{PASS + FAIL} passed")
     return 1 if FAIL else 0
 
