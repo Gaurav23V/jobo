@@ -149,7 +149,7 @@ def test_parse() -> None:
     check("valid_through date only", yr.valid_through == "2026-12-31")
 
     mo = parse("inr_per_month.html")
-    check("INR per month x12 -> 14.4-18 LPA", mo.salary_lpa == "14.4-18 LPA", repr(mo.salary_lpa))
+    check("INR per month x12 -> 26.4-30 LPA", mo.salary_lpa == "26.4-30 LPA", repr(mo.salary_lpa))
     check("72 months -> '6+ years'", mo.experience_years == "6+ years")
 
     es = parse("escaped_description.html")
@@ -617,12 +617,12 @@ def test_runner() -> None:
         check("criterion 'Internship' drops the row although the title says nothing",
               db.drops(31) == ["internship"] and db.meta(31)["employment_type"] == "Internship", repr(db.drops(31)))
         salaried = {"@type": "JobPosting", "title": "Backend Engineer", "hiringOrganization": {"name": "Umbrella Scheduling"},
-                    "baseSalary": {"currency": "INR", "value": {"minValue": 1400000, "maxValue": 1800000, "unitText": "YEAR"}}}
+                    "baseSalary": {"currency": "INR", "value": {"minValue": 2600000, "maxValue": 3200000, "unitText": "YEAR"}}}
         db.add(32)
         run_one(db, 32, ext_guest(employment_type="Internship", structured=jsonld.parse_job_posting(salaried)))
         meta = db.meta(32)
         check("JSON-LD salary fact without a type: job_type filled from the criterion, row dropped",
-              meta["_facts"]["job_type"] == "Internship" and meta["_facts"]["salary"] == "14-18 LPA"
+              meta["_facts"]["job_type"] == "Internship" and meta["_facts"]["salary"] == "26-32 LPA"
               and db.drops(32) == ["internship"] and db.row(32).module2_model == "jsonld+scrape",
               repr((meta.get("_facts"), db.drops(32))))
         db.add(33)
@@ -794,7 +794,7 @@ def test_facts_and_prefilter() -> None:
         reasons = saved_row(1, "inr_per_year.html")
         check("INR 6-8 LPA -> low_pay drop", reasons == ["low_pay"], repr(reasons))
         reasons = saved_row(2, "inr_per_month.html")
-        check("72 months -> too_senior drop (pay 14.4-18 LPA kept)", reasons == ["too_senior"], repr(reasons))
+        check("72 months -> too_senior drop (pay 26.4-30 LPA kept)", reasons == ["too_senior"], repr(reasons))
         reasons = saved_row(3, "ashby_posting.html")
         check("USD salary -> not dropped", reasons == [], repr(reasons))
         reasons = saved_row(4, "internship.html")
@@ -865,7 +865,7 @@ def test_jobfound() -> None:
     page = page_gap.replace(m.group(2), json.dumps(ld))
     p2 = jf.parse_job_page(page, "https://jobfound.org/job/y")
     check("initialJob payload still wins over JSON-LD (salary, job type)",
-          "Salary: 12-16 LPA" in p2.labels and "Job Type: Full-time" in p2.labels
+          "Salary: 28-36 LPA" in p2.labels and "Job Type: Full-time" in p2.labels
           and not any("USD" in lb or "intern" in lb.lower() for lb in p2.labels), repr(p2.labels))
 
 

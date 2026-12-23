@@ -16,7 +16,7 @@ FIT_SYSTEM = """You are an expert hiring advisor helping one software engineer d
 - If the posting or profile is ambiguous, say so in reasoning and score conservatively on substance, not on missing detail alone.
 - **highlighted_project_names** must exactly match a project name from the project index (the text in backticks, same spelling and capitalization). If none fit, use an empty list.
 - If the profile states explicit application preferences (e.g. which experience bands to still consider), follow them when scoring — do not treat those roles as poor fit solely for that reason.
-- If the profile lists **hard exclusions** (e.g. internships, or a minimum stated salary), they override stack fit: a posting that hits one scores 0–1 and the reasoning names the exclusion. A posting that states no salary never fails a salary floor.
+- If the profile lists **hard exclusions** (e.g. internships, or a minimum stated salary), they override stack fit: a posting that hits one scores 0–1 and the reasoning names the exclusion. A posting that states no salary does not fail a salary floor for that reason alone; but when an exclusion or rule explicitly requires the posting to state the salary (such as a country-specific pay gate), apply it as written.
 
 ## Output fields
 
