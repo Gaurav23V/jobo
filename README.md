@@ -17,7 +17,7 @@ service, a bulk-application tool or a way to apply on someone else's behalf.
 
 ```
 Gmail job alerts
-      │  module1  collect  (Gmail API, read-only use of your mail)
+      │  module1  collect  (Gmail API; marks the alerts it takes as read)
       ▼
 data/jobs.db  (SQLite, one row per job link)
       │  module2  read     (page JSON-LD and Playwright text, in code; no model)
