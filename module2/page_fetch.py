@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date
 from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -91,30 +92,76 @@ def _decode(r: httpx.Response) -> str:
         return r.text
 
 
+def _closed_error(status: int | None) -> str:
+    """The recorded evidence for an employer page that is provably gone."""
+    return f"posting_closed: employer page answered HTTP {status}"
+
+
+def _valid_through_passed(sj: Optional[StructuredJob], today: date) -> bool:
+    if sj is None or not sj.valid_through:
+        return False
+    try:
+        return date.fromisoformat(str(sj.valid_through)) < today
+    except ValueError:
+        return False
+
+
 def extract_job_page(
-    job_url: str, *, get: Callable[[str], httpx.Response] = _http_get
+    job_url: str, *, get: Callable[[str], httpx.Response] = _http_get, today: Optional[date] = None
 ) -> ExtractedPageText:
-    """JSON-LD fields when the page has a JobPosting, else the page text; ``error`` on failure."""
+    """JSON-LD fields when the page has a JobPosting, else the page text; ``error`` on failure.
+
+    A provably dead employer page carries ``posting_closed: <evidence>`` (HTTP 404/410,
+    a closed/filled page, an expired JSON-LD validThrough). A redirect alone is only
+    ``redirected_away``: a general careers page needs a second sign (a closed phrase, an
+    ``error=`` flag or an expired validThrough). A temporary error is never closed.
+    """
+    from module2 import posting_check
+
+    today = today or date.today()
     logger.info(f"plain fetch starting url={job_url}")
     try:
         r = get(job_url)
     except httpx.HTTPError as e:
         logger.warning(f"plain fetch failed url={job_url}: {e}")
         return ExtractedPageText(error=f"fetch_failed: {e}")
-    if r.status_code == 404:
-        logger.warning(f"plain fetch: 404 url={job_url}")
-        return ExtractedPageText(error="posting_not_found_404")
+    if r.status_code in (404, 410):
+        logger.warning(f"plain fetch: {r.status_code} url={job_url}")
+        return ExtractedPageText(error=_closed_error(r.status_code))
     if r.status_code != 200:
         logger.warning(f"plain fetch: HTTP {r.status_code} url={job_url}")
         return ExtractedPageText(error=f"http_{r.status_code}")
-    final = _final_url(r, job_url)
-    if _redirected_away(job_url, final):
-        logger.warning(f"plain fetch: redirected away, posting closed url={job_url} -> {final}")
-        return ExtractedPageText(error="posting_closed")
 
     body = _decode(r)
     sj: Optional[StructuredJob] = structured_from_html(body)
     text, page_title = _page_text_and_title(body)
+    phrase = posting_check.page_closed_phrase(text) or posting_check.page_closed_phrase(
+        (sj.description if sj else "") or ""
+    )
+    final = _final_url(r, job_url)
+    if _redirected_away(job_url, final):
+        req_q = parse_qs(urlsplit(job_url).query, keep_blank_values=True)
+        fin_q = parse_qs(urlsplit(final).query, keep_blank_values=True)
+        if phrase:
+            logger.warning(f"plain fetch: redirected and closed url={job_url} -> {final}")
+            return ExtractedPageText(error=f'posting_closed: redirected to {final} and page says "{phrase}"')
+        if "error" in fin_q and "error" not in req_q:
+            logger.warning(f"plain fetch: redirected to an error page url={job_url} -> {final}")
+            return ExtractedPageText(error=f"posting_closed: redirected to an error page ({final})")
+        if _valid_through_passed(sj, today):
+            return ExtractedPageText(
+                error=f"posting_closed: JSON-LD validThrough {sj.valid_through} has passed"
+            )
+        logger.warning(f"plain fetch: redirected away, no second sign url={job_url} -> {final}")
+        return ExtractedPageText(error="redirected_away")
+    if _valid_through_passed(sj, today):
+        return ExtractedPageText(
+            error=f"posting_closed: JSON-LD validThrough {sj.valid_through} has passed"
+        )
+    if phrase:
+        logger.warning(f"plain fetch: closed page url={job_url}: {phrase}")
+        return ExtractedPageText(error=f'posting_closed: employer page says "{phrase}"')
+
     description = (sj.description if sj and sj.description else None) or text
     if len(description or "") < MIN_BODY_CHARS and not (sj and sj.is_complete()):
         logger.warning(f"plain fetch: page has no readable posting url={job_url}")

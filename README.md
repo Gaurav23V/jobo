@@ -60,12 +60,32 @@ description itself. Each row is tried once; `--force` retries.
 
 **3. Sort (`module3/`, `jobo triage`).** For every enriched job:
 
+- before any model call, a **closed-posting check** reads the posting (LinkedIn
+  wording, the employer page/HTTP 404 or 410, a filled page, JSON-LD
+  `validThrough`, a job missing from the employer's public job API). A closed
+  posting is recorded as `posting_closed` with the evidence and never gets a
+  model call, a cover letter or an application; an unreadable page or a
+  temporary error is never treated as closed.
+- for sources that rewrite a posting (jobfound), the **employer's own page or
+  public job JSON** (Ashby, Greenhouse, Lever, Workday) is read and kept apart
+  from the board summary; the fit call sees both and the employer's text wins.
 - a **fit call** scores the job 0-5 against your profile (`personal/profile.md`).
   A score of 3 or more (`JOBO_MIN_FIT_SCORE`, `--min-score`) sets
   `should_apply`. Hard exclusions in code (`module3/exclusions.py`, e.g.
-  internships) stay out whatever the score.
+  internships) stay out whatever the score. A posting that requires living in,
+  being based in or work authorisation in another country or region is a hard
+  exclusion (fits score 0-1 with the quoted wording); a US company, USD pay,
+  overlap hours or a bare board label like "USA" are not restrictions, and a
+  posting that does not say is treated as allowed.
 - for jobs worth applying to, a **cover letter call** writes a cover letter
-  from your profile and resume, turned into a PDF with `pandoc`.
+  from your profile and resume. Before the PDF is written, code checks the
+  greeting, exact company and role title, a plain "based in <your country> and
+  works remotely" statement, banned flattery/automation phrases, pay/currency
+  and company-nationality preferences, placeholders and unsupported duration
+  claims; a second **fact-check call** compares every claim with the supplied
+  sources. Problems go back to the model for up to two retries; a letter that
+  still fails is not written. The PDF gets your name and contact line from
+  `personal/candidate.json` and no page number.
 
 Your resume is never rewritten. Every application (Easy Apply, employer forms,
 email, Google Forms) uploads the same final file, `personal/resume.pdf` (or the
@@ -73,8 +93,13 @@ one `JOBO_DEFAULT_RESUME_PDF` names), as it is at the moment of applying.
 `triage` and `apply` stop before doing anything if that file is missing.
 
 The LLM is the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`,
-default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the cover letter call, a LinkedIn listing that is
-already closed is marked closed and gets no cover letter.
+default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the cover letter call, the
+posting is checked again (a saved expired `validThrough`, then the listing's
+own page); a listing that has closed is marked closed and gets no cover letter.
+Closed jobs show in `jobo status` and the run report as closed. Applying checks
+the live page/form too: a location or work-authorisation restriction stops the
+agent with `not_eligible` (dropped for good, no retry, no claim of an
+authorisation or location the candidate facts do not support).
 
 **4. Apply (`module4/`, `jobo apply`).** An [OpenCode](https://opencode.ai) agent
 opens each `should_apply` job and fills in the real application form. OpenCode is

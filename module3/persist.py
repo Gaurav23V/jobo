@@ -1,9 +1,49 @@
 """Persist Module 3 phase 1 / phase 2 to SQLite."""
 
+import json
+
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module3 import letter_check
+from module4 import persist as apply_persist
 from module4.constants import max_attempts_per_job
+
+
+def save_employer_page(session: Session, job: JobModel, page: dict, *, dry_run: bool = False) -> None:
+    """Store what the employer's own page said as metadata_json['_employer_page'].
+
+    Kept apart from the board summary in the same object (module3/job_bundle.py
+    shows it as its own authoritative section); other keys are untouched.
+    """
+    try:
+        meta = json.loads(job.metadata_json or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["_employer_page"] = page
+    job.metadata_json = json.dumps(meta, ensure_ascii=False, default=str)
+    if dry_run:
+        return
+    session.add(job)
+    session.commit()
+
+
+def mark_posting_closed(session: Session, job: JobModel, evidence: str, *, dry_run: bool = False) -> str:
+    """A posting found closed BEFORE scoring: no fit score, no model call, no letter.
+
+    Records ``closed:posting_closed: <evidence>`` (module4_outcome = closed),
+    leaves ``module3_fit_score`` empty (nothing was scored) and puts the
+    evidence in module3_fit_reasoning for a reader.
+    """
+    text = (evidence or "").strip() or "posting_closed"
+    if not text.startswith("posting_closed"):
+        text = f"posting_closed: {text}"
+    job.module3_fit_reasoning = text
+    job.should_apply = False
+    apply_persist.mark_closed(session, job, status="closed", detail=text, dry_run=dry_run)
+    return text
 
 
 def apply_phase1_fit(
@@ -40,7 +80,10 @@ def apply_phase1_fit(
     # "skipped:" status and should_apply=0. Both are final decisions; no writer uses that prefix for
     # anything temporary (paused:, app_cap: and the parks have their own). A row that still wants an
     # application (should_apply=1) is not final, whatever its old status says.
-    skipped_for_good = (job.module4_last_status or "").startswith("skipped:") and not job.should_apply
+    skipped_for_good = (
+        (job.module4_last_status or "").startswith(("skipped:", "not_eligible:"))
+        and not job.should_apply
+    )
     job.should_apply = (
         should_apply and not already_dropped_by_apply and not listing_is_dead and not skipped_for_good
     )
@@ -62,6 +105,26 @@ def apply_cover_letter(
     dry_run: bool,
 ) -> None:
     job.module3_cover_pdf_path = cover_pdf_path
+    # A letter only becomes usable after both code checks and the model
+    # fact-check passed (module3/runner.py); record the check version so apply
+    # can tell a checked letter from an old one written before these checks.
+    try:
+        meta = json.loads(job.metadata_json or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["_letter_checked_version"] = letter_check.LETTER_CHECK_VERSION
+    job.metadata_json = json.dumps(meta, ensure_ascii=False, default=str)
+    if dry_run:
+        return
+    session.add(job)
+    session.commit()
+
+
+def clear_cover_letter(session: Session, job: JobModel, *, dry_run: bool = False) -> None:
+    """Remove an old/unchecked cover path before regenerating it."""
+    job.module3_cover_pdf_path = None
     if dry_run:
         return
     session.add(job)

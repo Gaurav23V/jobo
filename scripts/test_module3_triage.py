@@ -41,7 +41,7 @@ from module3 import (  # noqa: E402
     prompts,
     runner,
 )
-from module3.schema import FitDecisionOutput  # noqa: E402
+from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput  # noqa: E402
 from module4 import preflight  # noqa: E402
 from policy import personal  # noqa: E402
 
@@ -268,14 +268,20 @@ def test_runner(real_pdf: bool):
             out = FitDecisionOutput(
                 fit_score=FIT_SCORES[jid], reasoning="r", highlighted_project_names=["budget-bot"]
             )
+        elif response_model is CoverLetterCheckOutput:
+            out = CoverLetterCheckOutput(supported=True, problems=[])
         else:
             if jid in fail_letter:
                 raise RuntimeError("model said something unreadable")
-            # A resume-writing schema would take these too; a cover letter schema ignores them.
-            out = response_model.model_validate({
-                "cover_letter": "I built Budget Bot \u2014 fast.", "resume_needs_update": True,
-                "skills_section": "", "projects_section": "",
-            })
+            comp = re.search(r"(?m)^company_name:\s*(.+)$", user_text)
+            title = re.search(r"(?m)^job_title:\s*(.+)$", user_text)
+            letter = (
+                "Dear hiring team,\n\nI am based in USA and work remotely. "
+                f"I am applying for the {title.group(1).strip() if title else f'Backend Engineer {jid}'} "
+                f"role at {comp.group(1).strip() if comp else 'GoodCo'}. "
+                "I built Budget Bot \u2014 fast."
+            )
+            out = CoverLetterOutput(cover_letter=letter)
         with lock:
             calls[-1] += (time.monotonic(),)
         return out
@@ -319,7 +325,9 @@ def test_runner(real_pdf: bool):
 
     try:
         fits = [c for c in first_calls if c[0] == "FitDecisionOutput"]
-        check("5 fit calls", len(fits) == 5, str(len(fits)))
+        # Job 3 is closed: found BEFORE scoring, so it never gets a fit call.
+        check("4 fit calls (the closed job gets none)", len(fits) == 4, str(len(fits)))
+        check("no fit call for the closed job", 3 not in [c[1] for c in fits], str([c[1] for c in fits]))
         first_end = min(fits, key=lambda c: c[2])[-1]
         others_start = sorted(c[2] for c in fits)[1:]
         check("first fit call finished before the others started",
@@ -331,12 +339,16 @@ def test_runner(real_pdf: bool):
         check("job text is not in the shared system prompt",
               not re.search(r"Backend Engineer \d", fits[0][3]) and "job_id:" not in fits[0][3])
 
-        letters = [c for c in first_calls if c[0] != "FitDecisionOutput"]
-        check("the only other model call is the cover letter: nothing is asked about the resume",
-              letters and all(c[5] == {"cover_letter"} for c in letters),
-              str(sorted({(c[0], tuple(sorted(c[5]))) for c in letters})))
-        check("one call per picked, open job", sorted(c[1] for c in letters) == [1, 4],
-              str(sorted(c[1] for c in letters)))
+        other = [c for c in first_calls if c[0] != "FitDecisionOutput"]
+        letters = [c for c in other if c[0] == "CoverLetterOutput"]
+        checks = [c for c in other if c[0] == "CoverLetterCheckOutput"]
+        check("the other model calls are the cover letter and its fact-check only",
+              letters and checks and all(c[5] == {"cover_letter"} for c in letters)
+              and all(c[5] == {"supported", "problems"} for c in checks),
+              str(sorted({(c[0], tuple(sorted(c[5]))) for c in other})))
+        check("one letter per picked, open job and a fact-check for the letter that passed code checks",
+              sorted(c[1] for c in letters) == [1, 4] and sorted(c[1] for c in checks) == [1],
+              str(sorted(c[1] for c in letters)) + " / " + str(sorted(c[1] for c in checks)))
         system, user = letters[0][3], letters[0][4]
         resume_tex = personal.resume_tex_path().read_text(encoding="utf-8")
         check("cover letter prompt carries the base resume text and no editing instructions",
@@ -345,18 +357,25 @@ def test_runner(real_pdf: bool):
         check("cover letter prompt keeps the voice rules",
               "No em dashes" in system and "No AI-tell phrasing" in system and personal.first_name() in system)
 
-        check("result counters", (result.phase1_run, result.phase2_run, result.phase2_closed, result.failed) == (5, 1, 1, 1),
-              str((result.phase1_run, result.phase2_run, result.phase2_closed, result.failed, result.errors)))
-        check("preflight only for jobs heading to a cover letter", sorted(preflight_seen[:3]) == [1, 3, 4],
+        check("result counters",
+              (result.phase1_run, result.phase1_closed, result.phase2_run, result.phase2_closed, result.failed)
+              == (4, 1, 1, 0, 1),
+              str((result.phase1_run, result.phase1_closed, result.phase2_run, result.phase2_closed, result.failed, result.errors)))
+        # every job about to be scored is checked; the picked ones are checked again before the letter
+        check("liveness checked before scoring and again before the letter",
+              sorted(preflight_seen) == sorted([1, 2, 3, 4, 7, 1, 4, 4]),
               str(preflight_seen))
 
         rows = {j.id: j for j in session.query(JobModel).all()}
         check("poor fit not queued", rows[2].should_apply is False)
         check("internship not queued despite fit 5",
               rows[7].should_apply is False and rows[7].module3_fit_score == 5)
-        check("dead listing marked closed, no cover letter",
+        check("dead listing marked closed before scoring, no cover letter",
               rows[3].module4_closed_at is not None and rows[3].should_apply is False
-              and not rows[3].module3_cover_pdf_path)
+              and rows[3].module3_fit_score is None
+              and str(rows[3].module4_last_status).startswith("closed:posting_closed:")
+              and not rows[3].module3_cover_pdf_path,
+              repr((rows[3].module4_closed_at, rows[3].should_apply, rows[3].module3_fit_score, rows[3].module4_last_status)))
         check("picked job gets its cover letter",
               rows[1].module3_cover_pdf_path == str((Path(art.name) / "1" / "cover.pdf").resolve())
               and Path(rows[1].module3_cover_pdf_path).is_file())
@@ -375,7 +394,7 @@ def test_runner(real_pdf: bool):
               and not {"resume_tailored", "resume_pdf_path"} & set(manifest))
 
         check("a failed cover letter leaves the job queued with no cover path, then only it is retried",
-              [(c[0] == "FitDecisionOutput", c[1]) for c in second_calls] == [(False, 4)]
+              [(c[0], c[1]) for c in second_calls] == [("CoverLetterOutput", 4), ("CoverLetterCheckOutput", 4)]
               and again.phase2_run == 1 and bool(rows[4].module3_cover_pdf_path) and rows[4].should_apply,
               str([(c[0], c[1]) for c in second_calls]))
     finally:
@@ -428,6 +447,8 @@ def test_queued_selection():
             job.module3_fit_score = 4 if scored else None
             job.module3_resume_pdf_path = "/x/r.pdf" if paths else None
             job.module3_cover_pdf_path = "/x/c.pdf" if paths else None
+            if paths:
+                job.metadata_json = json.dumps({"stack": ["Python"], "_letter_checked_version": 1})
         session.commit()
         got = [j.id for j in m3query.list_jobs_for_module3(session, queued=True)]
         check("queued picks exactly the pending apply rows", got == [1, 2], str(got))
@@ -439,6 +460,7 @@ def test_queued_selection():
         new_job(session, 7, "NoResumePathCo")
         row = session.get(JobModel, 7)
         row.should_apply, row.module3_fit_score, row.module3_cover_pdf_path = True, 4, "/x/c.pdf"
+        row.metadata_json = json.dumps({"stack": ["Python"], "_letter_checked_version": 1})
         new_job(session, 8, "OldPathNoLetterCo")
         row = session.get(JobModel, 8)
         row.should_apply, row.module3_fit_score, row.module3_resume_pdf_path = True, 4, "/x/r.pdf"

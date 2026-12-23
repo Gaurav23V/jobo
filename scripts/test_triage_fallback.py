@@ -166,7 +166,7 @@ def inproc_run(argv, *, input=None, capture_output=None, text=None, timeout=None
 # --- scripted answers, shaped like the real ones -----------------------------------------
 
 FIT = {"fit_score": 4, "reasoning": "good fit", "highlighted_project_names": []}
-LETTER = {"cover_letter": "Dear hiring team, I would like to apply."}
+LETTER = {"cover_letter": "Dear hiring team,\n\nI am based in USA and work remotely. I am applying for the Backend Engineer role at Co."}
 LIMIT_LINE = "You've hit your session limit · resets 3:20am (Asia/Kolkata)"
 
 
@@ -821,9 +821,13 @@ def section_runner(root: Path) -> None:
     # (f) cover letters written by DeepSeek, fit by Sonnet: module3_model stays the fit model, log names both
     fresh_state(root)
     script("claude", [{**FIT_RULE, "resp": claude_ok(FIT)}, {"if": "CoverLetterOutput", "resp": claude_envelope_error(LIMIT_LINE)}])
-    script("opencode", [{"if": "CoverLetterOutput", "resp": oc_json(LETTER)}])
+    script("opencode", [{"if": "CoverLetterOutput", "resp": oc_json(LETTER)},
+                        {"if": "CoverLetterCheckOutput", "resp": oc_json({"supported": True, "problems": []})}])
     s = make_session(root, "f.db")
     add_jobs(s, [1, 2])
+    for row in s.query(JobModel).order_by(JobModel.id):
+        row.company_name, row.job_title = "Co", "Backend Engineer"
+    s.commit()
     log_lines: list[str] = []
 
     class Capture(logging.Handler):

@@ -75,6 +75,12 @@ VALID_STATUSES = {
     # link). The driver writes and sends that email (module4/email_apply.py);
     # the agent only reports the link on an EMAIL_APPLY: line.
     "email_apply",
+    # The live page or form says the role needs living in, being based in or work
+    # authorisation in another country/region (US-only remote, no visa sponsorship,
+    # clearance, a required "authorized to work in the US?" answer). A refusal, not a
+    # failure: the job is dropped permanently, no attempt is charged and it is never
+    # retried or claimed with a work authorisation/location the candidate does not have.
+    "not_eligible",
 }
 STATUS_EMAIL_APPLY = email_apply.STATUS
 EMAIL_APPLY_RE = re.compile(r"^EMAIL_APPLY:\s*(\S.*?)\s*$", re.MULTILINE)
@@ -837,7 +843,11 @@ def _made_up_value_refusal(
     label = listed[1] if listed else ("" if index else field_hint)
     facts = personal.candidate_facts() + "\n" + json.dumps(personal.candidate())
     kind = made_up_values.refusal(label, value, facts)
-    return made_up_values.agent_message(kind, label, value) if kind else ""
+    if kind:
+        return made_up_values.agent_message(kind, label, value)
+    from policy import eligibility_claims
+
+    return eligibility_claims.refusal(label, value, facts)
 
 
 # Whole words only: Blueyonder 2502 (GHO-115), a password-manager company,

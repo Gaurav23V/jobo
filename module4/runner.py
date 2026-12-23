@@ -56,6 +56,13 @@ from policy import employer_blocklist, model_limits, paused_sites, personal
 
 logger = logging.getLogger(__name__)
 
+
+def _letter_checked(job) -> bool:
+    """True when this row's cover letter passed the honesty checks (or predates metadata)."""
+    from module3 import letter_check
+
+    return letter_check.is_checked_metadata(job.metadata_json)
+
 # Failure signatures meaning "the agent ran out of room", not "this job is
 # impossible". A retry after one of these needs MORE budget, not less - the
 # old behaviour halved it, which guaranteed a repeat. Observed on 2026-09-02:
@@ -304,6 +311,9 @@ class Module4Result:
     # A job cut off by a model quota error after the agent had acted on the page
     # (module4/sent_park.py): parked, no attempt charged, not replayed without a person.
     sent_parked: int = 0
+    # Jobs the live page/form showed the candidate cannot do from India (another
+    # country's work authorisation or residence): dropped permanently, no retry, no attempt.
+    not_eligible: int = 0
     # Jobs that now wait for a person (module4/needs_you.py): a question the facts cannot
     # answer, a captcha or bot wall, a sign-in jobo cannot do, a possibly-sent application.
     # Listed, never charged, never retried until `jobo needs ...` clears them. The older
@@ -374,6 +384,16 @@ class HealthVerdict:
 # exited cleanly. Tuned to catch "the machinery is broken" without firing on
 # an ordinary run where a few hard ATS portals beat us.
 UNHEALTHY_FAILURE_RATIO = 0.5
+
+
+def record_not_eligible(session, job, detail: str, *, dry_run: bool = False) -> None:
+    """The live page/form showed a location or work-authorisation restriction.
+
+    Refusal, not a failure: the job is dropped permanently (no retry), no attempt
+    is charged, and the status keeps the evidence (outcome skipped_by_policy).
+    """
+    persist.mark_status(session, job, f"not_eligible:{detail[:600]}", dry_run=dry_run)
+    persist.drop_permanently(session, job, dry_run=dry_run)
 
 
 def health_verdict(result: "Module4Result") -> HealthVerdict:
@@ -997,10 +1017,11 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         # Cheap dead-listing preflight BEFORE spawning an agent. On the
         # 2026-09-01 run, 31 of 63 attempted jobs (49%) turned out to be
         # closed LinkedIn postings, each costing a full ~2min agent spawn to
-        # discover. One HTTP GET answers the same question in ~1s.
-        # Deliberately conservative: only LinkedIn URLs, only an exact known
-        # phrase, and anything ambiguous falls through to the agent (see
-        # module4/preflight.py), so this can never cause a missed application.
+        # discover. One HTTP GET answers the same question in ~1s. LinkedIn
+        # listings use the exact-phrase check; other URLs read the employer
+        # page / public job JSON (module2/posting_check.py). Anything
+        # ambiguous or unreadable falls through to the agent, so this can
+        # never cause a missed application.
         pf = (
             preflight.PreflightResult(closed=False, reason="preflighted when routed")
             if worker is not None and worker.already_preflighted
@@ -1065,11 +1086,14 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             continue
 
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not cover:
-            # Triage has not written it yet (both models were out, or the cover letter call
-            # failed). Nothing about the form: not charged, and the next triage writes it.
+        if not cover or not _letter_checked(job):
+            # Triage has not written it yet, or it is an old letter written before the
+            # honesty checks. Nothing about the form: not charged, and the next triage
+            # writes a checked letter.
             result.attempted -= 1
-            result.details.append(f"job_id={jid}: SKIPPED (no cover letter written yet, attempt not counted)")
+            result.details.append(
+                f"job_id={jid}: SKIPPED (no checked cover letter written yet, attempt not counted)"
+            )
             continue
         # Every application uploads the one final resume, as the file is now. The row's
         # module3_resume_pdf_path (an old per-job resume) is never read.
@@ -1355,6 +1379,14 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             # after those burned ~2h of a 4h window on the 2026-09-01 run.
             # The wait itself happens before the next job on the same host.
             _note_submission(pace_url)
+        elif outcome.status == "not_eligible":
+            # The live page/form said the role needs living in, being based in or work
+            # authorisation in another country/region. Refuse, drop for good, charge nothing:
+            # never claim a work authorisation or location the candidate does not have.
+            record_not_eligible(session, job, outcome.detail, dry_run=dry_run)
+            result.not_eligible += 1
+            result.details.append(f"job_id={jid}: NOT ELIGIBLE ({outcome.detail[:160]})")
+            logger.info("[%s] NOT ELIGIBLE - location/work-authorisation restriction found.", jid)
         elif outcome.status in ("closed", "already_applied"):
             # Terminal but NOT a submission. These were counted into
             # result.submitted until 2026-09-02, which inflated the run

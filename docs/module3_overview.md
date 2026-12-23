@@ -140,7 +140,11 @@ Re-run **both** phases for selected rows: ignore the skip rules above, call the 
 
 ## First API call – fit
 
-**Inputs:** A **compact profile** (`context_loader.build_fit_profile`: everything before `# Projects` verbatim, then one line per project: name, stack, first sentence) sent as the cached system prompt, plus a **job bundle** built from the row: `company_name`, `job_title`, `location`, `job_url`, `source_platform`, and `metadata_json` (pretty-printed JSON string of the enriched object).
+**Before the call:** a closed-posting check runs first (`module2/posting_check.py`): a closed posting is marked closed (`posting_closed: <evidence>`) and never reaches the model. For sources that rewrite postings (jobfound) the employer's own page / public job JSON is read and stored as `metadata_json["_employer_page"]`; the bundle keeps it in its own `employer_page` section and the fit prompt says that text and its application questions win over the board summary. An unreadable page (403, 429, timeout, JS shell) is neither closed nor restricted.
+
+**Inputs:** A **compact profile** (`context_loader.build_fit_profile`: everything before `# Projects` verbatim, then one line per project: name, stack, first sentence) sent as the cached system prompt, plus a **job bundle** built from the row: `company_name`, `job_title`, `location`, `job_url`, `source_platform`, `metadata_json` (pretty-printed JSON string of the enriched object), and the separate `employer_page` section when present.
+
+The fit prompt has a **location eligibility hard exclusion** (`policy/location_rules.py` is the high-precision code safety net that can only add a restriction, never remove one): a posting that requires living in, being based in or work authorisation in another country or region scores 0-1, sets `location_restricted=true` with `location_evidence`, and names it in reasoning. A foreign company, USD pay, US offices/benefits, overlap hours or a bare board country label are not restrictions; a posting that does not say whether the candidate's country is allowed is treated as allowed.
 
 **Outputs (logical):**
 
@@ -152,11 +156,13 @@ Re-run **both** phases for selected rows: ignore the skip rules above, call the 
 
 ## Second API call – cover letter (only if `should_apply` is true)
 
-**Inputs:** Job bundle (as above), the **resume's LaTeX source** (`personal/resume.tex`, facts only; in the cached system prompt with the introduction) and **resolved project excerpts** (the sections of only the highlighted projects).
+**Inputs:** Job bundle (as above), the **resume's LaTeX source** (`personal/resume.tex`, facts only; in the cached system prompt with the introduction) and **resolved project excerpts** (the sections of only the highlighted projects). The introduction is passed through `context_loader.get_letter_intro_markdown`: "What I'm Looking For" and the job search criteria (pay, currency, visa, country priority) never reach the letter prompt.
 
 **Output:** `cover_letter` – plain text or Markdown, converted to PDF with `pandoc`. Em and en dashes are replaced in code before conversion.
 
-Before this call, `module4/preflight.py` checks whether the LinkedIn listing is already closed; a provably closed job is marked closed and gets no cover letter.
+**Checks before a PDF exists:** code (`module3/letter_check.py`) requires a greeting, the exact company name and role title, a plain statement that the candidate is based in their country and works remotely, and rejects banned flattery/automation phrases, pay/currency/salary words, company-nationality preferences, placeholders, and duration/frequency claims not in the candidate sources. Then one model **fact-check** pass (`CoverLetterCheckOutput`: `supported`, `problems`) compares every claim with the resume, excerpts and introduction and the employer/role claims with the posting. Any problem goes back to the model in a retry prompt that names it (up to two retries, `MAX_LETTER_ATTEMPTS = 3`); a letter that still fails is not written (no PDF, job stays queued). The PDF gets the candidate's name and contact line from `personal/candidate.json` at the top and page numbering is disabled.
+
+Before this call, `module4/preflight.py` checks the posting again (a saved expired JSON-LD `validThrough`, then the listing page); a provably closed job is marked closed and gets no cover letter.
 
 **LLM backend:** `module3/llm.py` sends both calls to Claude Code (`claude -p` with tools, MCP, settings and slash commands off, `--json-schema` for the reply). `JOBO_LLM_BACKEND` may be unset or `claude`; the old Hermes backend was removed after commit `df19a5c` and any other value is an error. The fit phase runs one call first so the shared system prompt is cached before the parallel calls start.
 

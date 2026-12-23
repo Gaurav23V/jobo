@@ -379,15 +379,14 @@ class ApplyStubs(Patch):
         self.set(submission_audit, "write_audit_record", lambda **k: None)
         self.set(upload_names, "prepare", lambda jid, path, kind: path)
         self.set(linkedin_session, "confirm_signed_out", _boom("feed probe"))
-        real_preflight = preflight.check_job_open
-
         def pf(url, **k):
             with self.lock:
                 if preflight._is_linkedin_job_url(url):
                     self.preflight_calls.append((url, "fetch"))
                     return preflight.PreflightResult(closed=False, reason="stub", checked=True)
-                # The real function, which must answer without any fetch.
-                r = real_preflight(url, **k)
+                # Non-LinkedIn pages are checked offline here; production reads the
+                # employer page / public job JSON (module2/posting_check.py).
+                r = preflight.PreflightResult(closed=False, reason="not a LinkedIn job URL", checked=False)
                 self.preflight_calls.append((url, r.reason))
                 return r
 

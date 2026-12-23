@@ -304,7 +304,9 @@ def _fill_from_guest(
         return None
     if guest.closed:
         logger.info("LinkedIn guest page says closed url=%s", job_url)
-        return ExtractedPageText(error="posting_closed")
+        return ExtractedPageText(
+            error='posting_closed: LinkedIn says "no longer accepting applications"'
+        )
     structured = getattr(guest, "structured", None) or structured
     merged = dict(
         title=title if _scrape_field_present(title) else guest.title,
@@ -429,6 +431,17 @@ class JobTab:
         self.page = None
 
 
+def _closed_page_phrase(page: Page) -> Optional[str]:
+    """LinkedIn's closed-posting wording on the rendered page, if present."""
+    try:
+        raw = page.content()
+    except Exception:
+        return None
+    from module2 import posting_check
+
+    return posting_check.linkedin_closed_phrase(raw)
+
+
 def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
     page = tab.blank()
     try:
@@ -441,12 +454,17 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
         if "challenge" in u or "checkpoint" in u:
             return ExtractedPageText(error="linkedin_checkpoint_or_challenge")
 
-        # Dead postings: explicit 404 or LinkedIn's expired-job redirect to search.
+        # Dead postings: LinkedIn's closed wording (also on a 404 page), an expired-job
+        # redirect, or a plain 404. Closed wording is recorded as posting_closed with the
+        # evidence, apart from a bare posting_not_found_404.
+        closed_phrase = _closed_page_phrase(page)
+        if closed_phrase:
+            return ExtractedPageText(error=f'posting_closed: LinkedIn page says "{closed_phrase}"')
         status = resp.status if resp is not None else None
         if status == 404:
             return ExtractedPageText(error="posting_not_found_404")
         if "expired_jd_redirect" in page.url:
-            return ExtractedPageText(error="posting_expired_redirect")
+            return ExtractedPageText(error="posting_closed: LinkedIn expired-job redirect")
 
         title: Optional[str] = None
         company: Optional[str] = None

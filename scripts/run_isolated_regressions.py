@@ -70,7 +70,7 @@ SUITES = (
     'test_uploader_guard', 'test_uploader', 'test_blocklist_runner_gate',
     'test_browser_recovery', 'test_upload_stability', 'test_form_widget_types',
     'test_field_clear', 'test_closed_not_applied',
-    'test_provider_outage_accounting', 'test_module3_triage',
+    'test_provider_outage_accounting', 'test_module3_triage', 'test_india_fit',
     'test_apply_token_controls', 'test_dropdown_shapes',
     'test_avature_school', 'test_google_forms', 'test_otp_sender_guard',
     'test_otp_employer_brand', 'test_otp_workday_activation',

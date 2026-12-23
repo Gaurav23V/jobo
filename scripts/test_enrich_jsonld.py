@@ -333,8 +333,11 @@ def test_fetch() -> None:
           and r2.title == "Platform Engineer at Hooli Cloud", repr(r2))
     r3 = page_fetch.extract_job_page(url, get=getter("<html><body><div id=root></div></body></html>"))
     check("JS shell page -> empty_page error", r3.error == "empty_page")
-    check("404 / 500 / network error",
-          page_fetch.extract_job_page(url, get=getter("", 404)).error == "posting_not_found_404"
+    check("404 / 410 are posting_closed with evidence; 500 / network error are not closed",
+          page_fetch.extract_job_page(url, get=getter("", 404)).error
+          == "posting_closed: employer page answered HTTP 404"
+          and page_fetch.extract_job_page(url, get=getter("", 410)).error
+          == "posting_closed: employer page answered HTTP 410"
           and page_fetch.extract_job_page(url, get=getter("", 500)).error == "http_500"
           and page_fetch.extract_job_page(url, get=lambda u: (_ for _ in ()).throw(httpx.ConnectError("down"))).error.startswith("fetch_failed"))
     def getter_at(html, final, status=200):
@@ -347,9 +350,16 @@ def test_fetch() -> None:
         "board listing, different path": "https://boards.example.com/acme",
         "same path with ?error=true": gh + "?error=true",
     }
-    for label, final in closed_cases.items():
-        check(f"redirect away: {label} -> posting_closed",
-              page_fetch.extract_job_page(gh, get=getter_at(ok_html, final)).error == "posting_closed", final)
+    check("redirect away with ?error=true is a second sign -> posting_closed",
+          page_fetch.extract_job_page(gh, get=getter_at(
+              ok_html, "https://boards.example.com/acme?error=true")).error.startswith("posting_closed:"))
+    check("redirect to a general careers page alone -> redirected_away, NOT closed",
+          page_fetch.extract_job_page(gh, get=getter_at(
+              ok_html, "https://boards.example.com/acme")).error == "redirected_away")
+    check("redirect to a general careers page that says the job is filled -> posting_closed",
+          page_fetch.extract_job_page(gh, get=getter_at(
+              ok_html.replace("</body>", "<p>This position has been filled.</p></body>"),
+              "https://boards.example.com/acme")).error.startswith("posting_closed:"))
     for label, final in {"same url": gh, "trailing slash": gh + "/", "tracking query": gh + "?utm_source=x",
                          "http -> https": gh.replace("https", "http"), "deeper path (/apply)": gh + "/apply"}.items():
         r4 = page_fetch.extract_job_page(gh, get=getter_at(ok_html, final))
@@ -364,18 +374,18 @@ def test_fetch() -> None:
         r7 = page_fetch.extract_job_page(req, get=getter_at(ok_html, final))
         check(f"no redirect: {label} -> not closed", r7.error is None, repr((r7.error, req, final)))
     check("bare ?error= after a redirect -> closed",
-          page_fetch.extract_job_page(gh, get=getter_at(ok_html, gh + "?error=")).error == "posting_closed")
+          page_fetch.extract_job_page(gh, get=getter_at(ok_html, gh + "?error=")).error.startswith("posting_closed:"))
     num = "https://boards.example.com/jobs/12"
-    check("/jobs/12 -> /jobs/123 is another page -> closed",
-          page_fetch.extract_job_page(num, get=getter_at(ok_html, num + "3")).error == "posting_closed")
+    check("/jobs/12 -> /jobs/123 is another page without a second sign -> not closed",
+          page_fetch.extract_job_page(num, get=getter_at(ok_html, num + "3")).error == "redirected_away")
     check("/jobs/12 -> /jobs/12/apply and /jobs/12/ stay open",
           all(page_fetch.extract_job_page(num, get=getter_at(ok_html, f)).error is None for f in (num + "/apply", num + "/")))
-    check("/jobs/12 -> /en/jobs/12 (language prefix) is reported closed (fails safe)",
-          page_fetch.extract_job_page(num, get=getter_at(ok_html, "https://boards.example.com/en/jobs/12")).error == "posting_closed")
+    check("/jobs/12 -> /en/jobs/12 (language prefix) alone is redirected_away, not closed",
+          page_fetch.extract_job_page(num, get=getter_at(ok_html, "https://boards.example.com/en/jobs/12")).error == "redirected_away")
     check("requested trailing slash vs final without", page_fetch.extract_job_page(
         gh + "/", get=getter_at(ok_html, gh)).error is None)
     plog = _capture("module2.page_fetch")
-    page_fetch.extract_job_page(gh, get=getter_at(ok_html, "https://boards.example.com/acme?error=true"))
+    page_fetch.extract_job_page(gh, get=getter_at(ok_html, "https://boards.example.com/acme"))
     page_fetch.extract_job_page(gh, get=getter(" ", 500))
     check("page_fetch logs the fetch, the closed redirect and the HTTP error",
           any("plain fetch starting" in m for m in plog) and any("redirected away" in m for m in plog)

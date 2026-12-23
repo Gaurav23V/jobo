@@ -16,15 +16,14 @@ Deliberately conservative
 A false "closed" verdict means silently skipping a job the user could have applied to,
 which is far worse than wasting two minutes. So:
 
-  * only LinkedIn job URLs are ever checked (the phrasing below is LinkedIn's;
-    external ATS portals word it a hundred different ways)
-  * a job is called closed ONLY on an exact known LinkedIn phrase
-  * anything ambiguous - network error, redirect, login wall, unexpected
-    markup, empty body - returns UNKNOWN, and UNKNOWN always falls through to
-    the agent
-  * the sanity check requires the page to actually look like a job posting
-    before a "closed" verdict is trusted, so a login/error page containing
-    stray words can't produce a false positive
+  * LinkedIn job URLs: the exact known LinkedIn phrases, on a page that looks
+    like a real posting (a login/error page containing stray words can't trip it)
+  * every other URL: the same employer-page checks Module 3 uses
+    (module2/posting_check.py: HTTP 404/410, a closed/filled page, an expired
+    JSON-LD validThrough, a job missing from the ATS's public job API)
+  * anything ambiguous - network error, 403/429/5xx, redirect alone, login wall,
+    unexpected markup, empty body - returns UNKNOWN and falls through to the agent
+  * LinkedIn 404/410 is never closed (LinkedIn serves those to bots on live postings)
 
 In short: this can only ever save time on jobs that are provably dead. It
 cannot cause a missed application.
@@ -94,10 +93,23 @@ def _strip_markup(html: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def check_job_open(url: str, *, timeout: float = FETCH_TIMEOUT_SEC) -> PreflightResult:
-    """One cheap GET to decide whether a LinkedIn posting is provably closed."""
+def check_job_open(url: str, *, timeout: float = FETCH_TIMEOUT_SEC, get=None) -> PreflightResult:
+    """One cheap read to decide whether a posting is provably closed.
+
+    LinkedIn listings use the conservative phrase check below; any other URL uses
+    module2/posting_check.py (employer page / public job JSON)."""
     if not _is_linkedin_job_url(url):
-        return PreflightResult(closed=False, reason="not a LinkedIn job URL", checked=False)
+        from module2 import posting_check
+
+        try:
+            chk = posting_check.check_posting(url, get=get)
+        except Exception as e:  # an unreadable or malformed URL is never "closed"
+            return PreflightResult(closed=False, reason=f"check failed: {e}", checked=False)
+        return PreflightResult(
+            closed=bool(chk.closed),
+            reason=chk.evidence or chk.reason or "no closed marker found",
+            checked=bool(chk.checked),
+        )
 
     req = urllib.request.Request(
         url,

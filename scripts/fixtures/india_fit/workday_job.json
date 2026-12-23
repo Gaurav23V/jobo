@@ -1,0 +1,17 @@
+{"jobPostingInfo": {
+  "id": "d54934a329d01001ac55cfec33190000",
+  "title": "Scientist, Scientific Data Engineer",
+  "jobDescription": "<p>At Example Bio, every patient counts. The Scientific Data Engineer builds reliable data pipelines and maintains governance, quality and security practices for analysis-ready scientific datasets.</p><h2>Where You'll Work</h2><p>This is a fully remote role. It can be performed effectively from anywhere while staying connected to your Example Bio team and community. Occasional travel for team meetings is expected.</p><p>Highlights of our U.S. offerings include comprehensive medical, dental and vision coverage.</p>",
+  "location": "Research Development Lab - New Hampshire",
+  "postedOn": "Posted 13 Days Ago",
+  "startDate": "2026-12-10",
+  "timeType": "Full time",
+  "jobReqId": "R3918",
+  "jobPostingId": "Scientist--Scientific-Data-Engineer_R3918",
+  "jobPostingSiteId": "EXTERNAL",
+  "country": {"descriptor": "United States of America", "id": "bc33aa3152ec42d4995f4791a106ed09"},
+  "canApply": true,
+  "posted": true,
+  "jobRequisitionLocation": {"descriptor": "Research Development Lab - New Hampshire", "country": {"descriptor": "United States of America", "alpha2Code": "US"}},
+  "remoteType": "Remote"
+}, "hiringOrganization": {"name": "Example Bio"}}

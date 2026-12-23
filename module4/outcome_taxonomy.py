@@ -47,6 +47,7 @@ _POLICY_PREFIXES = (
     "paused",
     "linkedin_signed_out",
     "blocked_employer",
+    "not_eligible",
 )
 
 

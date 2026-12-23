@@ -720,7 +720,11 @@ def build_status(
         }
     tr = counters("triage")
     if "Attempted" in tr:
-        st.triage = {"scored": tr.get("Phase 1 run", 0), "failed": tr.get("Failed", 0), "good_fits": None}
+        st.triage = {
+            "scored": tr.get("Phase 1 run", 0), "failed": tr.get("Failed", 0), "good_fits": None,
+            # Pressing dead postings found before scoring (their own counter line).
+            "closed": tr.get("Closed (dead listing)", 0),
+        }
     ap = counters("apply")
     if "Attempted" in ap:
         st.apply = {
@@ -899,6 +903,8 @@ def render_text(st: RunStatus, extra_problems: list[str] | None = None) -> str:
         bits = []
         if t["scored"] is not None:
             bits.append(f"scored {t['scored']}")
+        if t.get("closed"):
+            bits.append(f"{t['closed']} closed (dead listing)")
         if t["failed"]:
             bits.append(f"{t['failed']} failed")
         if t["good_fits"] is not None:

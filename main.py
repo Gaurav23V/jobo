@@ -166,6 +166,8 @@ def enrich(quiet: bool, dry_run: bool, force: bool, job_id: int | None = None):
         click.echo(f"  Attempted: {result.attempted}")
         click.echo(f"  Succeeded: {result.succeeded}")
         click.echo(f"  Failed: {result.failed}")
+        if result.closed:
+            click.echo(f"  Closed (dead job): {result.closed}")
         if result.errors:
             click.echo(f"  Error lines: {len(result.errors)}")
             for e in result.errors[:20]:
@@ -269,8 +271,8 @@ def triage(
         click.echo(f"  Phase 1 skipped: {result.phase1_skipped}")
         click.echo(f"  Phase 2 run: {result.phase2_run}")
         click.echo(f"  Phase 2 skipped: {result.phase2_skipped}")
-        if result.phase2_closed:
-            click.echo(f"  Phase 2 closed (dead listing, no cover letter written): {result.phase2_closed}")
+        if result.closed_total:
+            click.echo(f"  Closed (dead listing): {result.closed_total}")
         click.echo(f"  Failed: {result.failed}")
         if result.auth_failures or result.auth_skipped:
             click.echo(
@@ -403,6 +405,8 @@ def apply(
         click.echo(f"  Attempted:          {result.attempted}")
         click.echo(f"  APPLICATIONS SENT:  {result.submitted}   <- real submissions")
         click.echo(f"  Closed (dead job):  {result.closed}")
+        if getattr(result, "not_eligible", 0):
+            click.echo(f"  Not eligible:       {result.not_eligible}")
         click.echo(f"  Already applied:    {result.already_applied}")
         click.echo(f"  Failed:             {result.failed}")
         if result.dropped:

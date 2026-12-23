@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 
+from policy import eligibility_claims
 from policy import made_up_values as rules
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -52,7 +53,11 @@ def check_tool_call(tool_name: str, args: dict | None, ref_name) -> str | None:
     # "combobox Pin Code" -> "Pin Code": the role word is not part of the label.
     label = name.split(" ", 1)[1] if " " in name else name
     text = str(args.get("text") or "")
-    kind = rules.refusal(label, text, facts_text())
-    if not kind:
-        return None
-    return "BLOCKED by jobo: " + rules.agent_message(kind, label, text)
+    facts = facts_text()
+    kind = rules.refusal(label, text, facts)
+    if kind:
+        return "BLOCKED by jobo: " + rules.agent_message(kind, label, text)
+    claim = eligibility_claims.refusal(label, text, facts)
+    if claim:
+        return "BLOCKED by jobo: " + claim
+    return None
