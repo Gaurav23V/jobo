@@ -64,7 +64,7 @@ _SPONSOR_LABEL = re.compile(r"\b(?:sponsor(?:ship)?|visa)\b", re.I)
 LOCATION_LABEL = re.compile(
     r"\b(?:current\s+location|location|city|country|residence|residing|resident|"
     r"based\s+in|located\s+in|where\s+are\s+you\s+(?:based|located)|place\s+of\s+residence|"
-    r"home\s+address\s+country)\b",
+    r"home\s+address\s+country|do\s+you\s+(?:live|reside)|live\s+in|reside\s+in)\b",
     re.I,
 )
 _NOT_LOCATION = re.compile(
@@ -74,7 +74,8 @@ _NOT_LOCATION = re.compile(
 )
 
 _AFFIRM = re.compile(
-    r"^\s*(?:yes|y|true|1|authori[sz]ed|eligible|citizen|permanent\s+resident|green\s+card)\b",
+    r"^\s*(?:yes|y|true|1|i\s+am\s+(?:legally\s+)?(?:authori[sz]ed|eligible|a\s+citizen)|"
+    r"authori[sz]ed|eligible|citizen|permanent\s+resident|green\s+card)\b",
     re.I,
 )
 _NO_WORD = re.compile(r"^\s*(?:no|n|false|0)\b", re.I)
@@ -176,9 +177,13 @@ def refusal(label: str, value: str, facts: str) -> str:
     if LOCATION_LABEL.search(label) and not _NOT_LOCATION.search(label):
         named = _countries_in(value)
         foreign = {c for c in named if c != home}
-        states = bool(_US_STATE_RE.search(value)) and home != "us"
-        if (foreign or states) and not _facts_contain(facts, value):
-            place = ", ".join(sorted(foreign)) or "a US state"
+        # "Do you live in the United States?" -> "Yes" claims residence there.
+        label_foreign = {c for c in _countries_in(label) if c != home}
+        claimed_yes = bool(label_foreign and _AFFIRM.search(value))
+        home_mentioned = bool(home and (home in named or _PATTERNS[home].search(value)))
+        states = bool(_US_STATE_RE.search(value)) and home != "us" and not home_mentioned
+        if (foreign or label_foreign if claimed_yes else foreign or states) and not _facts_contain(facts, value):
+            place = ", ".join(sorted(set(foreign) | (label_foreign if claimed_yes else set()))) or "a US state"
             return (
                 f"the field {label.strip()!r} is a location/residence field and {value!r} claims "
                 f"a location ({place}) the candidate does not have (the candidate facts place "

@@ -56,6 +56,13 @@ from policy import employer_blocklist, model_limits, paused_sites, personal
 
 logger = logging.getLogger(__name__)
 
+
+def _letter_checked(job) -> bool:
+    """True when this row's cover letter passed the honesty checks (or predates metadata)."""
+    from module3 import letter_check
+
+    return letter_check.is_checked_metadata(job.metadata_json)
+
 # Failure signatures meaning "the agent ran out of room", not "this job is
 # impossible". A retry after one of these needs MORE budget, not less - the
 # old behaviour halved it, which guaranteed a repeat. Observed on 2026-09-02:
@@ -1010,10 +1017,11 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         # Cheap dead-listing preflight BEFORE spawning an agent. On the
         # 2026-09-01 run, 31 of 63 attempted jobs (49%) turned out to be
         # closed LinkedIn postings, each costing a full ~2min agent spawn to
-        # discover. One HTTP GET answers the same question in ~1s.
-        # Deliberately conservative: only LinkedIn URLs, only an exact known
-        # phrase, and anything ambiguous falls through to the agent (see
-        # module4/preflight.py), so this can never cause a missed application.
+        # discover. One HTTP GET answers the same question in ~1s. LinkedIn
+        # listings use the exact-phrase check; other URLs read the employer
+        # page / public job JSON (module2/posting_check.py). Anything
+        # ambiguous or unreadable falls through to the agent, so this can
+        # never cause a missed application.
         pf = (
             preflight.PreflightResult(closed=False, reason="preflighted when routed")
             if worker is not None and worker.already_preflighted
@@ -1078,11 +1086,14 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             continue
 
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not cover:
-            # Triage has not written it yet (both models were out, or the cover letter call
-            # failed). Nothing about the form: not charged, and the next triage writes it.
+        if not cover or not _letter_checked(job):
+            # Triage has not written it yet, or it is an old letter written before the
+            # honesty checks. Nothing about the form: not charged, and the next triage
+            # writes a checked letter.
             result.attempted -= 1
-            result.details.append(f"job_id={jid}: SKIPPED (no cover letter written yet, attempt not counted)")
+            result.details.append(
+                f"job_id={jid}: SKIPPED (no checked cover letter written yet, attempt not counted)"
+            )
             continue
         # Every application uploads the one final resume, as the file is now. The row's
         # module3_resume_pdf_path (an old per-job resume) is never read.

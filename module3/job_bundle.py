@@ -61,8 +61,8 @@ def build_job_bundle_text(job: JobModel) -> str:
         f"job_id: {job.id}",
         f"company_name: {job.company_name or ''}",
         f"job_title: {job.job_title or ''}",
-        'location (job-board label; a bare country such as "USA" is NOT a stated requirement): '
-        f"{job.location or ''}",
+        f"location: {job.location or ''}",
+        '  (job-board label only; a bare country such as "USA" is NOT a stated requirement)',
         f"job_url: {job.job_url}",
         f"source_platform: {job.source_platform or ''}",
         "",

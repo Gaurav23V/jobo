@@ -447,6 +447,8 @@ def test_queued_selection():
             job.module3_fit_score = 4 if scored else None
             job.module3_resume_pdf_path = "/x/r.pdf" if paths else None
             job.module3_cover_pdf_path = "/x/c.pdf" if paths else None
+            if paths:
+                job.metadata_json = json.dumps({"stack": ["Python"], "_letter_checked_version": 1})
         session.commit()
         got = [j.id for j in m3query.list_jobs_for_module3(session, queued=True)]
         check("queued picks exactly the pending apply rows", got == [1, 2], str(got))
@@ -458,6 +460,7 @@ def test_queued_selection():
         new_job(session, 7, "NoResumePathCo")
         row = session.get(JobModel, 7)
         row.should_apply, row.module3_fit_score, row.module3_cover_pdf_path = True, 4, "/x/c.pdf"
+        row.metadata_json = json.dumps({"stack": ["Python"], "_letter_checked_version": 1})
         new_job(session, 8, "OldPathNoLetterCo")
         row = session.get(JobModel, 8)
         row.should_apply, row.module3_fit_score, row.module3_resume_pdf_path = True, 4, "/x/r.pdf"

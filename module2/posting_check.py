@@ -63,7 +63,6 @@ LINKEDIN_CLOSED_PHRASES = (
     "no longer accepting applications",
     "not currently accepting applications",
     "this job is no longer available",
-    "no longer available",
     "this job has been closed",
     "applications are no longer being accepted",
 )
@@ -97,7 +96,6 @@ CLOSED_PAGE_PHRASES = (
     "position no longer available",
     "applications are closed",
     "vacancy has been closed",
-    "no longer available",
 )
 
 _USER_AGENT = USER_AGENT
@@ -168,6 +166,20 @@ class EmployerPage:
         if not isinstance(clean.get("questions"), list):
             clean["questions"] = [str(q) for q in (clean.get("questions") or []) if q]
         return cls(**clean)
+
+
+def _clear_content(page: "EmployerPage") -> None:
+    """A read error means no text we can trust: drop the fields a wrong page left.
+
+    A redirect to a general careers page can still contain another role's text
+    ("Remote - US", a description). That text must never score this job or be
+    shown to the model as the employer's posting.
+    """
+    page.readable = False
+    page.source = page.api = ""
+    page.title = page.company = page.location = page.employment_type = page.remote = ""
+    page.description = page.page_text = page.applicant_locations = page.valid_through = ""
+    page.questions = []
 
 
 # ---------------------------------------------------------------------------
@@ -309,9 +321,17 @@ def _ats_target(url: str) -> Optional[dict[str, Any]]:
         if rest and re.fullmatch(r"[a-z]{2}(?:-[A-Z]{2})?", rest[0]):
             rest = rest[1:]
         if len(rest) >= 3 and rest[1] == "job":
+            # /apply links append a step to the posting path; the job JSON path
+            # does not include it (a 404 there would wrongly look closed).
+            path = list(rest[2:])
+            while path and (
+                path[-1].lower() in {"apply", "login", "autofill", "autofillwithresume"}
+                or path[-1].lower().startswith("apply-")
+            ):
+                path.pop()
             return {
                 "kind": "workday", "host": host, "tenant": m.group("tenant"),
-                "site": rest[0], "job_path": "/".join(rest[2:]),
+                "site": rest[0], "job_path": "/".join(path),
             }
 
     if host == "jobs.smartrecruiters.com" and len(segs) >= 2:
@@ -724,17 +744,31 @@ def read_employer_page(
     if not str(url or "").strip():
         page.error = "no url"
         return page
-    if page_fetch.is_linkedin_url(url):
-        return _read_linkedin_guest(url, page, guest_fetch=guest_fetch)
+    try:
+        if page_fetch.is_linkedin_url(url):
+            page = _read_linkedin_guest(url, page, guest_fetch=guest_fetch)
+            if page.error:
+                _clear_content(page)
+            return page
 
-    # Public job JSON first when the URL names a known ATS; a 404 / missing job there
-    # is proof of closure, while an unavailable/blocked API falls through to HTML.
-    if _try_public_api(url, get, page):
+        # Public job JSON first when the URL names a known ATS; a 404 / missing job there
+        # is proof of closure, while an unavailable/blocked API falls through to HTML.
+        if _try_public_api(url, get, page):
+            return page
+        # Reset any partial API fill before the HTML read (page.source/api only set on success).
+        if not page.closed:
+            page.source = page.api = ""
+        page = _read_html(url, get, today, page)
+    except Exception as e:  # a malformed URL or parser failure is never "closed"
+        logger.info("posting_check: read failed %s: %s", str(url)[:160], e)
+        page.readable = False
+        page.error = f"fetch_failed: {e}"
+        page.closed = None
+        _clear_content(page)
         return page
-    # Reset any partial API fill before the HTML read (page.source/api only set on success).
-    if not page.closed:
-        page.source = page.api = ""
-    return _read_html(url, get, today, page)
+    if page.error:
+        _clear_content(page)
+    return page
 
 
 @dataclass
@@ -791,7 +825,10 @@ def check_posting(
             return PostingCheck(closed=True, evidence=ev.record(), checked=True, reason=ev.detail, code=ev.code)
         return PostingCheck(closed=False, checked=True, reason="no closed marker found")
 
-    page = read_employer_page(url, get=get, today=today, guest_fetch=guest_fetch)
+    try:
+        page = read_employer_page(url, get=get, today=today, guest_fetch=guest_fetch)
+    except Exception as e:
+        return PostingCheck(closed=False, checked=False, reason=f"fetch failed: {e}")
     if page.closed:
         return PostingCheck(
             closed=True, evidence=page.closed.record(), checked=True,
@@ -803,13 +840,19 @@ def check_posting(
     )
 
 
-def page_restriction_evidence(page: Optional[EmployerPage]) -> Optional[str]:
-    """High-precision location restriction from a page's own text/questions (never location alone)."""
+def page_restriction_evidence(
+    page: Optional[EmployerPage], *, home_country: str = "India"
+) -> Optional[str]:
+    """High-precision location restriction from a page's own text (never location alone).
+
+    Application questions are deliberately not scanned here; the model sees them
+    in the employer_page bundle and judges their wording and context.
+    """
     if page is None:
         return None
-    text = "\n".join(
-        p for p in (page.description, page.page_text, *page.questions) if p
-    )
+    text = "\n".join(p for p in (page.description, page.page_text) if p)
     return location_rules.cheap_restriction(
-        text=text, applicant_location_requirements=page.applicant_locations or None
+        text=text,
+        applicant_location_requirements=page.applicant_locations or None,
+        home_country=home_country,
     )

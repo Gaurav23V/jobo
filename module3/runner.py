@@ -120,8 +120,10 @@ def triage_health(result: Module3Result) -> TriageHealth:
 
 
 def _has_cover_letter(job) -> bool:
-    """True when the phase 2 output exists; skip re-generation."""
-    return bool((job.module3_cover_pdf_path or "").strip())
+    """True when a checked phase 2 letter exists; skip re-generation."""
+    return bool((job.module3_cover_pdf_path or "").strip()) and letter_check.is_checked_metadata(
+        job.metadata_json
+    )
 
 
 def _workers() -> int:
@@ -394,6 +396,7 @@ def run_module3(
                     applicant_location_requirements=(
                         scoring_prep.applicant_location_requirements(job, employer_pages.get(jid))
                     ),
+                    home_country=personal.home_country() or "India",
                 )
                 fit_score, fit_reasoning = _apply_location_verdict(fit, code_ev)
                 should_apply = fit_score >= threshold
@@ -488,6 +491,10 @@ def run_module3(
             logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, evidence)
             continue
 
+        # An old letter written before the honesty checks must never be uploaded:
+        # drop its path before regenerating, so a failed retry leaves no letter at all.
+        if (fresh.module3_cover_pdf_path or "").strip() and not _has_cover_letter(fresh):
+            persist.clear_cover_letter(session, fresh, dry_run=dry_run)
         bundle = job_bundle.build_job_bundle_text(fresh)
         raw_hl = fresh.module3_highlighted_projects or "[]"
         try:

@@ -4,6 +4,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module3 import letter_check
 from policy import employer_blocklist
 
 
@@ -40,6 +41,8 @@ def list_jobs_for_module3(
     q = session.query(JobModel).filter(JobModel.module2_enriched_at.isnot(None))
     # A posting found closed is terminal: no re-score, no model call, no letter.
     q = q.filter(JobModel.module4_closed_at.is_(None))
+    # A submitted application is never re-scored or re-marked closed (`--force` included).
+    q = q.filter(JobModel.applied.isnot(True))
     if job_id is not None:
         q = q.filter(JobModel.id == job_id)
     if not (force and job_id is not None):
@@ -52,7 +55,10 @@ def list_jobs_for_module3(
         # would drop the row), so say each way a job stays in explicitly.
         q = q.filter(or_(
             JobModel.module4_last_status.is_(None),
-            ~JobModel.module4_last_status.like("skipped:%"),
+            and_(
+                ~JobModel.module4_last_status.like("skipped:%"),
+                ~JobModel.module4_last_status.like("not_eligible:%"),
+            ),
             JobModel.should_apply.is_(True),
         ))
     if queued:
@@ -68,12 +74,20 @@ def list_jobs_for_module3(
     elif not force:
         # Phase 2 is the cover letter only: every application uploads the one
         # final resume, so the legacy module3_resume_pdf_path plays no part.
-        needs_phase2 = and_(
-            JobModel.should_apply.is_(True),
-            _path_incomplete(JobModel.module3_cover_pdf_path),
-        )
-        needs_work = or_(JobModel.module3_fit_score.is_(None), needs_phase2)
-        q = q.filter(needs_work)
+        # A path whose letter was written before the honesty checks (no current
+        # _letter_checked_version in metadata) counts as missing, so it is rewritten.
+        scored = q.filter(JobModel.module3_fit_score.isnot(None)).all()
+        unchecked = [
+            r.id for r in scored
+            if bool(r.should_apply) and (
+                not str(r.module3_cover_pdf_path or "").strip()
+                or not letter_check.is_checked_metadata(r.metadata_json)
+            )
+        ]
+        q = q.filter(or_(
+            JobModel.module3_fit_score.is_(None),
+            JobModel.id.in_(unchecked) if unchecked else False,
+        ))
     rows = q.order_by(JobModel.id).all()
     allowed, blocked = employer_blocklist.partition(rows)
     if blocked:

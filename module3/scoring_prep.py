@@ -156,9 +156,9 @@ def restriction_text(job, employer_page: Optional[dict] = None) -> str:
             v = emp.get(key)
             if isinstance(v, str) and v.strip():
                 parts.append(v)
-        for q in emp.get("questions") or []:
-            if isinstance(q, str):
-                parts.append(q)
+    # Application questions are shown to the model (in the employer_page bundle)
+    # but never fed to the cheap code rules: a global role often asks "Are you
+    # authorized to work in the United States?" without requiring it.
     return "\n".join(parts)
 
 

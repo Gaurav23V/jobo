@@ -146,9 +146,10 @@ def _save_one(
             save_enrichment_result(
                 session, job, enrichment=None, error_message=f"scrape: {ext.error}"
             )
-        if ext.error.startswith("posting_closed"):
+        if ext.error.startswith("posting_closed") and not job.applied:
             # A dead posting is terminal: recorded closed with its evidence, never
-            # scored, never given a letter or an application.
+            # scored, never given a letter or an application. An applied row keeps
+            # its submitted record untouched.
             job.module3_fit_reasoning = ext.error
             apply_persist.mark_closed(
                 session, job, status="closed", detail=ext.error, dry_run=dry_run
@@ -202,7 +203,7 @@ def run_enrich(
                 else:
                     result.failed += 1
                     result.errors.append(failure)
-                    if ext.error and ext.error.startswith("posting_closed"):
+                    if ext.error and ext.error.startswith("posting_closed") and not job.applied:
                         result.closed += 1
 
     logger.info(

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from datetime import date, datetime, timedelta
@@ -32,6 +33,9 @@ from module3 import job_bundle, prompts, runner, scoring_prep  # noqa: E402
 from module3 import context_loader, letter_check, pdf  # noqa: E402
 from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput  # noqa: E402
 from policy import personal  # noqa: E402
+from module3 import persist as m3persist  # noqa: E402
+from module3 import query as m3query  # noqa: E402
+from module4 import persist as m4persist  # noqa: E402
 from module4 import preflight, prompts_tools, runner as m4runner  # noqa: E402
 from module4 import outcome_taxonomy  # noqa: E402
 from module4.guards import fact_guard  # noqa: E402
@@ -109,7 +113,20 @@ def test_location_rules() -> None:
         ("188 Based either in the US east or Europe", "- Based either in the US east or Europe (preference for NYC or London).", True),
         ("193 Remote-eligible (US-based)", "Location & Work Model 100% Remote-eligible (US-based).", True),
         ("185 no U.S. visa sponsorship", "Remote roles are not eligible for U.S. visa sponsorship", True),
-        ("work authorisation question", "Are you legally authorized to work in the United States?", True),
+        ("work authorisation question alone (model judges)", "Are you legally authorized to work in the United States?", False),
+        ("Remote - US or India", "Remote - US or India", False),
+        ("Remote (US, India, Europe)", "Remote (US, India, Europe)", False),
+        ("remote US team", "You will collaborate with our remote US team on data pipelines.", False),
+        ("no security clearance required", "No security clearance required for this role.", False),
+        ("U.S. work authorization is not required", "U.S. work authorization is not required.", False),
+        ("don't sponsor conferences", "We don't sponsor conferences or travel for this role.", False),
+        ("US timezone overlap hours", "You may need to work in US time zones for 4 hours of overlap.", False),
+        ("US-based company hiring globally", "We are a remote, US-based company and we hire globally.", False),
+        ("Remote - UK", "Remote - UK", True),
+        ("US only", "US only", True),
+        ("authorized to work in the US (statement)", "Authorized to work in the US.", True),
+        ("US work authorization required", "US work authorization is required.", True),
+        ("unable to sponsor visas", "We are unable to sponsor visas for this role.", True),
         ("sponsorship question", "Will you now or in the future require sponsorship for employment visa status (e.g., H-1B visa)?", False),
         ("us-company-with-usd", "Example Cloud is a US company paying USD, with offices in New York and London.", False),
         ("overlap hours", "Expect about four hours of overlap with the US east coast team.", False),
@@ -131,6 +148,14 @@ def test_location_rules() -> None:
           location_rules.cheap_restriction(applicant_location_requirements="Worldwide") is None)
     check("JSON-LD applicantLocationRequirements US state -> restricted",
           location_rules.cheap_restriction(applicant_location_requirements="California") is not None)
+    for place in ("Bengaluru", "Pune", "Hyderabad", "Delhi", "Asia", "South Asia", "APAC", "Remote"):
+        check(f"JSON-LD applicantLocationRequirements {place} is not a code restriction",
+              location_rules.cheap_restriction(applicant_location_requirements=place) is None,
+              repr(location_rules.cheap_restriction(applicant_location_requirements=place)))
+    check("home country from settings: a US candidate is not restricted by Remote - US",
+          location_rules.cheap_restriction(text="Fully Remote - US", home_country="USA") is None)
+    check("home country from settings: a US candidate is still restricted by Remote - UK",
+          location_rules.cheap_restriction(text="Remote - UK", home_country="USA") is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +208,15 @@ def test_employer_pages() -> None:
     check("filled page -> closed with evidence",
           p_filled.closed is not None and p_filled.closed.code == "page_filled"
           and "position has been filled" in p_filled.closed_evidence, repr(p_filled.closed))
+    live_phrase = ("<html><body><h1>Platform Engineer</h1><p>" + "x" * 300 +
+                   " Relocation assistance is no longer available for this role. " +
+                   "Benefits include health cover and paid time off for all employees in the team.</p></body></html>")
+    p_live = posting_check.read_employer_page(
+        "https://careers.example.com/jobs/91", today=TODAY,
+        get=getter({"https://careers.example.com/jobs/91": Resp(200, live_phrase)}),
+    )
+    check("bare 'no longer available' about relocation does not close a live posting",
+          not p_live.closed, repr(p_live.closed))
 
     # 404/410 closed; temporary statuses and errors never closed
     for status, closed, err in ((404, True, ""), (410, True, ""), (403, False, "http_403"),
@@ -217,6 +251,8 @@ def test_employer_pages() -> None:
     )
     check("redirect alone to a careers page: redirected_away, not closed",
           p_redir.error == "redirected_away" and not p_redir.closed)
+    check("redirect error clears the other page's text (never scored as this job's employer page)",
+          p_redir.description == "" and p_redir.page_text == "" and not p_redir.readable)
     p_redir2 = posting_check.read_employer_page(
         url, today=TODAY,
         get=getter({url: Resp(200, fx("filled_page.html"), url="https://careers.example.com/careers")}),
@@ -327,8 +363,8 @@ def test_ats_apis() -> None:
           p3.questions == ["Are you legally authorized to work in the United States?",
                            "Will you now or in the future require sponsorship for employment visa status?",
                            "Why do you want to work here?"], repr(p3.questions))
-    check("Greenhouse question about US work authorisation is a restriction",
-          bool(location_rules.cheap_restriction(text="\n".join(p3.questions))))
+    check("answers questions are captured for the model, not turned into a code-only restriction",
+          bool(p3.questions) and location_rules.cheap_restriction(text="\n".join(p3.questions)) is None)
 
     gh_missing_url = "https://job-boards.greenhouse.io/example/jobs/999"
     gh_missing_api = "https://boards-api.greenhouse.io/v1/boards/example/jobs/999?questions=true"
@@ -380,6 +416,12 @@ def test_ats_apis() -> None:
         wd_url, today=TODAY, get=getter({wd_api: Resp(404, "")}),
     )
     check("Workday API 404 -> closed missing_from_api", bool(p10.closed) and p10.closed.code == "missing_from_api")
+    apply_url = wd_url + "/apply"
+    p11 = posting_check.read_employer_page(
+        apply_url, today=TODAY, get=getter({wd_api: Resp(200, fx("workday_job.json"))}),
+    )
+    check("Workday /apply link reads the job JSON at the posting path (not a 404)",
+          p11.source == "workday_api" and not p11.closed, repr((p11.source, p11.closed, p11.error)))
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +498,9 @@ def test_eligibility_guards() -> None:
         ("blocks US state in location", "City", "Austin, TX", True),
         ("allows real location", "Current location", "Bangalore, Karnataka, India", False),
         ("allows city alone", "City", "Bengaluru", False),
+        ("allows Indian city with TN state code", "Current location", "Chennai, TN, India", False),
+        ("blocks 'I am authorized' claim", "Are you authorized to work in the United States?", "I am authorized to work in the US", True),
+        ("blocks Yes to Do you live in the US", "Do you live in the United States?", "Yes", True),
         ("user's USA facts allow Yes to USA authorisation", "Are you authorized to work in the United States?", "Yes", False),
     ):
         facts = usa_facts if label.startswith("user's USA") else india_facts
@@ -509,6 +554,31 @@ def test_eligibility_guards() -> None:
               job.should_apply is False and job.applied is False
               and job.module4_outcome == "skipped_by_policy" and (job.module4_attempts or 0) == 0,
               repr((job.should_apply, job.applied, job.module4_outcome, job.module4_attempts)))
+        # An applied record is never rewritten into a dead listing.
+        applied_job = add_job(session, 2, "AppliedCo", "Backend Engineer", "https://example.com/2", source="jobfound")
+        applied_job.applied = True
+        applied_job.should_apply = True
+        session.commit()
+        m4persist.mark_closed(session, applied_job, status="closed", detail="posting_closed: HTTP 410", dry_run=False)
+        session.refresh(applied_job)
+        check("mark_closed never erases an applied record",
+              applied_job.applied is True and applied_job.module4_closed_at is None
+              and applied_job.should_apply is True,
+              repr((applied_job.applied, applied_job.module4_closed_at, applied_job.should_apply)))
+        applied_job.module2_enriched_at = datetime.now()
+        session.commit()
+        check("triage never lists an applied job (even with --force)",
+              applied_job.id not in [j.id for j in m3query.list_jobs_for_module3(session, force=True)])
+        # A not_eligible refusal is final: a later fit verdict cannot re-queue it.
+        m3persist.apply_phase1_fit(
+            session, job, fit_score=5, reasoning="x", highlighted_projects_json="[]",
+            should_apply=True, dry_run=False,
+        )
+        session.refresh(job)
+        check("not_eligible stays final through apply_phase1_fit",
+              job.should_apply is False, repr(job.should_apply))
+        check("not_eligible job is not listed by triage --force",
+              job.id not in [j.id for j in m3query.list_jobs_for_module3(session, force=True)])
     finally:
         session.close()
         os.unlink(path)
@@ -563,6 +633,17 @@ class FakePdf:
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         out_pdf.write_bytes(b"%PDF-fake")
         return out_pdf
+
+
+def india_personal_dir():
+    """A temp copy of personal.example moved to India (the real candidate's country)."""
+    tmp = tempfile.TemporaryDirectory()
+    pdir = Path(tmp.name) / "personal"
+    shutil.copytree(REPO / "personal.example", pdir)
+    data = json.loads((pdir / "candidate.json").read_text(encoding="utf-8"))
+    data["location"] = "Bengaluru, Karnataka, India"
+    (pdir / "candidate.json").write_text(json.dumps(data), encoding="utf-8")
+    return tmp, pdir
 
 
 def _valid_letter(user_text: str) -> str:
@@ -657,10 +738,13 @@ def test_runner_ten_cases() -> None:
     }
     saved = (posting_check.read_employer_page, preflight.check_job_open, runner.pdf,
              runner.llm.generate_structured)
+    india_tmp, india_dir = india_personal_dir()
     saved_env = {k: os.environ.get(k) for k in (
         "JOBO_BASE_RESUME_TEX", "JOBO_DEFAULT_RESUME_PDF", "JOBO_ARTIFACTS_DIR",
-        "JOBO_TRIAGE_WORKERS", "JOBO_LLM_BACKEND",
+        "JOBO_TRIAGE_WORKERS", "JOBO_LLM_BACKEND", "JOBO_PERSONAL_DIR",
     )}
+    os.environ["JOBO_PERSONAL_DIR"] = str(india_dir)
+    personal.reload()
     seen_bundles: dict[int, str] = {}
     fit_systems: list[str] = []
     fit_called: list[int] = []
@@ -887,6 +971,8 @@ def test_runner_ten_cases() -> None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        personal.reload()
+        india_tmp.cleanup()
         session.close()
         os.unlink(db_path)
         art.cleanup()
@@ -922,7 +1008,7 @@ def test_verdict_helper() -> None:
 # ---------------------------------------------------------------------------
 
 GOOD_LETTER = (
-    "Dear hiring team,\n\nI am based in USA and work remotely. I am applying for the "
+    "Dear hiring team,\n\nI am based in India and work remotely. I am applying for the "
     "Backend Engineer role at RetryCo. I build backend services and data pipelines."
 )
 
@@ -934,7 +1020,7 @@ def test_honest_letters() -> None:
         "service and an event-driven reporting pipeline. Budget Bot cached lookups cut page loads."
     )
     ok = letter_check.code_problems(
-        GOOD_LETTER, company="RetryCo", title="Backend Engineer", country="USA", sources=sources
+        GOOD_LETTER, company="RetryCo", title="Backend Engineer", country="India", sources=sources
     )
     check("compliant letter passes the code checks", ok == [], str(ok))
 
@@ -942,9 +1028,9 @@ def test_honest_letters() -> None:
         ("missing greeting", GOOD_LETTER.replace("Dear hiring team,\n\n", ""), "greeting"),
         ("missing company", GOOD_LETTER.replace("RetryCo", "the company"), "company name"),
         ("missing role title", GOOD_LETTER.replace("Backend Engineer", "engineering"), "role title"),
-        ("missing country", GOOD_LETTER.replace("based in USA and ", ""), "based"),
+        ("missing country", GOOD_LETTER.replace("based in India and ", ""), "based"),
         ("mentions country but not based there",
-         GOOD_LETTER.replace("I am based in USA and work remotely.", "I work remotely and saw your USA office."),
+         GOOD_LETTER.replace("I am based in India and work remotely.", "I work remotely and saw your India office."),
          "based/living"),
         ("missing remote", GOOD_LETTER.replace(" and work remotely", ""), "works remotely"),
         ("banned 'I'll be upfront'", GOOD_LETTER + " I'll be upfront: I like your team.", "banned phrase"),
@@ -964,16 +1050,38 @@ def test_honest_letters() -> None:
     ]
     for label, text, needle in cases:
         probs = letter_check.code_problems(
-            text, company="RetryCo", title="Backend Engineer", country="USA", sources=sources
+            text, company="RetryCo", title="Backend Engineer", country="India", sources=sources
         )
         check(f"code check catches: {label}", any(needle in p for p in probs), f"{needle!r} in {probs}")
 
     allowed = letter_check.code_problems(
         GOOD_LETTER + " At Example Corp I worked on the order service.",
-        company="RetryCo", title="Backend Engineer", country="USA",
+        company="RetryCo", title="Backend Engineer", country="India",
         sources=sources + " daily",
     )
     check("a duration word the sources do state is allowed", allowed == [], str(allowed))
+    # Company/title words that look like banned categories must not trip the checks.
+    for label, comp, title, text in (
+        ("company Amazon Pay", "Amazon Pay", "Backend Engineer",
+         "Dear hiring team,\n\nI am based in India and work remotely. I am applying for the Backend Engineer role at Amazon Pay. I build services."),
+        ("title Compensation Platform Engineer", "RetryCo", "Compensation Platform Engineer",
+         "Dear hiring team,\n\nI am based in India and work remotely. I am applying for the Compensation Platform Engineer role at RetryCo. I build services."),
+        ("title LLM Engineer", "RetryCo", "LLM Engineer",
+         "Dear hiring team,\n\nI am based in India and work remotely. I am applying for the LLM Engineer role at RetryCo. I build services."),
+    ):
+        probs = letter_check.code_problems(text, company=comp, title=title, country="India", sources=sources)
+        check(f"names do not trip checks: {label}", probs == [], str(probs))
+    title_remote = letter_check.code_problems(
+        "Dear hiring team,\n\nI am based in India and work remotely. I am applying for a remote role at RetryCo. I build services.",
+        company="RetryCo", title="Senior Backend Engineer (Remote)", country="India", sources=sources,
+    )
+    check("the generic suffix 'Remote' does not satisfy the role-title check",
+          any("role title" in p for p in title_remote), str(title_remote))
+    title_ok = letter_check.code_problems(
+        "Dear hiring team,\n\nI am based in India and work remotely. I am applying for the Senior Backend Engineer role at RetryCo. I build services.",
+        company="RetryCo", title="Senior Backend Engineer (Remote)", country="India", sources=sources,
+    )
+    check("the first role part of a long title satisfies the role-title check", title_ok == [], str(title_ok))
 
     # India is the real candidate's country: code checks use whatever personal settings say.
     india_letter = (
@@ -1090,6 +1198,7 @@ Backend Engineer at Example Corp.
     # three failures produce no PDF and leave the job queued.
     session, db_path = temp_db()
     art = tempfile.TemporaryDirectory()
+    india_tmp2, india_dir2 = india_personal_dir()
     saved = (posting_check.read_employer_page, preflight.check_job_open, runner.pdf,
              runner.llm.generate_structured)
     saved_env = {k: os.environ.get(k) for k in (
@@ -1150,7 +1259,7 @@ Backend Engineer at Example Corp.
         JOBO_ARTIFACTS_DIR=art.name, JOBO_TRIAGE_WORKERS="2",
     )
     os.environ.pop("JOBO_LLM_BACKEND", None)
-    os.environ["JOBO_PERSONAL_DIR"] = str(REPO / "personal.example")
+    os.environ["JOBO_PERSONAL_DIR"] = str(india_dir2)
     personal.reload()
     try:
         for jid in (301, 302, 303):
@@ -1183,6 +1292,24 @@ Backend Engineer at Example Corp.
               repr((rows[303].module3_cover_pdf_path, letter_attempts.get(303), result.failed, result.errors[:2])))
         check("only the two passed letters count as phase 2 work",
               result.phase2_run == 2, str((result.phase2_run, result.phase2_closed)))
+        # Old unchecked letter (pre-checks row): triage selects it, clears the old path and
+        # regenerates; apply refuses a path without the current check version.
+        check("old unchecked letter is treated as missing by the checked-letter gate",
+              letter_check.is_checked_metadata(None) and letter_check.is_checked_metadata("{}")
+              and not letter_check.is_checked_metadata(json.dumps({"description_full": "x"}))
+              and letter_check.is_checked_metadata(json.dumps({"_letter_checked_version": 1})))
+        old_job = add_job(session, 304, "RetryCo", "Backend Engineer", "https://www.linkedin.com/jobs/view/304/",
+                          source="linkedin", fit_score=4, should_apply=True,
+                          paths=("/tmp/r.pdf", "/tmp/old-cover.pdf"),
+                          meta={"description_full": "Backend Engineer. Remote role. " + "x" * 200})
+        session.commit()
+        selected = [j.id for j in m3query.list_jobs_for_module3(session)]
+        check("an enriched job with an old unchecked cover path is selected for regeneration",
+              304 in selected, str(selected))
+        old_job.metadata_json = json.dumps({"description_full": "x", "_letter_checked_version": 1})
+        session.commit()
+        selected = [j.id for j in m3query.list_jobs_for_module3(session)]
+        check("a checked letter is not redone", 304 not in selected, str(selected))
     finally:
         posting_check.read_employer_page, preflight.check_job_open, runner.pdf, \
             runner.llm.generate_structured = saved
@@ -1192,6 +1319,7 @@ Backend Engineer at Example Corp.
             else:
                 os.environ[k] = v
         personal.reload()
+        india_tmp2.cleanup()
         session.close()
         os.unlink(db_path)
         art.cleanup()

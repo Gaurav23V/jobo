@@ -67,7 +67,12 @@ def mark_closed(
     `applied` stays False (nothing was sent). `should_apply` goes False and
     module4_closed_at is stamped so the job leaves the apply queue permanently
     and can still be told apart from an untouched pending row.
+
+    An applied row is never rewritten: a real submission is not undone because
+    the listing later disappeared.
     """
+    if job.applied:
+        return
     job.applied = False
     job.should_apply = False
     job.module4_closed_at = datetime.now()

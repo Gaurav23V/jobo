@@ -5,6 +5,7 @@ import json
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module3 import letter_check
 from module4 import persist as apply_persist
 from module4.constants import max_attempts_per_job
 
@@ -79,7 +80,10 @@ def apply_phase1_fit(
     # "skipped:" status and should_apply=0. Both are final decisions; no writer uses that prefix for
     # anything temporary (paused:, app_cap: and the parks have their own). A row that still wants an
     # application (should_apply=1) is not final, whatever its old status says.
-    skipped_for_good = (job.module4_last_status or "").startswith("skipped:") and not job.should_apply
+    skipped_for_good = (
+        (job.module4_last_status or "").startswith(("skipped:", "not_eligible:"))
+        and not job.should_apply
+    )
     job.should_apply = (
         should_apply and not already_dropped_by_apply and not listing_is_dead and not skipped_for_good
     )
@@ -101,6 +105,26 @@ def apply_cover_letter(
     dry_run: bool,
 ) -> None:
     job.module3_cover_pdf_path = cover_pdf_path
+    # A letter only becomes usable after both code checks and the model
+    # fact-check passed (module3/runner.py); record the check version so apply
+    # can tell a checked letter from an old one written before these checks.
+    try:
+        meta = json.loads(job.metadata_json or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["_letter_checked_version"] = letter_check.LETTER_CHECK_VERSION
+    job.metadata_json = json.dumps(meta, ensure_ascii=False, default=str)
+    if dry_run:
+        return
+    session.add(job)
+    session.commit()
+
+
+def clear_cover_letter(session: Session, job: JobModel, *, dry_run: bool = False) -> None:
+    """Remove an old/unchecked cover path before regenerating it."""
+    job.module3_cover_pdf_path = None
     if dry_run:
         return
     session.add(job)
