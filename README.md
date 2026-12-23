@@ -397,7 +397,7 @@ WARN               candidate.json        still the fictional example person (ale
 ...
 SKIP (needs login) gmail token           credentials/token.json not found
                                          fix: uv run python auth_manual.py
-OK                 latex                 latexmk, pdflatex
+OK                 latex                 /usr/bin/pdflatex
 WARN               cron                  no twice-daily run installed (optional)
                                          fix: re-run ./setup.sh and answer yes to cron
 ...

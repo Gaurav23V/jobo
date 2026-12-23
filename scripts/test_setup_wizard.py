@@ -389,6 +389,39 @@ def main() -> int:
                   and st["gh repo create"] == "SKIPPED" and fakes.calls == [])
             env_lines = (root / ".env").read_text().splitlines()
             check(".env keys not duplicated", sum(l.startswith("JOBO_DATA_REPO=") for l in env_lines) == 1)
+
+            print("7. the uploaded resume.pdf follows an edited resume.tex")
+            pdir = root / "personal"
+            tex, pdf = pdir / personal.RESUME_TEX_FILE, pdir / personal.RESUME_PDF_FILE
+            example_pdf = (personal.EXAMPLE_DIR / personal.RESUME_PDF_FILE).read_bytes()
+
+            def edit_tex() -> None:
+                tex.write_bytes((personal.EXAMPLE_DIR / personal.RESUME_TEX_FILE).read_bytes() + b"% my edit\n")
+                os.utime(pdf, (1, 1))
+
+            pdf.write_bytes(b"%PDF-1.5 built earlier")
+            edit_tex()
+            fakes.calls.clear()
+            code, wiz, _ = run_wizard(root, fakes, {**ANSWERS, "overwrite": True, "resume_tex": str(tex)})
+            check("own resume edited: latexmk rebuilds it", pdf.read_bytes() == b"%PDF-1.5 fake", str(statuses(wiz)))
+            pdf.write_bytes(b"%PDF-1.5 built earlier")
+            edit_tex()
+            fakes.calls.clear()
+            code, wiz, _ = run_wizard(root, fakes, {**ANSWERS, "resume_tex": ""})
+            check("edited template kept (not overwritten): resume.pdf is still rebuilt from it",
+                  b"% my edit" in tex.read_bytes() and [c[0][0] for c in fakes.calls] == ["latexmk"],
+                  f"{statuses(wiz)} {[c[0][0] for c in fakes.calls]}")
+            latexmk = fakes.bins.pop("latexmk")
+            edit_tex()
+            code, wiz, _ = run_wizard(root, fakes, {**ANSWERS, "overwrite": True, "resume_tex": str(tex)})
+            code, wiz, _ = run_wizard(root, fakes, {**ANSWERS, "resume_tex": ""})
+            fakes.bins["latexmk"] = latexmk
+            check("no latexmk: the example PDF never replaces yours, and you are told to build it",
+                  pdf.read_bytes() != example_pdf and statuses(wiz)["resume.pdf"] == "TODO", str(statuses(wiz)))
+            pdf.write_bytes(example_pdf)
+            row = {c.name: c for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}["resume.pdf"]
+            check("doctor: your own setup still holding the fictional example resume is not ready",
+                  row.status == doctor.MISSING and "example" in row.detail, f"{row.status} {row.detail}")
         finally:
             os.environ.clear()
             os.environ.update(saved_env)

@@ -273,11 +273,13 @@ def test_email():
     check("sent mail: no tailored bytes anywhere", TAILORED not in files.values())
 
     # A draft parked before this change already holds the tailored resume.
-    def parked(jid: int, resume_bytes: bytes):
+    def parked(jid: int, resume_bytes: bytes, *, html: bool = False):
         s, gmail = _session(), FakeGmail()
         msg = EmailMessage()
         msg["To"], msg["Subject"] = "careers@proseware.example", "Application (edited by hand)"
         msg.set_content("Hi,\n\nMy own edited words.\n")
+        if html:
+            msg.add_alternative('<p>Hi, <a href="https://example.com">my site</a></p>', subtype="html")
         old_name = f"{upload_names.CANDIDATE_SLUG}_Resume_{jid}_{hashlib.sha256(resume_bytes).hexdigest()[:6]}.pdf"
         msg.add_attachment(resume_bytes, maintype="application", subtype="pdf", filename=old_name)
         msg.add_attachment(COVER, maintype="application", subtype="pdf",
@@ -300,6 +302,14 @@ def test_email():
           bool(sent) and sent["To"] == "careers@proseware.example" and sent["Subject"] == "Application (edited by hand)"
           and "My own edited words." in sent.get_body(("plain",)).get_content() and COVER in files.values())
     check("old draft: counted as sent, no agent", job.applied and not seen.agent)
+
+    job, gmail, seen = parked(1204, TAILORED, html=True)
+    sent = message_from_bytes(gmail.sent[0], policy=email_policy.default) if gmail.sent else None
+    html = sent.get_body(("html",)) if sent else None
+    check("old draft written in Gmail (HTML): formatting and links survive the swap",
+          bool(html) and '<a href="https://example.com">my site</a>' in html.get_content()
+          and _attachments(gmail.sent[0]).get(upload_names.upload_name(1204, RESUME)) == FINAL
+          and TAILORED not in _attachments(gmail.sent[0]).values())
 
     job, gmail, seen = parked(1203, FINAL)
     check("a draft that already carries the final resume is sent untouched", not gmail.updated and len(gmail.sent) == 1)

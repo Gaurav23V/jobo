@@ -281,7 +281,12 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
             "run ./setup.sh (own .tex or the bundled template)")
     else:
         add("resume.tex", OK, f"{tex.stat().st_size} bytes")
-    if pdf.is_file() and pdf.stat().st_size:
+    example_pdf = personal.EXAMPLE_DIR / personal.RESUME_PDF_FILE
+    if (not personal.is_example() and pdf.is_file() and example_pdf.is_file()
+            and pdf.read_bytes() == example_pdf.read_bytes()):
+        add("resume.pdf", MISSING, f"{pdf} is still the fictional example resume: applications would send it",
+            "put your final resume there")
+    elif pdf.is_file() and pdf.stat().st_size:
         add("resume.pdf", OK, f"{pdf} ({pdf.stat().st_size} bytes): every application uploads this file")
     else:
         add("resume.pdf", MISSING, f"{pdf} not found or empty: nothing can be scored or applied",

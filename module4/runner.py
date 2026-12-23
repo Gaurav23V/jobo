@@ -840,8 +840,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             logger.warning("[%s] Refusing, blocked employer: %s", jid, blocked_reason)
             continue
 
-        # A Gmail draft parked by draft mode (module4/email_apply.py): sent as
-        # it stands once the mode is "send", with no agent; else left waiting.
+        # A Gmail draft parked by draft mode (module4/email_apply.py): sent, with the current
+        # resume attached, once the mode is "send", with no agent; else left waiting.
         parked = email_apply.parked_draft(job.module4_last_status)
         if parked:
             if email_apply.mode() != "send" or dry_run:

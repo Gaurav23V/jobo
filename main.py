@@ -1009,7 +1009,7 @@ def auth_check(stage: str):
 @click.option("--mailto", default="", help="The posting's mailto: href (default: the one in the job's last status)")
 @click.option("--draft", "how", flag_value="draft", default=True, help="Create a Gmail draft only (default)")
 @click.option("--send", "how", flag_value="send", help="Write and send the email now")
-@click.option("--send-draft", "how", flag_value="send-draft", help="Send the job's parked email draft as it stands")
+@click.option("--send-draft", "how", flag_value="send-draft", help="Send the job's parked email draft, with the current resume attached")
 def email_apply_cmd(job_id: int, mailto: str, how: str):
     """Apply to one mailto-only posting by email from the candidate's Gmail.
 
@@ -1021,6 +1021,9 @@ def email_apply_cmd(job_id: int, mailto: str, how: str):
     from policy import personal
 
     logging.basicConfig(level=logging.INFO)
+    problem = personal.final_resume_problem()
+    if problem:
+        raise click.ClickException(problem)
     session = get_session()
     try:
         job = session.get(JobModel, job_id)
@@ -1039,9 +1042,6 @@ def email_apply_cmd(job_id: int, mailto: str, how: str):
         target = email_apply.parse_mailto(mailto or job.module4_last_status)
         if not target:
             raise click.ClickException(f"no mailto address for job {job_id}; pass --mailto")
-        problem = personal.final_resume_problem()
-        if problem:
-            raise click.ClickException(problem)
         res = email_apply.apply_by_email(job, target, job.module4_last_status or "", how=how)
         if res.sent:
             persist.mark_applied(session, job, status=res.status)

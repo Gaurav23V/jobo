@@ -19,8 +19,8 @@ The agent never touches mail: like the OTP lookup, the driver is the gate.
 
 MODE (JOBO_EMAIL_APPLY overrides): "send" sends and counts the job as
 submitted; "draft" creates a draft and parks the job as `email_draft:` until
-the mode is "send", when the runner sends that same draft without spawning an
-agent; "off" leaves the job stuck as before.
+the mode is "send", when the runner sends that same draft (with the current
+resume attached) without spawning an agent; "off" leaves the job stuck as before.
 """
 
 from __future__ import annotations
@@ -280,7 +280,8 @@ def _is_resume_attachment(name: str) -> bool:
 
 def _refresh_draft_resume(svc, draft_id: str, job_id: int) -> None:
     """A parked draft carries the resume of the day it was written, possibly an old per-job
-    one. Swap in the current final resume, keeping the recipient, text and cover letter."""
+    one. Swap that attachment for the current final resume; the rest of the message, including
+    anything edited by hand in Gmail, stays as it is."""
     resume = _resume_copy(job_id)
     data = resume.read_bytes()
     drafts = svc.users().drafts()
@@ -289,18 +290,13 @@ def _refresh_draft_resume(svc, draft_id: str, job_id: int) -> None:
     old = [p for p in msg.iter_attachments() if _is_resume_attachment(p.get_filename() or "")]
     if len(old) == 1 and old[0].get_payload(decode=True) == data:
         return
-    keep = [p for p in msg.iter_attachments() if not _is_resume_attachment(p.get_filename() or "")]
-    body = msg.get_body(("plain", "html"))
-    fresh = EmailMessage()
-    for header in ("To", "Cc", "Bcc", "From", "Subject"):
-        if msg[header]:
-            fresh[header] = str(msg[header])
-    fresh.set_content(body.get_content() if body else "", subtype=body.get_content_subtype() if body else "plain")
-    fresh.add_attachment(data, maintype="application", subtype="pdf", filename=resume.name)
-    for part in keep:
-        fresh.add_attachment(part.get_payload(decode=True), maintype=part.get_content_maintype(),
-                             subtype=part.get_content_subtype(), filename=part.get_filename())
-    raw = base64.urlsafe_b64encode(fresh.as_bytes()).decode()
+    if old:
+        old[0].set_content(data, maintype="application", subtype="pdf", filename=resume.name)
+        for extra in old[1:]:
+            msg.get_payload().remove(extra)
+    else:
+        msg.add_attachment(data, maintype="application", subtype="pdf", filename=resume.name)
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
     drafts.update(userId="me", id=draft_id, body={"message": {"raw": raw}}).execute()
     logger.info("[%s] Parked draft %s now carries the current resume (%s).", job_id, draft_id, resume.name)
 
