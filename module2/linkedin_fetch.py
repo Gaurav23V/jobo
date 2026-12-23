@@ -12,7 +12,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from module2.jsonld import StructuredJob, structured_from_html
 from module2.linkedin_guest import criteria_employment_type
-from policy import host
+from policy import host, quiet_browser
 
 logger = logging.getLogger(__name__)
 
@@ -324,8 +324,113 @@ def _fill_from_guest(
     )
 
 
-def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPageText:
-    page = context.new_page()
+def _background_page(context: BrowserContext) -> Optional[Page]:
+    """A new tab that does not bring an already open browser window forward."""
+    try:
+        cdp = context.new_cdp_session(context.pages[0])
+        # Without its context id the tab would open outside this (not the default) context.
+        own = cdp.send("Target.getTargetInfo")["targetInfo"].get("browserContextId")
+        target = {"url": "about:blank", "background": True}
+        if own:
+            target["browserContextId"] = own
+        with context.expect_page(timeout=10_000) as opened:
+            cdp.send("Target.createTarget", target)
+        page = opened.value
+        cdp.detach()
+        return page
+    except Exception as e:
+        logger.debug("Could not open a background tab: %s", e)
+        return None
+
+
+def _answer_dialog(dialog) -> None:
+    # A page that asks "leave this site?" must let us leave: the next job needs the tab.
+    if dialog.type == "beforeunload":
+        dialog.accept()
+    else:
+        dialog.dismiss()
+
+
+class JobTab:
+    """The one browser tab an enrich run reads its LinkedIn jobs in.
+
+    A new page per job is a new window on macOS, and a new window takes the focus.
+    ``blank()`` hands the tab out empty: nothing of the job before is left in it,
+    so a job whose page does not load can never be read from the previous one.
+    """
+
+    def __init__(self, context: Optional[BrowserContext]) -> None:
+        self.context = context
+        self.page: Optional[Page] = None
+
+    def blank(self) -> Page:
+        """Raises when no tab can be opened (the browser is gone): the run stops there."""
+        old = self.page
+        if old is not None:
+            if self._emptied(old):
+                return old
+            logger.warning("The enrich tab cannot be reused; opening another.")
+        # Open before closing: a browser must not be left without a page.
+        self.page = self._open()
+        self._close(old)
+        return self.page
+
+    @staticmethod
+    def _emptied(page: Page) -> bool:
+        # A tab keeps these across pages; a new one (as each job had) starts without.
+        # wait_for_function, not evaluate: it gives up on a hung or crashed tab.
+        try:
+            if not page.is_closed():
+                page.wait_for_function(
+                    "() => { window.name = ''; sessionStorage.clear(); return true; }",
+                    timeout=3_000, polling=50,
+                )
+        except Exception as e:  # about:blank below decides whether the tab still works
+            logger.debug("Could not clear the tab's storage: %s", e)
+        for _ in range(3):
+            try:
+                if page.is_closed():
+                    break
+                page.goto("about:blank", timeout=15_000)
+                if page.url == "about:blank":
+                    return True
+            except Exception as e:
+                # After a failed load, Chrome's error page can still be arriving and
+                # interrupts this navigation: give it a moment and ask again.
+                logger.debug("about:blank did not load: %s", e)
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    break
+        return False
+
+    def _open(self) -> Page:
+        page = None
+        if quiet_browser.enabled() and getattr(self.context, "pages", None):
+            page = _background_page(self.context)
+        if page is None:
+            page = self.context.new_page()
+        if hasattr(page, "on"):
+            page.on("dialog", _answer_dialog)
+            page.on("popup", self._close)
+        return page
+
+    @staticmethod
+    def _close(page: Optional[Page]) -> None:
+        if page is None:
+            return
+        try:
+            page.close()
+        except Exception as e:
+            logger.debug("Could not close a tab: %s", e)
+
+    def close(self) -> None:
+        self._close(self.page)
+        self.page = None
+
+
+def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
+    page = tab.blank()
     try:
         resp = page.goto(job_url, wait_until="domcontentloaded", timeout=90_000)
         page.wait_for_timeout(2_500)
@@ -421,8 +526,6 @@ def extract_linkedin_job(context: BrowserContext, job_url: str) -> ExtractedPage
     except Exception as e:
         logger.exception(f"LinkedIn fetch failed for {job_url}")
         return ExtractedPageText(error=str(e))
-    finally:
-        page.close()
 
 
 def _browser_binary() -> dict[str, str]:
@@ -446,11 +549,20 @@ def playwright_browser_context() -> Iterator[BrowserContext]:
 
     _suppress_node_dep0169_for_playwright()
 
+    # A browser attached over CDP is not jobo's to hide, and a headless one has no window.
+    guard = quiet_browser.OFF
+    quiet: dict[str, list[str]] = {}
+    if not cdp and not headless:
+        guard = quiet_browser.watch(quiet_browser.ENRICH)
+        if args := quiet_browser.launch_args(quiet_browser.ENRICH):
+            quiet = {"args": args}
+
     with sync_playwright() as p:
         browser: Optional[Browser] = None
         context: Optional[BrowserContext] = None
         used_cdp = False
         try:
+            guard.launching()
             if cdp:
                 used_cdp = True
                 logger.info(f"Playwright: connect_over_cdp({cdp})")
@@ -465,23 +577,28 @@ def playwright_browser_context() -> Iterator[BrowserContext]:
                     user_data,
                     headless=headless,
                     **(_browser_binary() or {"channel": "chromium"}),
+                    **quiet,
                 )
             else:
                 logger.info(f"Playwright: vanilla chromium.launch(headless={headless})")
-                browser = p.chromium.launch(headless=headless, **_browser_binary())
+                browser = p.chromium.launch(headless=headless, **_browser_binary(), **quiet)
                 context = browser.new_context()
                 maybe_perform_linkedin_login(context)
 
             assert context is not None
+            guard.launched()
             yield context
         finally:
-            if used_cdp and browser is not None:
-                browser.close()
-            else:
-                if context is not None:
-                    context.close()
-                if browser is not None:
+            try:
+                if used_cdp and browser is not None:
                     browser.close()
+                else:
+                    if context is not None:
+                        context.close()
+                    if browser is not None:
+                        browser.close()
+            finally:
+                guard.stop()
 
 
 def enrich_delay_jitter() -> None:

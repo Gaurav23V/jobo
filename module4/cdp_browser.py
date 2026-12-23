@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 
 from module4 import submission_audit
 from module4.bitwarden import site_host as bitwarden_site_host
+from policy import quiet_browser
 from urllib.parse import urlsplit
 
 
@@ -496,6 +497,8 @@ class Browser:
                 and not str(t.get("url", "")).startswith(("devtools://", "chrome-extension://"))]
 
     def _open_blank(self) -> None:
+        if quiet_browser.open_tab(self.cdp_url, "about:blank"):
+            return
         try:
             self._http("/json/new?about:blank", method="PUT")
         except CdpError:
@@ -533,12 +536,31 @@ class Browser:
                 self.session.close()
             self.session = Session(chosen["webSocketDebuggerUrl"])
             if self.target_id and chosen["id"] != self.target_id:
-                try:
-                    self._http(f"/json/activate/{chosen['id']}")
-                except CdpError:
-                    pass
+                self._activate(chosen["id"], first=chosen["id"] == pages[0]["id"])
             self.target_id = chosen["id"]
         return chosen
+
+    def _activate(self, target_id: str, *, first: bool) -> None:
+        """Make the followed tab the browser's active one.
+
+        Activating also brings the window to the front. On macOS a tab that is
+        already first in the list (the one the click and upload helpers take) and
+        already draws (the one the browser opened or switched to) is left alone.
+        """
+        if quiet_browser.enabled():
+            if first and self._draws():
+                return
+            quiet_browser.watch(quiet_browser.APPLY, self.cdp_url).arm()
+        try:
+            self._http(f"/json/activate/{target_id}")
+        except CdpError:
+            pass
+
+    def _draws(self) -> bool:
+        try:
+            return self.session is not None and self.session.evaluate("document.visibilityState", timeout=3) == "visible"
+        except CdpError:
+            return False
 
     def current_page(self) -> dict:
         for p in self.pages():
@@ -697,6 +719,7 @@ class Browser:
             # A real click would open the OS file chooser, which nobody can answer.
             raise CdpError("that is a file input: a click only opens the computer's file chooser. "
                            "Use upload_file to attach the resume or cover letter.")
+        tabs = {p["id"] for p in self.pages()}  # before aiming: the page may move meanwhile
         point = self._center(info["backend"])
         if point is None:
             self._call_on(info["backend"], "function() { this.click(); }")
@@ -711,7 +734,13 @@ class Browser:
                            "scrolls and clears overlays.")
         self._mouse("mouseMoved", x, y)
         self._mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1)
-        self._mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+        try:
+            self._mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+        except CdpError:
+            # A visible Chrome can leave this unanswered when the click opened a new
+            # tab. The tab proves the click landed: saying it failed invites a second one.
+            if not {p["id"] for p in self.pages()} - tabs:
+                raise
         self.settle(3.0)
         self.sync(follow_new=True)
         return ""

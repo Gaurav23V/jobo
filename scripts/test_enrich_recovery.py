@@ -144,14 +144,17 @@ def test_extract_uses_guest():
     linkedin_fetch._linkedin_description_text = lambda p: None
     try:
         linkedin_guest.fetch_guest_posting = lambda u: (calls.append(u), linkedin_guest.parse_guest_posting(OPEN_HTML))[1]
-        out = linkedin_fetch.extract_linkedin_job(ctx, URL)
+        tab = linkedin_fetch.JobTab(ctx)
+        out = linkedin_fetch.extract_linkedin_job(tab, URL)
         check("incomplete browser scrape completed by guest page",
               out.error is None and out.company == "Northwind Example" and out.title == "Browser Title", repr(out))
         check("guest called exactly once", calls == [URL], str(calls))
-        check("page closed", page.closed)
+        check("the tab is kept for the next job", not page.closed)
+        tab.close()
+        check("page closed with the run", page.closed)
 
         linkedin_guest.fetch_guest_posting = lambda u: None
-        out2 = linkedin_fetch.extract_linkedin_job(ctx, URL)
+        out2 = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(ctx), URL)
         check("guest unavailable -> original incomplete_extraction error",
               (out2.error or "").startswith("incomplete_extraction: missing company, location, description"),
               repr(out2.error))
@@ -161,7 +164,7 @@ def test_extract_uses_guest():
         linkedin_fetch._linkedin_location_text = lambda p: "Pune"
         linkedin_fetch._linkedin_description_text = lambda p: "x" * 100
         linkedin_guest.fetch_guest_posting = lambda u: calls.append(u)
-        out3 = linkedin_fetch.extract_linkedin_job(ctx, URL)
+        out3 = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(ctx), URL)
         check("complete browser scrape never calls the guest endpoint", out3.error is None and calls == [])
     finally:
         (linkedin_fetch._linkedin_title_text, linkedin_fetch._linkedin_company_text,

@@ -15,6 +15,7 @@ from db.models import JobModel
 from module2.enrichment_schema import EnrichmentOutput
 from module2.linkedin_fetch import (
     ExtractedPageText,
+    JobTab,
     enrich_delay_jitter,
     extract_linkedin_job,
     playwright_browser_context,
@@ -108,11 +109,11 @@ def _is_linkedin(job_url: str) -> bool:
         return False
 
 
-def _safe_extract(context, job: JobModel) -> ExtractedPageText:
+def _safe_extract(tab: JobTab, job: JobModel) -> ExtractedPageText:
     """LinkedIn rows use the browser; any other page is one plain GET (no browser).
 
     A bad non-LinkedIn row (malformed URL, unexpected error) fails only itself. The LinkedIn
-    path is NOT wrapped: if the browser dies (``context.new_page()`` raising) the run stops,
+    path is NOT wrapped: if the browser dies (``tab.blank()`` cannot open a tab) the run stops,
     and the remaining rows stay un-attempted for the next run.
     """
     try:
@@ -121,7 +122,7 @@ def _safe_extract(context, job: JobModel) -> ExtractedPageText:
         logger.warning(f"job_id={job.id} bad url={job.job_url}: {e}")
         return ExtractedPageText(error=f"fetch_failed: {e}")
     if linkedin:
-        return extract_linkedin_job(context, job.job_url)
+        return extract_linkedin_job(tab, job.job_url)
     try:
         return extract_job_page(job.job_url)
     except Exception as e:
@@ -172,23 +173,24 @@ def run_enrich(
 
     needs_browser = any(_is_linkedin(j.job_url) for j in jobs)
     with (playwright_browser_context() if needs_browser else contextlib.nullcontext()) as context:
-        for job in jobs:
-            enrich_delay_jitter()
-            row_id = job.id
-            logger.info(f"job_id={row_id} extraction starting url={job.job_url}")
-            ext = _safe_extract(context, job)
-            result.attempted += 1
-            try:
-                failure = _save_one(session, job, ext, dry_run=dry_run)
-            except Exception as e:
-                session.rollback()
-                logger.exception(f"job_id={row_id} could not be saved")
-                failure = f"job_id={row_id} not saved: {e}"
-            if failure is None:
-                result.succeeded += 1
-            else:
-                result.failed += 1
-                result.errors.append(failure)
+        with contextlib.closing(JobTab(context)) as tab:
+            for job in jobs:
+                enrich_delay_jitter()
+                row_id = job.id
+                logger.info(f"job_id={row_id} extraction starting url={job.job_url}")
+                ext = _safe_extract(tab, job)
+                result.attempted += 1
+                try:
+                    failure = _save_one(session, job, ext, dry_run=dry_run)
+                except Exception as e:
+                    session.rollback()
+                    logger.exception(f"job_id={row_id} could not be saved")
+                    failure = f"job_id={row_id} not saved: {e}"
+                if failure is None:
+                    result.succeeded += 1
+                else:
+                    result.failed += 1
+                    result.errors.append(failure)
 
     logger.info(
         f"Enrich done: attempted={result.attempted} ok={result.succeeded} "
