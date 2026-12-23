@@ -54,15 +54,13 @@ def apply_phase1_fit(
     session.commit()
 
 
-def apply_phase2_paths(
+def apply_cover_letter(
     session: Session,
     job: JobModel,
     *,
-    resume_pdf_path: str,
     cover_pdf_path: str,
     dry_run: bool,
 ) -> None:
-    job.module3_resume_pdf_path = resume_pdf_path
     job.module3_cover_pdf_path = cover_pdf_path
     if dry_run:
         return

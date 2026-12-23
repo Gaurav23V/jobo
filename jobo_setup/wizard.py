@@ -427,10 +427,11 @@ class Wizard:
             problem = self.probe.opencode_problem(oc)
             self.note("opencode sign-in", "TODO" if problem else "OK",
                       f"{problem}; run: opencode auth login" if problem else "signed in, apply model offered")
+        # pdflatex makes the cover letter PDFs (through pandoc); latexmk builds resume.pdf.
         tex = [t for t in ("latexmk", "pdflatex") if which(t)]
-        self.note("latex", "OK" if tex else "TODO", ", ".join(tex) or doctor.latex_hint(self.probe))
-        for tool, hint in (("pandoc", doctor.pandoc_hint), ("pdfinfo", doctor.pdfinfo_hint)):
-            self.note(tool, "OK" if which(tool) else "TODO", which(tool) or hint(self.probe))
+        self.note("latex", "OK" if "pdflatex" in tex else "TODO", ", ".join(tex) if "pdflatex" in tex
+                  else doctor.latex_hint(self.probe))
+        self.note("pandoc", "OK" if which("pandoc") else "TODO", which("pandoc") or doctor.pandoc_hint(self.probe))
 
     def step_person(self) -> None:
         self.out("\n== About you (written to personal/, never committed) ==")
@@ -492,14 +493,11 @@ class Wizard:
         if not src.is_file():
             self.note("resume.tex", "FAIL", f"{src} not found")
             return
-        lost = doctor.resume_sections_missing(src)
-        if lost:
-            self.note("resume.tex", "FAIL", f"{src} lacks {' and '.join(lost)} (module3 tailors only those)")
-            return
         self.pdir.mkdir(parents=True, exist_ok=True)
-        if not self.write("resume.tex", dest, src.read_bytes()):
-            return
-        if not src_raw:
+        # A .tex you edited is kept; resume.pdf, the file every application uploads, is still
+        # built from it below.
+        kept = not self.write("resume.tex", dest, src.read_bytes())
+        if not src_raw and not kept:
             self.out(f"    Template copied: edit {self._rel(dest)} with your details, then re-run ./setup.sh")
         pdf = self.pdir / personal.RESUME_PDF_FILE
         if pdf.is_file() and pdf.stat().st_mtime >= dest.stat().st_mtime:
@@ -508,14 +506,14 @@ class Wizard:
         if self.probe.which("latexmk"):
             with tempfile.TemporaryDirectory() as tmp:
                 ok = self.sh(["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error",
-                              f"-outdir={tmp}", str(dest)], cwd=src.parent if src_raw else self.pdir,
+                              f"-outdir={tmp}", str(dest)], cwd=src.parent if src_raw and not kept else self.pdir,
                              capture_output=True)
                 built = Path(tmp) / "resume.pdf"
                 if ok and built.is_file():
                     self.write("resume.pdf", pdf, built.read_bytes())
                 else:
                     self.note("resume.pdf", "FAIL", f"latexmk failed; run it by hand in {self.pdir}")
-        elif not src_raw:
+        elif not pdf.is_file() and dest.read_bytes() == (TEMPLATE_DIR / personal.RESUME_TEX_FILE).read_bytes():
             self.write("resume.pdf", pdf, (TEMPLATE_DIR / personal.RESUME_PDF_FILE).read_bytes())
         else:
             self.note("resume.pdf", "TODO", "install latexmk and re-run, or put resume.pdf in personal/")

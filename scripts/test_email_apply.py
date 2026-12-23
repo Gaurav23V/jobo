@@ -71,7 +71,16 @@ class FakeGmail:
         return self
 
     def drafts(self):
-        return SimpleNamespace(create=self._create, send=self._send_draft)
+        return SimpleNamespace(create=self._create, get=self._get, update=self._update, send=self._send_draft)
+
+    def _get(self, userId, id, format):  # noqa: A002 - Gmail's own parameter names
+        import base64
+
+        raw = base64.urlsafe_b64encode(self.drafts_made[int(id.removeprefix("r-draft")) - 1]).decode()
+        return SimpleNamespace(execute=lambda: {"id": id, "message": {"raw": raw}})
+
+    def _update(self, userId, id, body):  # noqa: A002
+        raise AssertionError("a draft that already carries the final resume must not be rewritten")
 
     def messages(self):
         return SimpleNamespace(send=self._send)
@@ -155,7 +164,7 @@ def test_compose_and_send():
     print("\n[3] compose, attach, draft, send")
     job = SimpleNamespace(id=1844, company_name="Lamna", job_title="Backend and Infrastructure Engineer",
                           location="Gurgaon", job_url="https://www.linkedin.com/jobs/view/1/", metadata_json="{}",
-                          module3_fit_reasoning="fits", module3_resume_pdf_path=_pdf("resume.pdf"),
+                          module3_fit_reasoning="fits",
                           module3_cover_pdf_path=_pdf("cover.pdf"))
     mailto = email_apply.parse_mailto(LAMNA_HREF)
     seen = {}
@@ -217,9 +226,9 @@ def test_compose_and_send():
         lambda: email_apply.apply_by_email(job, mailto, how="send", generate=lambda **k: skipped, svc=svc)))
     check("other mailbox's token refused", "not the candidate" in raises(
         lambda: email_apply.apply_by_email(job, mailto, how="send", generate=gen, svc=FakeGmail("x@other.com"))))
-    nores = SimpleNamespace(**{**vars(job), "module3_resume_pdf_path": "/nonexistent.pdf"})
-    check("no tailored resume refused", "no tailored resume" in raises(
-        lambda: email_apply.apply_by_email(nores, mailto, how="send", generate=gen, svc=svc)))
+    with patch.dict(os.environ, {"JOBO_DEFAULT_RESUME_PDF": "/nonexistent.pdf"}):
+        check("no resume: refused", "resume PDF missing" in raises(
+            lambda: email_apply.apply_by_email(job, mailto, how="send", generate=gen, svc=svc)))
     check("nothing else went out", len(svc.sent) == 1)
 
 
@@ -232,7 +241,7 @@ def _session():
 def _job(s, jid, *, attempts=0, last=None):
     j = JobModel(id=jid, company_name="Proseware AI", job_title="Agent Platform Engineer",
                  job_url=f"https://www.linkedin.com/jobs/view/{jid}/", should_apply=True, applied=False,
-                 module2_enriched_at=datetime.datetime.now(), module3_resume_pdf_path=_pdf("resume.pdf"),
+                 module2_enriched_at=datetime.datetime.now(), module3_cover_pdf_path=_pdf("cover.pdf"),
                  module4_attempts=attempts, module4_last_status=last)
     s.add(j)
     s.commit()

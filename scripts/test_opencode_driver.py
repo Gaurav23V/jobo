@@ -684,7 +684,7 @@ def test_runner_switch():
             id=jid, company_name="Acme", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
             applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
             module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=4,
-            module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
+            module3_cover_pdf_path=str(pdf), module4_attempts=0,
             module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
         session.commit()
 
@@ -1015,7 +1015,7 @@ def test_sent_park():
             id=jid, company_name=f"Co{jid}", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
             applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
             module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=score,
-            module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
+            module3_cover_pdf_path=str(pdf), module4_attempts=0,
             module4_last_status=None, module4_outcome=classify_outcome(applied=False, last_status=None)))
         session.commit()
 
@@ -1317,7 +1317,7 @@ def test_surrogates_and_reports():
             id=jid, company_name=f"Co{jid}", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{jid}/",
             applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
             module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=score,
-            module3_resume_pdf_path="x.pdf", module3_cover_pdf_path="x.pdf", module4_attempts=0,
+            module3_cover_pdf_path="x.pdf", module4_attempts=0,
             module4_last_status=status, module4_outcome=classify_outcome(applied=False, last_status=status)))
         session.commit()
         return session.get(JobModel, jid)

@@ -205,7 +205,7 @@ def test_names(resume: Path):
     check("upload name is Alex_Example_Resume_<job>_<sha6>.pdf",
           name == f"Alex_Example_Resume_{JOB_ID}_{sha[:6]}.pdf", name)
     copy = Path(upload_names.prepare(JOB_ID, str(resume)))
-    check("named copy is byte-identical to module3_resume_pdf_path",
+    check("named copy is byte-identical to the final resume",
           copy.name == name and copy.read_bytes() == resume.read_bytes() and copy != resume, str(copy))
     check("prepare is idempotent on the named copy", upload_names.prepare(JOB_ID, str(copy)) == str(copy))
     check("another job gets another name", upload_names.upload_name(JOB_ID + 1, resume) != name)

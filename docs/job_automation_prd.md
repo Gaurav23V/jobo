@@ -27,7 +27,7 @@ The product is structured as a pipeline of independent services, each with a cle
 
 2. **Manual triage is time-consuming**: Each incoming job alert must be manually reviewed to decide if it is worth pursuing; no automated filtering based on profile, experience, or preferences.
 
-3. **Application material is not tailored**: Resume and cover letter variants must be manually created for each application; opportunity to auto-generate tailored materials is lost.
+3. **Cover letters are written by hand**: each application needs its own cover letter; the resume is one final file for every application.
 
 4. **Referral opportunities are not discovered**: After filtering for good fits, identifying internal connections at target companies and drafting referral messages is manual and often skipped.
 
@@ -41,7 +41,7 @@ The product is structured as a pipeline of independent services, each with a cle
 
 1. **Collect job opportunities reliably** from Gmail job-alert emails into a structured, deduplicated local database.
 2. **Filter opportunities automatically** based on user profile, preferences, and job characteristics (planned as **Module 3** fit decision; **Module 2** in the codebase is **page enrichment**, not filtering).
-3. **Prepare application materials** (resume variants, drafted answers, cover letter) with minimal manual input (**Module 3**).
+3. **Prepare application materials** (drafted answers, cover letter) with minimal manual input (**Module 3**).
 4. **Streamline application submission** by automating form filling, document uploads, and answering common questions.
 5. **Maximize referral conversion** by identifying internal connections, drafting outreach, and automating follow-ups.
 
@@ -104,7 +104,7 @@ Build a deterministic, reliable job collector that:
 
 - **module 1**: Gmail ingest → parse → SQLite `jobs` (collector); see `main.py` command `collector`.
 - **module 2**: **Job page enrichment** – open `job_url`, extract posting text and read its fields in code; updates `metadata_json`, core columns, and Module 2 provenance fields; see `main.py` command `enrich` and `docs/module2_implementation.md`. This is **not** the same as “filtering”; it prepares rich job text for downstream steps.
-- **module 3**: **Fit decision and application packet** – user context file + remote LLM (planned: Gemini) to set a **should-apply** style flag, optional tailored resume LaTeX, cover letter, local PDFs and paths for Module 4; CLI **`jobo triage`**; see `docs/module3_overview.md`.
+- **module 3**: **Fit decision and application packet** – user context file + remote LLM (planned: Gemini) to set a **should-apply** style flag, cover letter PDF and its path for Module 4 (the resume is one fixed file); CLI **`jobo triage`**; see `docs/module3_overview.md`.
 - **module 4**: Browser automation for submissions – fill ATS forms, upload files, answer questions, submit applications; LinkedIn/referral assistance as scoped later.
 
 ---

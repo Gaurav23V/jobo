@@ -8,7 +8,7 @@ Contract: system + user text + Pydantic response model -> validated instance,
 retried on failure.
 
 Put the part of the prompt that is identical across jobs (instructions,
-profile, base resume) in system_instruction: Claude Code caches the system
+profile, resume) in system_instruction: Claude Code caches the system
 prompt, so parallel fit calls re-read it cheaply instead of paying full price
 for it on every job.
 """
@@ -110,7 +110,7 @@ def detect_limit(stdout: str | None, stderr: str | None) -> ClaudeLimitError | N
 _JSON_BLOCK_RE = re.compile(r"[\[{].*[\]}]", re.DOTALL)
 
 # A literal newline/tab inside a JSON string value (common when models emit
-# multi-line LaTeX in a JSON field). Escape control chars that sit between
+# multi-line text in a JSON field). Escape control chars that sit between
 # unescaped quotes so json.loads can parse it.
 _STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 

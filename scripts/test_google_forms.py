@@ -132,7 +132,7 @@ def _job(s, jid, *, attempts=0, last=None):
     j = JobModel(id=jid, company_name="Corvid", job_title="Full Stack AI Engineer",
                  job_url=f"https://www.linkedin.com/jobs/view/{jid}/", should_apply=True, applied=False,
                  module2_enriched_at=__import__("datetime").datetime.now(),
-                 module3_resume_pdf_path=str(pdf), module4_attempts=attempts, module4_last_status=last)
+                 module3_cover_pdf_path=str(pdf), module4_attempts=attempts, module4_last_status=last)
     s.add(j)
     s.commit()
     return j

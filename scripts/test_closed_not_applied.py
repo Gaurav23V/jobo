@@ -65,7 +65,6 @@ def new_job(session, jid: int, company: str = "TestCo") -> JobModel:
         module2_enriched_at=datetime.now(),
         should_apply=True,
         module3_fit_score=4,
-        module3_resume_pdf_path=f"/tmp/resume_{jid}.pdf",
         module3_cover_pdf_path=f"/tmp/cover_{jid}.pdf",
         module4_attempts=0,
     )

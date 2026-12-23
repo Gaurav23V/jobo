@@ -50,7 +50,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import Base, JobModel  # noqa: E402
 from module3 import claude_auth, claude_client, llm, opencode_triage, runner  # noqa: E402
 from module3.runner import MODELS_OUT_EXIT, Module3Result  # noqa: E402
-from module3.schema import FitDecisionOutput, MaterialsOutput  # noqa: E402
+from module3.schema import FitDecisionOutput, CoverLetterOutput  # noqa: E402
 from policy import model_limits  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -166,8 +166,7 @@ def inproc_run(argv, *, input=None, capture_output=None, text=None, timeout=None
 # --- scripted answers, shaped like the real ones -----------------------------------------
 
 FIT = {"fit_score": 4, "reasoning": "good fit", "highlighted_project_names": []}
-MATERIALS = {"resume_needs_update": False, "skills_section": "", "projects_section": "",
-             "cover_letter": "Dear hiring team, I would like to apply."}
+LETTER = {"cover_letter": "Dear hiring team, I would like to apply."}
 LIMIT_LINE = "You've hit your session limit · resets 3:20am (Asia/Kolkata)"
 
 
@@ -214,7 +213,7 @@ def oc_free_limit(ms: int = 40820) -> dict:
 ENV_KEYS = ("JOBO_CLAUDE_BIN", "JOBO_OPENCODE_BIN", "JOBO_OPENCODE_STATE_DIR", "JOBO_CLAUDE_MODEL",
             "JOBO_CLAUDE_FIT_MODEL", "JOBO_APPLY_MODEL", "JOBO_APPLY_FALLBACK_MODEL", "JOBO_MODEL_BLOCK_SEC",
             "JOBO_LLM_BACKEND", "JOBO_TEST_API_TOKEN", "BW_SESSION", "JOBO_OPENCODE_TRIAGE_TIMEOUT_SEC",
-            "JOBO_OPENCODE_TRIAGE_WORKERS", "JOBO_BASE_RESUME_TEX", "JOBO_DEFAULT_RESUME_PDF",
+            "JOBO_OPENCODE_TRIAGE_WORKERS", "JOBO_DEFAULT_RESUME_PDF",
             "JOBO_ARTIFACTS_DIR", "JOBO_TRIAGE_WORKERS", "JOBO_PROFILE_CONTEXT_PATH")
 _saved_env: dict = {}
 SLEEPS: list[float] = []
@@ -672,18 +671,6 @@ def section_switch(root: Path) -> None:
 
 class FakePdf:
     @staticmethod
-    def compile_latex_to_pdf(tex_content, out_dir, stem="resume"):
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"{stem}.tex").write_text(tex_content, encoding="utf-8")
-        p = out_dir / f"{stem}.pdf"
-        p.write_bytes(b"%PDF-fake")
-        return p
-
-    @staticmethod
-    def count_pdf_pages(pdf_path):
-        return 1
-
-    @staticmethod
     def cover_to_pdf(text_, out_pdf):
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         out_pdf.write_bytes(b"%PDF-fake")
@@ -710,8 +697,7 @@ def run_stage(session, root: Path, *, workers: int = 1, min_score: int | None = 
     saved = (runner.preflight.check_job_open, runner.pdf)
     art = root / f"art{_state_counter[0]}"
     art.mkdir(exist_ok=True)
-    os.environ.update(JOBO_BASE_RESUME_TEX=str(REPO / "personal.example" / "resume.tex"),
-                      JOBO_DEFAULT_RESUME_PDF=str(REPO / "personal.example" / "resume.pdf"),
+    os.environ.update(JOBO_DEFAULT_RESUME_PDF=str(REPO / "personal.example" / "resume.pdf"),
                       JOBO_ARTIFACTS_DIR=str(art), JOBO_TRIAGE_WORKERS=str(workers),
                       JOBO_PROFILE_CONTEXT_PATH=str(REPO / "scripts" / "fixtures" / "module3_profile.md"))
     runner.preflight.check_job_open = lambda url: SimpleNamespace(should_skip=False, reason="open")
@@ -815,27 +801,27 @@ def section_runner(root: Path) -> None:
     check("  DeepSeek key blocked in the shared file from the retryAfterMs",
           near(block_file_until(FALLBACK), datetime.now(timezone.utc) + timedelta(seconds=90), 15), str(block_file_until(FALLBACK)))
 
-    # (e) phase 2: fit on Sonnet, materials hit both limits -> stop, fit scores kept
+    # (e) phase 2: fit on Sonnet, the cover letter hits both limits -> stop, fit scores kept
     fresh_state(root)
-    script("claude", [{**FIT_RULE, "resp": claude_ok(FIT)}, {"if": "MaterialsOutput", "resp": claude_envelope_error(LIMIT_LINE)}])
-    script("opencode", [{"if": "MaterialsOutput", "resp": oc_go_limit(600)}])
+    script("claude", [{**FIT_RULE, "resp": claude_ok(FIT)}, {"if": "CoverLetterOutput", "resp": claude_envelope_error(LIMIT_LINE)}])
+    script("opencode", [{"if": "CoverLetterOutput", "resp": oc_go_limit(600)}])
     s = make_session(root, "e.db")
     add_jobs(s, range(1, 4))
     r = run_stage(s, root, workers=1, min_score=1)
-    paths = s.query(JobModel).filter(JobModel.module3_resume_pdf_path.isnot(None)).count()
-    check("phase 2 out of models: fit scores kept (module3_model claude/sonnet), no materials, stage stopped",
+    paths = s.query(JobModel).filter(JobModel.module3_cover_pdf_path.isnot(None)).count()
+    check("phase 2 out of models: fit scores kept (module3_model claude/sonnet), no cover letter, stage stopped",
           r.phase1_run == 3 and set(models_by_job(s).values()) == {"claude/sonnet"} and paths == 0 and r.phase2_run == 0
           and r.models_out and r.limit_skipped == 3 and r.failed == 0,
           f"p1={r.phase1_run} p2={r.phase2_run} skipped={r.limit_skipped} failed={r.failed} {r.errors[:1]}")
-    check("  only one materials attempt was made on each model (early stop)",
-          len([c for c in calls("claude") if "MaterialsOutput" in c["stdin"] + " ".join(c["argv"])]) == 1
+    check("  only one cover letter attempt was made on each model (early stop)",
+          len([c for c in calls("claude") if "CoverLetterOutput" in c["stdin"] + " ".join(c["argv"])]) == 1
           and len(calls("opencode")) == 1)
     check("  verdict STOPPED, exit 6", runner.triage_health(r).exit_code == MODELS_OUT_EXIT)
 
-    # (f) materials written by DeepSeek, fit by Sonnet: module3_model stays the fit model, log names both
+    # (f) cover letters written by DeepSeek, fit by Sonnet: module3_model stays the fit model, log names both
     fresh_state(root)
-    script("claude", [{**FIT_RULE, "resp": claude_ok(FIT)}, {"if": "MaterialsOutput", "resp": claude_envelope_error(LIMIT_LINE)}])
-    script("opencode", [{"if": "MaterialsOutput", "resp": oc_json(MATERIALS)}])
+    script("claude", [{**FIT_RULE, "resp": claude_ok(FIT)}, {"if": "CoverLetterOutput", "resp": claude_envelope_error(LIMIT_LINE)}])
+    script("opencode", [{"if": "CoverLetterOutput", "resp": oc_json(LETTER)}])
     s = make_session(root, "f.db")
     add_jobs(s, [1, 2])
     log_lines: list[str] = []
@@ -853,15 +839,15 @@ def section_runner(root: Path) -> None:
     finally:
         runner.logger.removeHandler(handler)
         runner.logger.setLevel(old_level)
-    paths = s.query(JobModel).filter(JobModel.module3_resume_pdf_path.isnot(None)).count()
-    check("materials via DeepSeek after a Sonnet limit: both jobs get their PDFs, stage OK",
+    paths = s.query(JobModel).filter(JobModel.module3_cover_pdf_path.isnot(None)).count()
+    check("cover letters via DeepSeek after a Sonnet limit: both jobs get their PDFs, stage OK",
           r.phase2_run == 2 and paths == 2 and not r.models_out and runner.triage_health(r).exit_code == 0,
           f"p2={r.phase2_run} paths={paths} {r.errors[:1]}")
-    check("  module3_model stays 'claude/sonnet' (the fit scorer); the log line names the materials model",
+    check("  module3_model stays 'claude/sonnet' (the fit scorer); the log line names the cover letter model",
           set(models_by_job(s).values()) == {"claude/sonnet"}
-          and any(FALLBACK in x and "claude/sonnet" in x and "materials" in x for x in log_lines), str(log_lines[-2:])[:120])
-    check("  claude was asked for materials once (the limit), then skipped", len(
-        [c for c in calls("claude") if "MaterialsOutput" in c["stdin"] + " ".join(c["argv"])]) == 1)
+          and any(FALLBACK in x and "claude/sonnet" in x and "cover letter" in x for x in log_lines), str(log_lines[-2:])[:120])
+    check("  claude was asked for the cover letter once (the limit), then skipped", len(
+        [c for c in calls("claude") if "CoverLetterOutput" in c["stdin"] + " ".join(c["argv"])]) == 1)
 
     # (g) a plain failure is still a failure and does not stop the stage
     fresh_state(root)

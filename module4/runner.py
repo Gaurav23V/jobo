@@ -52,7 +52,7 @@ from module4 import (
     submission_audit,
     upload_names,
 )
-from policy import employer_blocklist, model_limits, paused_sites
+from policy import employer_blocklist, model_limits, paused_sites, personal
 
 logger = logging.getLogger(__name__)
 
@@ -437,6 +437,18 @@ def health_verdict(result: "Module4Result") -> HealthVerdict:
     return HealthVerdict(False, "DEGRADED", reasons)
 
 
+def _resume_ready(result: "Module4Result") -> bool:
+    """False, with why recorded, when there is no resume to send: nothing is applied or charged."""
+    problem = personal.final_resume_problem()
+    if not problem:
+        return True
+    problem = f"{problem}. Nothing was applied and no job was charged"
+    logger.error("Apply stage stopped: %s", problem)
+    result.apply_unusable = problem
+    result.details.append(f"ABORTED: {problem}")
+    return False
+
+
 def apply_preflight(result: "Module4Result") -> bool:
     """Refuse to start when the apply agent cannot run: JOBO_APPLY_RUNNER names a removed runner,
     the opencode binary is missing, opencode is not signed in for the model's provider, or the
@@ -578,7 +590,7 @@ def _send_parked_draft(session, job, parked: tuple[str, str], result: "Module4Re
     jid = job.id
     draft_id, to = parked
     try:
-        mid = email_apply.send_draft(draft_id)
+        mid = email_apply.send_draft(draft_id, jid)
     except Exception as e:  # noqa: BLE001 - leave it parked; the next run tries again
         logger.warning("[%s] Sending parked email draft %s failed: %s", jid, draft_id, e)
         result.failed += 1
@@ -716,7 +728,8 @@ def run_module4(
     workers. None is the single-worker runner, unchanged.
     """
     result = Module4Result()
-    if not dry_run and not apply_preflight(result):
+    # Before anything else, dry run or not (a dry run submits too).
+    if not _resume_ready(result) or (not dry_run and not apply_preflight(result)):
         if worker is not None:
             worker.stop_all("apply agent unusable")
         return result
@@ -827,8 +840,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             logger.warning("[%s] Refusing, blocked employer: %s", jid, blocked_reason)
             continue
 
-        # A Gmail draft parked by draft mode (module4/email_apply.py): sent as
-        # it stands once the mode is "send", with no agent; else left waiting.
+        # A Gmail draft parked by draft mode (module4/email_apply.py): sent, with the current
+        # resume attached, once the mode is "send", with no agent; else left waiting.
         parked = email_apply.parked_draft(job.module4_last_status)
         if parked:
             if email_apply.mode() != "send" or dry_run:
@@ -1051,26 +1064,19 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             browser_session.close_extra_tabs()
             continue
 
-        resume = (job.module3_resume_pdf_path or "").strip()
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not resume:
-            # Triage has not written it yet (both models were out, or the materials call
+        if not cover:
+            # Triage has not written it yet (both models were out, or the cover letter call
             # failed). Nothing about the form: not charged, and the next triage writes it.
             result.attempted -= 1
-            result.details.append(f"job_id={jid}: SKIPPED (no resume written yet, attempt not counted)")
+            result.details.append(f"job_id={jid}: SKIPPED (no cover letter written yet, attempt not counted)")
             continue
-        if not Path(resume).is_file():
-            persist.mark_status(
-                session, job, "failed:missing_resume", dry_run=dry_run, count_as_attempt=True
-            )
-            if job.module4_attempts >= constants.max_attempts_per_job():
-                persist.drop_permanently(session, job, dry_run=dry_run)
-                result.details.append(
-                    f"job_id={jid}: DROPPED after {job.module4_attempts} attempts (resume never materialized)"
-                )
-            result.failed += 1
-            result.details.append(f"job_id={jid}: resume missing ({resume})")
-            continue
+        # Every application uploads the one final resume, as the file is now. The row's
+        # module3_resume_pdf_path (an old per-job resume) is never read.
+        if not _resume_ready(result):
+            result.attempted -= 1
+            break
+        resume = str(personal.final_resume_path())
 
         is_retry = (job.module4_attempts or 0) > 0
         previous_failure = None
@@ -1095,7 +1101,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         # The agent uploads a byte-identical copy named for this job
         # (<First>_<Last>_Resume_<id>_<hash>.pdf), so the file it sends can be
         # told apart from resumes a site already holds (TODO item 18).
-        upload_resume = upload_names.prepare(jid, str(Path(resume).resolve()), "resume")
+        upload_resume = upload_names.prepare(jid, resume, "resume")
         upload_cover = (upload_names.prepare(jid, str(Path(cover).resolve()), "cover")
                         if cover and Path(cover).is_file() else None)
         form_url = worker.apply_url if worker is not None else None
@@ -1110,7 +1116,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             title=job.job_title or "",
             url=form_url or job.job_url,
             listing_url=job.job_url if form_url else None,
-            resume_path=upload_resume or str(Path(resume).resolve()),
+            resume_path=upload_resume or resume,
             cover_path=upload_cover,
             previous_failure=previous_failure,
             step_budget=agent_driver.step_budget(is_retry=is_retry, budget_boost=budget_boost),
@@ -1135,7 +1141,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 cdp_url=cdp,
                 job_id=jid,
                 is_retry=is_retry,
-                resume_path=upload_resume or str(Path(resume).resolve()),
+                resume_path=upload_resume or resume,
                 cover_path=upload_cover,
                 budget_boost=budget_boost,
                 source_url=str(form_url or job.job_url or ""),

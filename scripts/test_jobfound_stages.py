@@ -149,7 +149,6 @@ def jobfound(**kw) -> dict:
 def queued(**kw) -> dict:
     kw.setdefault("should_apply", True)
     kw.setdefault("module3_fit_score", 4)
-    kw.setdefault("module3_resume_pdf_path", str(RESUME))
     kw.setdefault("module3_cover_pdf_path", str(RESUME))
     return enriched(**kw)
 

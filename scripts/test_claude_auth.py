@@ -234,13 +234,12 @@ def add_triage_jobs(session, ids) -> None:
 
 
 def run_triage(session, fake_llm, workers: str = "12") -> Module3Result:
-    keys = ("JOBO_BASE_RESUME_TEX", "JOBO_DEFAULT_RESUME_PDF", "JOBO_ARTIFACTS_DIR",
+    keys = ("JOBO_DEFAULT_RESUME_PDF", "JOBO_ARTIFACTS_DIR",
             "JOBO_TRIAGE_WORKERS", "JOBO_LLM_BACKEND", "JOBO_PROFILE_CONTEXT_PATH")
     saved_env = {k: os.environ.get(k) for k in keys}
     saved = (runner.llm.generate_structured, runner.preflight.check_job_open)
     art = tempfile.TemporaryDirectory()
     os.environ.update(
-        JOBO_BASE_RESUME_TEX=str(REPO / "personal.example" / "resume.tex"),
         JOBO_DEFAULT_RESUME_PDF=str(REPO / "personal.example" / "resume.pdf"),
         JOBO_ARTIFACTS_DIR=art.name, JOBO_TRIAGE_WORKERS=workers,
         JOBO_PROFILE_CONTEXT_PATH=str(PROFILE_PATH),

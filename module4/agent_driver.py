@@ -217,7 +217,7 @@ class ApplyOutcome:
 # saved, pre-selected (old) resume and zero uploads; every one of them used
 # `NEED_CLICK: Submit application`. Three layers stop that now:
 #   1. the prompt tells the agent to always NEED_UPLOAD on Easy Apply's resume
-#      step, and each job uploads a uniquely named copy of its own resume
+#      step, and each job uploads a uniquely named copy of the resume
 #      (module4/upload_names.py) so its card can be told apart from saved ones;
 #   2. the NEED_CLICK gate below refuses a submit-like click while an Easy
 #      Apply modal's selected resume is not this job's file (driver side, no

@@ -204,7 +204,7 @@ def prefilter(dry_run: bool, quiet: bool):
 @click.option(
     "--force",
     is_flag=True,
-    help="Ignore idempotency; re-run fit and/or materials for enriched jobs",
+    help="Ignore idempotency; re-run fit and/or cover letters for enriched jobs",
 )
 @click.option(
     "--min-score",
@@ -221,7 +221,7 @@ def prefilter(dry_run: bool, quiet: bool):
 @click.option(
     "--queued",
     is_flag=True,
-    help="Re-score and regenerate materials for jobs in the apply queue only "
+    help="Re-score and rewrite cover letters for jobs in the apply queue only "
     "(should_apply, not applied, not closed); use after a resume/profile change",
 )
 @click.option("--quiet", is_flag=True, help="Suppress verbose output")
@@ -233,7 +233,7 @@ def triage(
     job_id: int | None,
     queued: bool,
 ):
-    """Module 3: triage enriched jobs (Claude Code fit + resume/cover PDF paths)."""
+    """Module 3: triage enriched jobs (Claude Code fit score + cover letter)."""
     from policy import personal
     personal.require_real("triage")
 
@@ -270,7 +270,7 @@ def triage(
         click.echo(f"  Phase 2 run: {result.phase2_run}")
         click.echo(f"  Phase 2 skipped: {result.phase2_skipped}")
         if result.phase2_closed:
-            click.echo(f"  Phase 2 closed (dead listing, no materials made): {result.phase2_closed}")
+            click.echo(f"  Phase 2 closed (dead listing, no cover letter written): {result.phase2_closed}")
         click.echo(f"  Failed: {result.failed}")
         if result.auth_failures or result.auth_skipped:
             click.echo(
@@ -1009,7 +1009,7 @@ def auth_check(stage: str):
 @click.option("--mailto", default="", help="The posting's mailto: href (default: the one in the job's last status)")
 @click.option("--draft", "how", flag_value="draft", default=True, help="Create a Gmail draft only (default)")
 @click.option("--send", "how", flag_value="send", help="Write and send the email now")
-@click.option("--send-draft", "how", flag_value="send-draft", help="Send the job's parked email draft as it stands")
+@click.option("--send-draft", "how", flag_value="send-draft", help="Send the job's parked email draft, with the current resume attached")
 def email_apply_cmd(job_id: int, mailto: str, how: str):
     """Apply to one mailto-only posting by email from the candidate's Gmail.
 
@@ -1018,8 +1018,12 @@ def email_apply_cmd(job_id: int, mailto: str, how: str):
     """
     from db.models import JobModel
     from module4 import email_apply, persist
+    from policy import personal
 
     logging.basicConfig(level=logging.INFO)
+    problem = personal.final_resume_problem()
+    if problem:
+        raise click.ClickException(problem)
     session = get_session()
     try:
         job = session.get(JobModel, job_id)
@@ -1031,7 +1035,7 @@ def email_apply_cmd(job_id: int, mailto: str, how: str):
             parked = email_apply.parked_draft(job.module4_last_status)
             if not parked:
                 raise click.ClickException(f"job {job_id} has no parked email draft")
-            mid = email_apply.send_draft(parked[0])
+            mid = email_apply.send_draft(parked[0], job.id)
             persist.mark_applied(session, job, status=email_apply.sent_status(mid, parked[1]))
             click.echo(f"job {job_id}: sent draft {parked[0]} to {parked[1]} (gmail id {mid})")
             return

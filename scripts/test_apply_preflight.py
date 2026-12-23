@@ -75,7 +75,7 @@ def make_db(tag: str, n: int):
             s.add(JobModel(
                 id=i, company_name=f"Employer {i}", job_title="Engineer",
                 job_url=f"https://www.linkedin.com/jobs/view/{i}/", should_apply=True, applied=False,
-                module3_fit_score=4, module3_resume_pdf_path=str(resume), module3_cover_pdf_path=str(resume),
+                module3_fit_score=4, module3_cover_pdf_path=str(resume),
                 module4_attempts=0, module4_last_status=None, referred_json="[]", metadata_json="{}",
                 module2_attempted=True, module2_enriched_at=datetime.now(),
                 module4_outcome=classify_outcome(applied=False, last_status=None),

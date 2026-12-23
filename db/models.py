@@ -87,6 +87,9 @@ class JobModel(Base):
     module3_fit_score = Column(Integer, nullable=True)
     module3_fit_reasoning = Column(Text, nullable=True)
     module3_highlighted_projects = Column(Text, nullable=True)
+    # Legacy, unused: the per-job resume an older jobo wrote. Kept so old databases and their
+    # history stay intact; nothing reads or writes it. Every application uploads the one
+    # final resume (policy/personal.py final_resume_path()).
     module3_resume_pdf_path = Column(Text, nullable=True)
     module3_cover_pdf_path = Column(Text, nullable=True)
     # The model that scored the job's fit (the subscription model, or the fallback

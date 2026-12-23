@@ -25,7 +25,7 @@ def list_jobs_for_module3(
     running the full triage pass.
 
     Blocked employers are dropped here so we never even spend an LLM fit call
-    or generate PDFs for a company we will never apply to. `force` does not
+    or write a cover letter for a company we will never apply to. `force` does not
     override the blocklist by design.
 
     Rows the post-enrich rule filter dropped (prefilter_reason set, see
@@ -56,7 +56,7 @@ def list_jobs_for_module3(
     if queued:
         # Only the live apply queue (same filter module4 uses): should_apply,
         # not applied, not a dead listing. The runner re-runs both phases for
-        # these, which is how materials are refreshed after a base-resume or
+        # these, which is how cover letters are refreshed after a resume or
         # profile change without re-scoring every enriched row.
         q = (
             q.filter(JobModel.should_apply.is_(True))
@@ -64,10 +64,12 @@ def list_jobs_for_module3(
             .filter(JobModel.module4_closed_at.is_(None))
         )
     elif not force:
-        resume_bad = _path_incomplete(JobModel.module3_resume_pdf_path)
-        cover_bad = _path_incomplete(JobModel.module3_cover_pdf_path)
-        paths_incomplete = or_(resume_bad, cover_bad)
-        needs_phase2 = and_(JobModel.should_apply.is_(True), paths_incomplete)
+        # Phase 2 is the cover letter only: every application uploads the one
+        # final resume, so the legacy module3_resume_pdf_path plays no part.
+        needs_phase2 = and_(
+            JobModel.should_apply.is_(True),
+            _path_incomplete(JobModel.module3_cover_pdf_path),
+        )
         needs_work = or_(JobModel.module3_fit_score.is_(None), needs_phase2)
         q = q.filter(needs_work)
     rows = q.order_by(JobModel.id).all()

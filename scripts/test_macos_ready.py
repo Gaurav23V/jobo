@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 from datetime import datetime
@@ -220,14 +221,12 @@ def checks_and_setup(base: Path) -> None:
     mac, linux = rows(base, probe(base, "darwin", {})), rows(base, probe(base, "linux", {}))
     for name, brew, apt in (("chromium", "brew install --cask google-chrome", "sudo apt install chromium"),
                             ("latex", "brew install texlive", "sudo apt install latexmk"),
-                            ("pandoc (cover letters)", "brew install pandoc", "sudo apt install pandoc"),
-                            ("pdfinfo (one-page check)", "brew install poppler", "sudo apt install poppler-utils")):
+                            ("pandoc (cover letters)", "brew install pandoc", "sudo apt install pandoc")):
         check(f"macOS hint for {name}", brew in mac[name].hint, mac[name].hint)
         check(f"Linux hint for {name} unchanged", apt in linux[name].hint, linux[name].hint)
     check("no apt hint anywhere on macOS", not [c.hint for c in mac.values() if "apt " in c.hint])
-    check("pdfinfo missing is a warning", mac["pdfinfo (one-page check)"].status == doctor.WARN)
-    found = rows(base, probe(base, "darwin", {"pdfinfo": "/x/pdfinfo"}))["pdfinfo (one-page check)"]
-    check("pdfinfo found is OK", found.status == doctor.OK and found.detail == "/x/pdfinfo")
+    check("nothing asks for pdfinfo/poppler", not [c for c in (*mac.values(), *linux.values())
+                                                  if "poppler" in c.hint or "pdfinfo" in c.name])
     for tab in ("", None, "0 1 * * * /bin/other\n"):
         got = rows(base, probe(base, "darwin", {}, crontab=tab))
         sched = got.get("schedule")
@@ -263,14 +262,38 @@ def checks_and_setup(base: Path) -> None:
             check("macOS: the wizard says runs are manual", report.get("schedule", ("",))[0] == "MANUAL", report)
             check("macOS: no apt hint, no Playwright install offer", "apt " not in text and not calls, text)
             check("macOS: chromium hint is brew", "brew install --cask" in report["chromium"][1], report["chromium"])
-            check("macOS: pandoc and pdfinfo hints are brew", "brew install pandoc" in report["pandoc"][1]
-                  and "brew install poppler" in report["pdfinfo"][1])
+            check("macOS: the pandoc hint is brew, and pdfinfo is not asked for",
+                  "brew install pandoc" in report["pandoc"][1] and "pdfinfo" not in report)
         else:
             check("Linux: cron is still installed", [c for c in calls if c[1][0] == "crontab"] != [], calls)
 
 
 class _Done:
     returncode = 0
+
+
+def cookies(base: Path) -> None:
+    print("7. jobo doctor: the LinkedIn cookie, wherever this Chrome keeps it")
+
+    def store(path: Path, name: str, domain: str = ".linkedin.com") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as con, con:
+            con.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB)")
+            con.execute("INSERT INTO cookies VALUES (?, ?, ?)", (domain, name, b"opaque"))
+
+    for where in ("Default/Cookies", "Default/Network/Cookies"):
+        profile = base / where.replace("/", "-")
+        store(profile / where, "li_at")
+        check(f"li_at in {where}: signed in", doctor.linkedin_signed_in(profile))
+    profile = base / "moved"
+    store(profile / "Default/Cookies", "lang")
+    store(profile / "Default/Network/Cookies", "li_at")
+    check("a stale old database does not hide the new one", doctor.linkedin_signed_in(profile))
+    profile = base / "signed-out"
+    store(profile / "Default/Network/Cookies", "lang")
+    store(profile / "Default/Cookies", "li_at", ".example.com")
+    check("no LinkedIn li_at in either: not signed in", not doctor.linkedin_signed_in(profile))
+    check("no profile at all: not signed in", not doctor.linkedin_signed_in(base / "nothing"))
 
 
 def schedule(base: Path) -> None:
@@ -360,7 +383,7 @@ def runner(base: Path) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="jobo-macos-") as tmp:
         base = Path(tmp).resolve()
-        for part in (lookup, starting, enrich, checks_and_setup, schedule, runner):
+        for part in (lookup, starting, enrich, checks_and_setup, schedule, runner, cookies):
             sub = base / part.__name__
             sub.mkdir()
             part(sub)

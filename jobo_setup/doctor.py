@@ -49,7 +49,6 @@ PY_MODULES = (
     "websocket",
 )
 REQUIRED_FIELDS = ("full_name", "email", "phone", "location", "linkedin_url")
-RESUME_SECTIONS = (r"\section{Programming Skills}", r"\section{Projects}")
 CRON_MARKER = "scripts/daily_pipeline.sh"
 
 
@@ -172,10 +171,6 @@ def pandoc_hint(probe: Probe) -> str:
     return "brew install pandoc" if probe.macos else "install: sudo apt install pandoc (or https://pandoc.org/installing.html)"
 
 
-def pdfinfo_hint(probe: Probe) -> str:
-    return "brew install poppler" if probe.macos else "sudo apt install poppler-utils"
-
-
 def latex_hint(probe: Probe) -> str:
     return LATEX_BREW if probe.macos else LATEX_APT
 
@@ -188,14 +183,14 @@ def settings(root: Path) -> dict[str, str]:
     return values
 
 
-def resume_sections_missing(tex: Path) -> list[str]:
-    text = tex.read_text(encoding="utf-8", errors="replace")
-    return [s for s in RESUME_SECTIONS if s not in text]
-
-
 def linkedin_signed_in(profile: Path) -> bool:
-    """li_at cookie present in the profile (name only; values stay encrypted)."""
-    db = profile / "Default" / "Cookies"
+    """li_at cookie present in the profile (name only; values stay encrypted).
+
+    Newer Chrome keeps the cookie database in Default/Network/, older in Default/."""
+    return any(_has_li_at(profile / "Default" / rel) for rel in ("Network/Cookies", "Cookies"))
+
+
+def _has_li_at(db: Path) -> bool:
     if not db.is_file():
         return False
     try:
@@ -279,17 +274,23 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
             hint += f"; until then chmod 600 {secrets}"
         add("old passwords", WARN, "old passwords in secrets.json are ignored; run `jobo passwords import`", hint)
 
-    tex, pdf = personal.resume_tex_path(), personal.resume_pdf_path()
+    tex = personal.resume_tex_path()
+    pdf = personal.final_resume_path(cfg.get(personal.RESUME_PDF_ENV) or "")
     if not tex.is_file():
-        add("resume.tex", MISSING, f"{tex} not found", "run ./setup.sh (own .tex or the bundled template)")
-    elif lost := resume_sections_missing(tex):
-        add("resume.tex", MISSING, "lacks " + " and ".join(lost), "module3 tailors only these sections; add them")
+        add("resume.tex", MISSING, f"{tex} not found (cover letters are written from it)",
+            "run ./setup.sh (own .tex or the bundled template)")
     else:
-        add("resume.tex", OK, "has Programming Skills + Projects sections")
-    if pdf.is_file():
-        add("resume.pdf", OK, f"{pdf.stat().st_size} bytes")
+        add("resume.tex", OK, f"{tex.stat().st_size} bytes")
+    example_pdf = personal.EXAMPLE_DIR / personal.RESUME_PDF_FILE
+    if (not personal.is_example() and pdf.is_file() and example_pdf.is_file()
+            and pdf.read_bytes() == example_pdf.read_bytes()):
+        add("resume.pdf", MISSING, f"{pdf} is still the fictional example resume: applications would send it",
+            "put your final resume there")
+    elif pdf.is_file() and pdf.stat().st_size:
+        add("resume.pdf", OK, f"{pdf} ({pdf.stat().st_size} bytes): every application uploads this file")
     else:
-        add("resume.pdf", MISSING, f"{pdf} not found", f"latexmk -pdf {tex.name} in {tex.parent}")
+        add("resume.pdf", MISSING, f"{pdf} not found or empty: nothing can be scored or applied",
+            f"put your final resume there, or: latexmk -pdf {tex.name} in {tex.parent}")
 
     try:
         from module3.context_loader import get_introduction_markdown, list_project_names
@@ -385,17 +386,11 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         else:
             add(label, MISSING, f"{rel} not found", hint)
 
-    tools = [t for t in ("latexmk", "pdflatex") if probe.which(t)]
-    if tools:
-        add("latex", OK, ", ".join(tools))
+    pdflatex = probe.which("pdflatex")  # pandoc's PDF engine
+    if pdflatex:
+        add("latex", OK, pdflatex)
     else:
-        add("latex", MISSING, "latexmk/pdflatex not found (needed for tailored resumes)", latex_hint(probe))
-    pdfinfo = probe.which("pdfinfo")
-    if pdfinfo:
-        add("pdfinfo (one-page check)", OK, pdfinfo)
-    else:
-        add("pdfinfo (one-page check)", WARN, "not on PATH: tailored resumes are not checked to be one page",
-            pdfinfo_hint(probe))
+        add("latex", MISSING, "pdflatex not found (needed for cover letter PDFs)", latex_hint(probe))
 
     tab = probe.crontab()
     scheduled = any(CRON_MARKER in line and str(root) in line and not line.lstrip().startswith("#")

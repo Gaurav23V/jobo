@@ -1,12 +1,8 @@
-"""Per-application audit manifest for Module 3 (resume/cover materials).
+"""Per-application audit manifest for Module 3 (the cover letter).
 
-Writes a small JSON file alongside each job's generated resume/cover PDFs
-capturing exactly what template/profile version produced them. This exists
-so a future base-template fix (like the 2026-09-01 missing-employer bug,
-discovered only by manually diffing git history) can be traced automatically:
-"which of my already-submitted applications used a resume that was missing
-job X" becomes a one-line query over these manifests instead of an ad-hoc
-forensic dig.
+A small JSON file beside each job's cover letter PDF saying which resume text and
+profile version it was written from. Which resume file was uploaded is recorded
+at apply time (module4/submission_audit.py).
 """
 
 from __future__ import annotations
@@ -27,10 +23,8 @@ def write_manifest(
     job_id: int,
     company: str,
     title: str,
-    base_resume_tex: str,
+    resume_latex: str,
     profile_markdown: str,
-    resume_needs_update: bool,
-    resume_pdf_path: str,
     cover_pdf_path: str,
 ) -> Path:
     """Write manifest.json in art_dir. Returns its path."""
@@ -39,10 +33,8 @@ def write_manifest(
         "company": company,
         "title": title,
         "generated_at": datetime.now().isoformat(),
-        "base_resume_tex_hash": _sha256(base_resume_tex),
+        "resume_tex_hash": _sha256(resume_latex),
         "candidate_profile_hash": _sha256(profile_markdown),
-        "resume_tailored": resume_needs_update,
-        "resume_pdf_path": resume_pdf_path,
         "cover_pdf_path": cover_pdf_path,
     }
     art_dir.mkdir(parents=True, exist_ok=True)
