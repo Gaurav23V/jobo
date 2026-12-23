@@ -279,7 +279,7 @@ def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path:
     if stop_path:
         env["JOBO_TOOL_STOP"] = str(stop_path)
     # Settings the tool server must see exactly as the driver does.
-    for name in ("JOBO_PERSONAL_DIR", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS",
+    for name in ("JOBO_PERSONAL_DIR", "JOBO_QUIET_BROWSER", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS",
                  *BW_TOOL_SETTINGS):
         if os.environ.get(name, "").strip():
             env[name] = os.environ[name].strip()

@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from policy import host
+from policy import host, quiet_browser
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +53,13 @@ def _cdp_alive(port: int, timeout: float = 1.5) -> bool:
         return False
 
 
-def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) -> str:
+def ensure_browser_running(
+    profile_dir: Path, *, startup_timeout: float = 30.0, quiet: bool = True
+) -> str:
     """Idempotent: attach to an already-listening CDP port, or launch fresh.
+
+    On macOS the browser does not keep the focus (policy/quiet_browser.py);
+    `quiet=False` is for a window the user is asked to work in.
 
     Returns the CDP URL. Raises RuntimeError if the browser never comes up
     (e.g. missing DISPLAY/XAUTHORITY for headed mode).
@@ -62,6 +67,8 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
     port = cdp_port()
     if _cdp_alive(port):
         logger.info("Browser already running on CDP port %d, reusing.", port)
+        if quiet:  # for the tabs and windows it opens from now on
+            quiet_browser.watch(quiet_browser.APPLY, cdp_url())
         return cdp_url()
 
     binary = _find_chrome_binary()
@@ -92,6 +99,8 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
             # animation frames, or some forms never re-enable their buttons.
             "--disable-backgrounding-occluded-windows",
         ]
+        if quiet:
+            args += quiet_browser.launch_args(quiet_browser.APPLY)
     env = dict(os.environ)
     # DISPLAY/XAUTHORITY are an X11 (Linux) concept. macOS opens headed
     # windows through the logged-in user's window server and never sets
@@ -104,6 +113,9 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
         )
 
     logger.info("Launching browser: %s", " ".join(args))
+    # Before the launch: it remembers which app has the focus now.
+    guard = quiet_browser.watch(quiet_browser.APPLY, cdp_url()) if quiet else quiet_browser.OFF
+    guard.launching(startup_timeout)
     subprocess.Popen(
         args,
         env=env,
@@ -116,6 +128,7 @@ def ensure_browser_running(profile_dir: Path, *, startup_timeout: float = 30.0) 
     while time.monotonic() < deadline:
         if _cdp_alive(port):
             logger.info("Browser ready on CDP port %d.", port)
+            guard.launched()
             return cdp_url()
         time.sleep(0.5)
 
@@ -194,6 +207,8 @@ def ensure_guard_tab() -> bool:
         return True
 
     logger.warning("No page targets left; opening a blank guard tab to keep the browser alive.")
+    if quiet_browser.open_tab(cdp_url(), "about:blank"):
+        return True
     for method in ("PUT", "GET"):
         try:
             req = urllib.request.Request(

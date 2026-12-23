@@ -291,6 +291,18 @@ What is different on macOS:
   and its profile are not used. It is started with `--use-mock-keychain`, the
   macOS counterpart of `--password-store=basic`: the profile's cookies are not
   protected by the login Keychain, and no Keychain prompt ever appears.
+- **jobo's browser does not keep the focus.** The enrich browser is kept
+  hidden; the apply browsers stay visible. When one of them starts or opens a
+  tab or window and takes focus, jobo hands it straight back to the app you were
+  in, so a key pressed in that fraction of a second can still miss your app.
+  Clicking a jobo window (or its Dock icon) brings it forward as usual.
+  `JOBO_QUIET_BROWSER=0` turns this off. The LinkedIn sign-in window of
+  `./setup.sh` comes to the front.
+- **If you pin jobo's browser to another desktop** (Dock icon, Options, Assign
+  To), starting it still flips the screen there once: macOS does that for every
+  launch of a pinned app. jobo switches straight back. The LinkedIn browser stays
+  running between runs, so it is launched rarely; enrich launches once per run
+  and each form worker once per apply run.
 
 ## Setup
 
@@ -740,6 +752,7 @@ runs without the file. The main keys:
 | `JOBO_MIN_FIT_SCORE` | `3` | fit score needed for `should_apply` |
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where tailored resumes and cover letters go |
 | `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
+| `JOBO_QUIET_BROWSER` | on | macOS only: `0` lets jobo's browsers take the keyboard focus like any other app |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
 | `JOBO_NEEDS_CHECK_ENABLED` | `1` | `0` turns off the `needs check` stage of `daily_pipeline.sh` |
 | `JOBO_RUN_HOURS`, `JOBO_STATUS_STUCK_MINUTES` | from crontab, else `10,22`; `240` | `jobo status`: the scheduled run times used for the missed-run check (`off` or `none` turns the check off; an unusable value skips it rather than guessing), and the silence after which an unfinished run counts as stuck |

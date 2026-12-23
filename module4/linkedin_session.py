@@ -46,6 +46,8 @@ import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from policy import quiet_browser
+
 logger = logging.getLogger(__name__)
 
 # LinkedIn's authenticated-session cookie. Its presence on .linkedin.com is
@@ -315,7 +317,8 @@ def probe_feed(cdp_url: str, *, settle_sec: float = PROBE_SETTLE_SEC, timeout: f
     try:
         if not _page_ids(base, timeout):
             _http_json(f"{base}/json/new?about:blank", method="PUT", timeout=timeout)
-        tab = _http_json(f"{base}/json/new?{PROBE_URL}", method="PUT", timeout=timeout)
+        tab = quiet_browser.open_tab(base, PROBE_URL) or _http_json(
+            f"{base}/json/new?{PROBE_URL}", method="PUT", timeout=timeout)
     except Exception as e:
         return SessionState("unknown", f"could not open a probe tab: {e}")
     tab_id = tab.get("id")

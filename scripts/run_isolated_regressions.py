@@ -120,6 +120,7 @@ SUITES = (
     'test_bitwarden_import',
     'test_bitwarden_passwords',
     'test_macos_ready',
+    'test_quiet_browser',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',
@@ -148,6 +149,7 @@ SELF_ISOLATED = {
     'test_opencode_tool_server',
     'test_bitwarden_passwords',
     'test_macos_ready',  # checks the real profile argument of the launch code; starts no browser
+    'test_quiet_browser',  # its own headless browsers and local pages
 }
 UNITTEST_SUITES = {'test_clicker', 'test_upload_stability', 'test_field_clear',
                    'test_workday_click_filter', 'test_workday_create_account'}
@@ -669,6 +671,9 @@ def environment(root: Path, port: int, chrome: str, platform: str = sys.platform
         # browser URLs runner suites use; test_workday_stuck_save drives it
         # directly against its own fixture browser.
         'JOBO_FRAME_KEEPER': '0',
+        # Suite browsers are headless; no suite may move the user's focus. The
+        # suite for this (test_quiet_browser) turns it on with a fake desktop.
+        'JOBO_QUIET_BROWSER': '0',
         # The model block file and switch log: never the checkout's data/, so a real
         # out-of-usage block cannot change what a suite does.
         'JOBO_OPENCODE_STATE_DIR': str(root / 'model-state'),

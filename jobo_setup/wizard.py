@@ -588,7 +588,8 @@ class Wizard:
             return
         try:
             from module4 import browser_session
-            url = browser_session.ensure_browser_running(profile)
+            # The user signs in here: this window is meant to come to the front.
+            url = browser_session.ensure_browser_running(profile, quiet=False)
             import urllib.request
             req = urllib.request.Request(url + "/json/new?https://www.linkedin.com/login", method="PUT")
             urllib.request.urlopen(req, timeout=5).close()

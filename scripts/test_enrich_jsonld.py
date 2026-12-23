@@ -294,11 +294,11 @@ def test_fetch() -> None:
                "_linkedin_description_text")
     saved = [getattr(linkedin_fetch, n) for n in readers]
     try:
-        out = linkedin_fetch.extract_linkedin_job(ctx, page.url)
+        out = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(ctx), page.url)
         check("complete JSON-LD in the browser page: returned without the CSS scrape or retries",
               out.error is None and out.structured is not None and out.company == "Initech Analytics"
               and out.title == "Solutions Engineer", repr(out.error))
-        check("page closed", page.closed)
+        check("the tab is left open for the next job", not page.closed)
 
         part = _Page(fx("partial_posting.html"))
         ctx2 = type("C", (), {"new_page": lambda self: part})()
@@ -307,7 +307,7 @@ def test_fetch() -> None:
         linkedin_fetch._linkedin_company_text = lambda p: "Scraped Co"
         linkedin_fetch._linkedin_location_text = lambda p: "Pune"
         linkedin_fetch._linkedin_description_text = lambda p: None
-        out2 = linkedin_fetch.extract_linkedin_job(ctx2, part.url)
+        out2 = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(ctx2), part.url)
         check("partial JSON-LD fills scrape gaps and rides along",
               out2.error is None and out2.title == "Backend Engineer" and out2.company == "Scraped Co"
               and out2.description and out2.structured is not None and not out2.structured.is_complete(), repr(out2))
@@ -429,7 +429,7 @@ def test_criteria() -> None:
         setattr(linkedin_fetch, n, lambda p, value=value: value)
     try:
         ctx = type("C", (), {"new_page": lambda self: page})()
-        out = linkedin_fetch.extract_linkedin_job(ctx, page.url)
+        out = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(ctx), page.url)
     finally:
         for n, fn in zip(names, saved):
             setattr(linkedin_fetch, n, fn)
@@ -451,7 +451,7 @@ def test_criteria() -> None:
     linkedin_guest.fetch_guest_posting = lambda url: bare
     try:
         out = linkedin_fetch.extract_linkedin_job(
-            type("C", (), {"new_page": lambda self: page})(), page.url)
+            linkedin_fetch.JobTab(type("C", (), {"new_page": lambda self: page})()), page.url)
     finally:
         for n, fn in zip(names, saved[0]):
             setattr(linkedin_fetch, n, fn)
@@ -460,7 +460,7 @@ def test_criteria() -> None:
           out.error is None and out.location == "Pune" and out.employment_type == "Internship", repr(out))
 
     both = _Page(fx("lever_posting.html") + view[view.index('<ul class="description__job-criteria-list">'):])
-    out = linkedin_fetch.extract_linkedin_job(type("C", (), {"new_page": lambda self: both})(), both.url)
+    out = linkedin_fetch.extract_linkedin_job(linkedin_fetch.JobTab(type("C", (), {"new_page": lambda self: both})()), both.url)
     check("a page with complete JSON-LD still carries the criterion",
           out.structured is not None and out.employment_type == "Internship", repr(out.employment_type))
 
