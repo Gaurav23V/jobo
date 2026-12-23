@@ -957,6 +957,27 @@ def test_runner_ten_cases() -> None:
         check("no model call at all for the closed rows",
               not (set(fit_called) & {185, 187, 169, 208, 209}), str(sorted(set(fit_called) & {185, 187, 169, 208, 209})))
 
+        # An old pick scored before the location rules (fit 5, should_apply 1, no
+        # cover letter yet) must be capped and dequeued at the letter check, not
+        # get a letter from its stale high score.
+        add_job(session, 210, "Stale Pick Example", "Backend Engineer",
+                "https://jobs.stalepick.example/job/210", source="jobfound",
+                fit_score=5, should_apply=True, paths=("/x/r.pdf", None),
+                meta=jf_meta("Backend Engineer. This role is Fully Remote - US and based in the United States. " + "x" * 200))
+        session.commit()
+        calls.clear()
+        stale = runner.run_module3(session, job_id=210)
+        session.expire_all()
+        r210 = session.get(JobModel, 210)
+        check("phase 2 caps and dequeues an old restricted pick without a letter",
+              (r210.module3_fit_score or 0) <= 1 and r210.should_apply is False
+              and not r210.module3_cover_pdf_path
+              and not any(jid == 210 for _, jid in calls),
+              repr((r210.module3_fit_score, r210.should_apply, r210.module3_cover_pdf_path, calls)))
+        check("phase 2 restriction cap names the restriction",
+              "Remote - US" in (r210.module3_fit_reasoning or ""),
+              (r210.module3_fit_reasoning or "")[:160])
+
         # re-run without force: closed rows stay closed and are never selected
         fit_called.clear()
         rerun = runner.run_module3(session)

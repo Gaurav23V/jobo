@@ -468,27 +468,51 @@ def run_module3(
             result.phase2_skipped += 1
             continue
 
-        # Same cheap dead-listing checks module4 runs before an apply agent (a
-        # cached expired validThrough, then only a provably closed LinkedIn
-        # posting; anything ambiguous falls through). Running them here too stops
-        # us paying for a cover letter nobody will ever send: ~150 of the first
-        # 595 material sets were for postings already dead.
-        closed_vt = scoring_prep.valid_through_closed_evidence(fresh)
-        if closed_vt:
+        # Same dead-listing and location checks the fit stage and module4 run:
+        # a cached expired validThrough, the employer page / public job JSON (or
+        # the conservative LinkedIn check), then the high-precision location
+        # rules on that page and the board text. This stops us paying for a
+        # letter nobody will send, and also catches rows scored before these
+        # checks existed: a restricted old pick is capped and dequeued here
+        # rather than getting a new cover letter from its old high score.
+        prep = scoring_prep.prepare_job(fresh)
+        if prep.employer_page and prep.employer_fetched:
+            persist.save_employer_page(session, fresh, prep.employer_page, dry_run=dry_run)
+        if prep.closed_evidence:
             apply_persist.mark_closed(
-                session, fresh, status="closed", detail=closed_vt, dry_run=dry_run
+                session, fresh, status="closed", detail=prep.closed_evidence, dry_run=dry_run
             )
             result.phase2_closed += 1
-            logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, closed_vt)
+            logger.info(
+                "job_id=%s: listing is closed (%s); skipping the cover letter.",
+                jid, prep.closed_evidence,
+            )
             continue
-        pf = preflight.check_job_open(str(fresh.job_url or ""))
-        if pf.should_skip:
-            evidence = _evidence(pf.reason)
-            apply_persist.mark_closed(
-                session, fresh, status="closed", detail=evidence, dry_run=dry_run
+        phase2_loc = location_rules.cheap_restriction(
+            text=scoring_prep.restriction_text(fresh, prep.employer_page),
+            applicant_location_requirements=scoring_prep.applicant_location_requirements(
+                fresh, prep.employer_page
+            ),
+            home_country=personal.home_country() or "India",
+        )
+        if phase2_loc:
+            capped = min(int(fresh.module3_fit_score or 0), 1)
+            persist.apply_phase1_fit(
+                session,
+                fresh,
+                fit_score=capped,
+                reasoning=(
+                    "Location restriction (not eligible: the candidate works remotely "
+                    f"from their own country only): {phase2_loc}"
+                ),
+                highlighted_projects_json=fresh.module3_highlighted_projects or "[]",
+                should_apply=False,
+                dry_run=dry_run,
             )
-            result.phase2_closed += 1
-            logger.info("job_id=%s: listing is closed (%s); skipping the cover letter.", jid, evidence)
+            logger.info(
+                "job_id=%s: location restriction (%s); dequeued and skipping the cover letter.",
+                jid, phase2_loc,
+            )
             continue
 
         # An old letter written before the honesty checks must never be uploaded:
