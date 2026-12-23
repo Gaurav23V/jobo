@@ -60,7 +60,7 @@ def get_project_bodies(markdown: str, names: list[str]) -> str:
     the literal heading - observed 2026-09-03: it asked for 'Budget Bot' when the
     heading is '## budget-bot', and 'RelayDelivery Service' for
     '## relay-service'. An exact-match-only lookup silently dropped those
-    projects from the tailored resume, which is a content-quality bug that
+    projects from the cover letter, which is a content-quality bug that
     only shows up as a WARNING in the log.
 
     Order of attempts: exact -> case-insensitive -> normalized (alphanumeric
@@ -155,7 +155,7 @@ def get_project_bodies(markdown: str, names: list[str]) -> str:
 # How much of each project's description the fit call sees. The fit call only
 # has to decide "is this job a match, and which projects are relevant", so a
 # stack line plus the opening sentence is enough; the full project body is
-# still sent to the materials call for the projects it picks.
+# still sent to the cover letter call for the projects it picks.
 _FIT_SUMMARY_MAX_CHARS = 180
 
 _FIELD_RE = re.compile(r"^-\s+\*\*(\w[\w ]*):\*\*\s*(.*)$", re.MULTILINE)

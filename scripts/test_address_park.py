@@ -137,7 +137,7 @@ def add_job(session, jid, *, last_status=None, attempts=0, should_apply=True):
         applied=False, referred_json="[]", metadata_json="{}",
         module2_attempted=True, module2_enriched_at=datetime.now(),
         should_apply=should_apply, module3_fit_score=4,
-        module3_resume_pdf_path=str(FAKE_PDF), module3_cover_pdf_path=str(FAKE_PDF),
+        module3_cover_pdf_path=str(FAKE_PDF),
         module4_attempts=attempts, module4_last_status=last_status,
     ))
     session.commit()

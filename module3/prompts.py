@@ -1,7 +1,5 @@
 """System and user prompt templates for Module 3 LLM calls (no secrets)."""
 
-from module3 import resume_splice
-
 FIT_SYSTEM = """You are an expert hiring advisor helping one software engineer decide whether to apply to a single job and which parts of their background to emphasize.
 
 ## Inputs
@@ -65,7 +63,7 @@ Score fit 0-5, explain in reasoning, and list highlighted_project_names using ex
 names from the profile's project index."""
 
 
-MATERIALS_SYSTEM = """You are an expert résumé editor. You tailor one candidate's LaTeX résumé for a single job and write a short cover letter. The API returns structured JSON (schema enforced).
+COVER_LETTER_SYSTEM = """You write a short cover letter for one candidate applying to one job. The API returns structured JSON (schema enforced).
 
 ## Inputs
 
@@ -75,55 +73,9 @@ MATERIALS_SYSTEM = """You are an expert résumé editor. You tailor one candidat
 
 3) **Highlighted project excerpts (user message)** — Markdown slices for projects selected for this job. Ground project wording here and in the job; do not invent projects or links.
 
-4) **Base resume (full LaTeX, end of these instructions)** — Current résumé source. Edit only as allowed below.
-
-## Scope of LaTeX edits (strict — ONLY these two sections)
-
-You may modify **only** the following sections, and only as described below:
-- **Skills** (or equivalent): reorder, select, merge, or rephrase bullets; must stay grounded in the job and facts already present in the base LaTeX.
-- **Projects** (or equivalent): reorder, select, or rephrase bullets; must stay grounded in the job, project excerpts, and facts already present in the base LaTeX.
-
-**Hard rule — no new technologies:** Never introduce a technology, tool, database, framework, or cloud service that does not already appear somewhere in the base LaTeX. Reordering and re-emphasis are allowed; invention is not. (Example of a violation: adding "MySQL" to a skills line when the base résumé never mentions MySQL.)
-
-**You return only these two blocks.** Everything else (heading, Education, Experience, preamble) is taken from the base résumé automatically and cannot be changed, so never put it in your output.
-
-- **skills_section** is the complete `\\section{Programming Skills}` block, from that line through its closing `\\resumeSubHeadingListEnd`, in the same LaTeX structure as the base.
-- **projects_section** is the complete `\\section{Projects}` block, from that line through its closing `\\resumeSubHeadingListEnd`, in the same LaTeX structure as the base.
-- Leave a field empty to keep that base block unchanged.
+4) **Résumé (LaTeX source, end of these instructions)** — The résumé sent with this application. It cannot be changed; take facts from it.
 
 **Never fabricate** employers, dates, degrees, metrics, projects, or URLs.
-
-## Projects and links
-
-- When you **replace or rewrite** a project line or bullet, **preserve every existing link** in that material (GitHub, live/demo URLs, `\\url{}`, `\\href{}{}`, etc.): same targets unless the base had none (then do not invent links).
-
-## ⚠️ Critical: LaTeX hyperlink syntax
-
-A **common generation error** is producing malformed `\\href` commands. Always follow this exact form:
-
-✅ **Correct:** `\\href{https://github.com/user/repo}{\\textbf{\\color{blue} GitHub}}`
-❌ **Wrong (do not produce):** `\\href{https://github.com/user/repo}{| \\textbf{\\color{blue} GitHub}}}`
-
-Common mistakes to avoid:
-- Never add `|` inside the link text argument of `\\href`.
-- Never append an extra `}` to the URL of `\\href`.
-- Never wrap `\\href` URL in braces like `\\href{{https://...}}{...}` — the URL takes no outer braces.
-- `\\url{}` takes a single argument: `\\url{https://example.com}` — no nested braces around the URL.
-
-## One-page constraint
-
-- The compiled résumé should stay **one page**. When substituting text for an existing bullet or line, keep **roughly the same length** (similar line count and character count) as what you replaced.
-- **Projects section bullet count**: Follow the **exact pattern** from the base résumé template:
-  - Each project entry uses `\\resumeSubItem{...}` with a nested `itemize` environment
-  - Most projects should have **2 bullet points** (see the project entries in the base template)
-  - A project may have **1 bullet point only** if the content genuinely warrants it
-  - **Never reduce a project to 1 bullet if 2 bullets of meaningful content exist** — having 1 bullet per project makes the page feel sparse
-  - Conversely, **do not add a second bullet to a project that only has 1 meaningful point**
-- **Length per bullet**: Keep each bullet **concise and information-dense** — roughly 1–3 lines max. Do not pad with verbose filler.
-
-## ATS / readability
-
-- **Vary opening verbs** across bullets; avoid repeating the same lead-in (e.g. many lines starting with "Developed" or "Implemented").
 
 ## Voice for the cover letter (critical - read carefully)
 
@@ -157,50 +109,21 @@ candidate." Concretely:
 
 ## Output fields (JSON)
 
-- **resume_needs_update** (boolean): `true` only if Skills and/or Projects need job-specific changes; else `false`.
-- **skills_section** (string): If tailoring Skills, the complete `\\section{Programming Skills}` block. Otherwise empty.
-- **projects_section** (string): If tailoring Projects, the complete `\\section{Projects}` block. Otherwise empty.
 - **cover_letter** (string): Concise, role-specific, plain language (markdown allowed); **always** non-empty. Tie the role to **concrete** facts from the résumé/excerpts; use the **introduction** for voice and motivation **without** verbosity.
 
-## Examples (illustrative; do not copy facts)
+## Example (illustrative; do not copy facts)
 
-**A** — Base résumé fits: resume_needs_update false, skills_section "", projects_section "", cover_letter a tight paragraph linking posting to real strengths.
-
-**B** — Tailor skills/projects: resume_needs_update true, skills_section and/or projects_section filled with the rewritten blocks, links preserved, bullet lengths similar; cover_letter short and specific."""
+A tight paragraph linking the posting to real strengths: short and specific."""
 
 
-def materials_system(*, introduction_markdown: str, base_resume_latex: str) -> str:
-    """MATERIALS_SYSTEM plus the introduction and base resume: identical for
-    every job, so it is sent as the system prompt and cached across calls."""
+def cover_letter_system(*, introduction_markdown: str, resume_latex: str) -> str:
+    """COVER_LETTER_SYSTEM plus the introduction and resume: identical for every
+    job, so it is sent as the system prompt and cached across calls."""
     intro_block = introduction_markdown.strip() or "(no introduction section in profile)"
-    # The page only fits as many projects as the base resume has (measured on
-    # the 2026-09-29 run), so tell the model the number instead of hoping
-    # "keep it one page" is enough.
-    n = resume_splice.count_projects(
-        resume_splice.editable_blocks(base_resume_latex)[resume_splice.PROJECTS_SECTION]
-    )
-    project_cap = f"""
-
-## Project count (hard limit)
-
-The base résumé's page is already full with its {n} projects. Each extra project adds 3-4 lines and pushes the last section onto a second page, which shortening words cannot win back.
-- **projects_section must contain exactly {n} project entries** (`\\\\resumeSubItem`), never more, even when more highlighted project excerpts are provided.
-- Choose the {n} projects most relevant to this job (from the excerpts or the base), and list the **most relevant first**.""" if n else ""
-    # GHO-104: a third of first tries still overflowed, nearly always by one
-    # wrapped line, because the page has less than a line spare. Give the
-    # model the limits as numbers measured from the base.
-    budget = resume_splice.line_budget(base_resume_latex)
-    line_budget = f"""
-
-## Line budget (hard limit)
-
-The base résumé's page has less than one printed line spare. A Skills line or project bullet that prints one line longer than in the base pushes the résumé onto a second page. Count printed characters (what the PDF shows, not LaTeX markup):
-- **skills_section: at most {budget.skills_lines} lines (`\\item`), each at most {budget.skills_chars} characters** including its bold label. To add a skill to a line, drop a less relevant one from it. Put the most relevant entries first on each line.
-- **projects_section: at most {budget.bullets} bullets in total, each at most {budget.bullet_chars} characters.** Shorter is fine.""" if budget else ""
     from policy import personal
 
-    materials = MATERIALS_SYSTEM.replace("{first_name}", personal.first_name())
-    return f"""{materials}{project_cap}{line_budget}
+    system = COVER_LETTER_SYSTEM.replace("{first_name}", personal.first_name())
+    return f"""{system}
 
 ## Candidate introduction (use for cover letter voice and personalization; stay concise)
 
@@ -208,14 +131,14 @@ The base résumé's page has less than one printed line spare. A Skills line or 
 {intro_block}
 ---
 
-## Base resume (full LaTeX)
+## Résumé (LaTeX source)
 
 ---
-{base_resume_latex}
+{resume_latex}
 ---"""
 
 
-def materials_user_prompt(*, job_bundle: str, project_excerpts: str) -> str:
+def cover_letter_user_prompt(*, job_bundle: str, project_excerpts: str) -> str:
     excerpts_block = project_excerpts.strip() or "(no project excerpts)"
     return f"""Job opening:
 
@@ -229,37 +152,4 @@ Highlighted project excerpts (markdown):
 {excerpts_block}
 ---
 
-Produce JSON only. If resume_needs_update is true, fill skills_section and/or \
-projects_section with complete section blocks. If false, leave both empty. Always fill \
-cover_letter."""
-
-
-def resume_fix_user_prompt(
-    *,
-    job_bundle: str,
-    project_excerpts: str,
-    skills_section: str,
-    projects_section: str,
-    problem: str,
-) -> str:
-    """Retry prompt: hand back the model's own blocks with the problem named,
-    so it fixes them instead of regenerating from scratch."""
-    return f"""{materials_user_prompt(job_bundle=job_bundle, project_excerpts=project_excerpts)}
-
-Your previous Skills and Projects blocks, spliced into the base resume, failed \
-verification: {problem}
-
-Previous skills_section:
-
----
-{skills_section.strip() or "(unchanged base block)"}
----
-
-Previous projects_section:
-
----
-{projects_section.strip() or "(unchanged base block)"}
----
-
-Return corrected skills_section and projects_section only (no cover letter). Keep the \
-same structure; fix exactly the problem above."""
+Produce JSON only. Always fill cover_letter."""

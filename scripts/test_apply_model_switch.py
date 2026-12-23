@@ -236,7 +236,7 @@ def make_session(tag: str, jobs: int):
             id=i, company_name=f"Co{i}", job_title="SWE", job_url=f"https://www.linkedin.com/jobs/view/{i}/",
             applied=False, referred_json="[]", metadata_json="{}", module2_attempted=True,
             module2_enriched_at=datetime.now(), should_apply=True, module3_fit_score=5 if i == 1 else 4,
-            module3_resume_pdf_path=str(pdf), module3_cover_pdf_path=str(pdf), module4_attempts=0,
+            module3_cover_pdf_path=str(pdf), module4_attempts=0,
             module4_outcome=classify_outcome(applied=False, last_status=None)))
     session.commit()
     return session
@@ -380,10 +380,10 @@ def test_both_out() -> None:
 
 
 def test_other_model_calls() -> None:
-    print("\n[5] the application email, the resume repair call, columns, block file")
+    print("\n[5] the application email, a missing cover letter, columns, block file")
     reset_files()
     job = SimpleNamespace(id=7, company_name="Acme", job_title="SWE", location="", job_url="https://x.example/1",
-                          metadata_json="{}", module3_fit_reasoning="", module3_resume_pdf_path=None,
+                          metadata_json="{}", module3_fit_reasoning="",
                           module3_cover_pdf_path=None)
     draft = email_apply.EmailDraft(subject="Application", body=f"Hello.\n{d.personal.full_name()}")
     ml.record_limit(PRIMARY, "session limit", stage="apply")
@@ -404,37 +404,23 @@ def test_other_model_calls() -> None:
           f"{row.module4_attempts} {result}")
     session.close()
 
-    # triage stopped with both models out after scoring: no resume yet, which is not the job's fault
+    # triage stopped with both models out after scoring: no cover letter yet, which is not the job's fault
     reset_files()
-    session = make_session("noresume", 2)
-    for i in (1, 2):
-        row = session.get(JobModel, i)
-        row.module3_resume_pdf_path = None if i == 1 else str(d.TMP / "deleted.pdf")
+    session = make_session("noletter", 2)
+    session.get(JobModel, 1).module3_cover_pdf_path = None
     session.commit()
-    check("a job with no resume yet goes last, so it takes no slot of a capped run",
+    check("a job with no cover letter yet goes last, so it takes no slot of a capped run",
           [j.id for j in query.list_jobs_to_apply(session, limit=1)] == [2])
+    spawner = d.Spawner()
+    session.get(JobModel, 2).should_apply = False
+    session.commit()
     for _ in range(3):
-        spawner = d.Spawner()
         apply_stage(session, spawner)
-    never, gone = session.get(JobModel, 1), session.get(JobModel, 2)
-    check("a job whose resume triage never wrote stays queued, uncharged, with no agent run",
+    never = session.get(JobModel, 1)
+    check("a job whose cover letter triage never wrote stays queued, uncharged, with no agent run",
           not never.module4_attempts and not never.module4_last_status and never.should_apply and not spawner.procs,
           f"{never.module4_attempts} {never.module4_last_status} {never.should_apply}")
-    check("... while a recorded resume that has disappeared is still charged, then dropped",
-          gone.module4_attempts >= 1 and gone.module4_last_status == "failed:missing_resume",
-          f"{gone.module4_attempts} {gone.module4_last_status}")
     session.close()
-
-    with patch.object(triage_runner, "_verify_with_trims", return_value=(None, "", ["two pages"], "s", "p")), \
-            patch.object(llm, "generate_structured", side_effect=llm.ModelsOutOfUsage("Both models are out")):
-        try:
-            triage_runner._compile_verified_resume(
-                skills="s", projects="p", base_tex="", art_dir=d.TMP, materials_system="", job_bundle_text="",
-                project_excerpts="", job_id=1)
-            raised = False
-        except llm.ModelsOutOfUsage:
-            raised = True
-    check("a resume repair with no model left stops the stage instead of shipping the default resume", raised)
 
     engine = create_engine(f"sqlite:///{d.TMP / 'old.db'}")
     with engine.begin() as conn:

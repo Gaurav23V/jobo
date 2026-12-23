@@ -121,6 +121,7 @@ SUITES = (
     'test_bitwarden_passwords',
     'test_macos_ready',
     'test_quiet_browser',
+    'test_one_resume',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',

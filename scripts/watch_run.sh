@@ -12,8 +12,6 @@ echo "--- stages ---"
 grep -E '=== .* (starting|OK|FAILED)|run complete' "$LOG"
 
 echo "--- health ---"
-echo "verify_retries : $(grep -cE 'failed verification' "$LOG")"
-echo "fallbacks      : $(grep -ciE 'falling back to default' "$LOG")"
 echo "llm_fails      : $(grep -ciE 'structured call failed|JSON validation failed|free period has ended' "$LOG")"
 echo "error_lines    : $(grep -cE ' - ERROR' "$LOG")"
 
@@ -24,7 +22,7 @@ c=sqlite3.connect('data/jobs.db')
 q=lambda s: c.execute(s).fetchone()[0]
 print('triaged        :', q('SELECT COUNT(*) FROM jobs WHERE module3_fit_score IS NOT NULL'))
 print('pending apply  :', q('SELECT COUNT(*) FROM jobs WHERE should_apply=1 AND applied=0'))
-print('materials ready:', q('SELECT COUNT(*) FROM jobs WHERE should_apply=1 AND applied=0 AND module3_resume_pdf_path IS NOT NULL AND module3_cover_pdf_path IS NOT NULL'))
+print('letters ready  :', q('SELECT COUNT(*) FROM jobs WHERE should_apply=1 AND applied=0 AND module3_cover_pdf_path IS NOT NULL'))
 print('applied        :', q('SELECT COUNT(*) FROM jobs WHERE applied=1'))
 "
 

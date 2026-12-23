@@ -312,9 +312,9 @@ def run_parallel(
     from module4.runner import Module4Result
 
     result = Module4Result()
-    from module4.runner import apply_preflight
+    from module4.runner import _resume_ready, apply_preflight
 
-    if not dry_run and not apply_preflight(result):
+    if not _resume_ready(result) or (not dry_run and not apply_preflight(result)):
         return result
 
     jobs = query.list_jobs_to_apply(session, limit=None if job_ids else limit, force=force, job_id=job_id,

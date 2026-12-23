@@ -10,7 +10,7 @@ which card was ours. Worse, the uploader's "already attached" check looked for
 the text "resume.pdf" in the page's Resume section, so a saved card with that
 name read as proof that our file was attached.
 
-Each job therefore uploads a byte-identical COPY of its own resume named
+Each job therefore uploads a byte-identical COPY of the resume named
 
     <First>_<Last>_Resume_<job id>_<first 6 hex of its sha256>.pdf
 
@@ -18,8 +18,8 @@ Each job therefore uploads a byte-identical COPY of its own resume named
 
 Professional enough for a recruiter to see, unique per job, and the hash part
 changes when the content does, so the same name always means the same bytes.
-The cover letter gets the same treatment. The source file
-(module3_resume_pdf_path) is never modified.
+The cover letter gets the same treatment. The source files (the one final
+resume, policy/personal.py, and the job's cover letter) are never modified.
 """
 
 from __future__ import annotations

@@ -427,10 +427,11 @@ class Wizard:
             problem = self.probe.opencode_problem(oc)
             self.note("opencode sign-in", "TODO" if problem else "OK",
                       f"{problem}; run: opencode auth login" if problem else "signed in, apply model offered")
+        # pdflatex makes the cover letter PDFs (through pandoc); latexmk builds resume.pdf.
         tex = [t for t in ("latexmk", "pdflatex") if which(t)]
-        self.note("latex", "OK" if tex else "TODO", ", ".join(tex) or doctor.latex_hint(self.probe))
-        for tool, hint in (("pandoc", doctor.pandoc_hint), ("pdfinfo", doctor.pdfinfo_hint)):
-            self.note(tool, "OK" if which(tool) else "TODO", which(tool) or hint(self.probe))
+        self.note("latex", "OK" if "pdflatex" in tex else "TODO", ", ".join(tex) if "pdflatex" in tex
+                  else doctor.latex_hint(self.probe))
+        self.note("pandoc", "OK" if which("pandoc") else "TODO", which("pandoc") or doctor.pandoc_hint(self.probe))
 
     def step_person(self) -> None:
         self.out("\n== About you (written to personal/, never committed) ==")
@@ -491,10 +492,6 @@ class Wizard:
         src = Path(src_raw).expanduser() if src_raw else TEMPLATE_DIR / personal.RESUME_TEX_FILE
         if not src.is_file():
             self.note("resume.tex", "FAIL", f"{src} not found")
-            return
-        lost = doctor.resume_sections_missing(src)
-        if lost:
-            self.note("resume.tex", "FAIL", f"{src} lacks {' and '.join(lost)} (module3 tailors only those)")
             return
         self.pdir.mkdir(parents=True, exist_ok=True)
         if not self.write("resume.tex", dest, src.read_bytes()):

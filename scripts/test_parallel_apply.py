@@ -259,7 +259,7 @@ def make_db(tag: str, n: int):
                 id=i, company_name=f"Employer {i}", job_title="Engineer",
                 job_url=f"https://www.linkedin.com/jobs/view/{i}/",
                 should_apply=True, applied=False, module3_fit_score=4,
-                module3_resume_pdf_path=str(resume), module4_attempts=0,
+                module3_cover_pdf_path=str(resume), module4_attempts=0,
             ))
         s.commit()
     return Session

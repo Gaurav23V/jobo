@@ -10,10 +10,10 @@ clicked "Submit" on each of those jobs yourself.
   would accept if offered. Applying to jobs you don't want wastes recruiters'
   time and your own.
 - **Keep everything truthful.** The agent copies your facts from `personal/`
-  into forms, and triage rewrites the Skills and Projects sections of your
-  resume. Keep `personal/` accurate, and read some of the tailored resumes and
-  cover letters it makes. If the model overstates something, correct your
-  profile and resume so it can't happen again.
+  into forms, attaches your resume as it is, and writes a cover letter. Keep
+  `personal/` accurate, and read some of the cover letters it makes. If the
+  model overstates something, correct your profile and resume so it can't
+  happen again.
 - **Apply for yourself only.** jobo is meant for one person applying for their
   own jobs. Don't run it for other people or with made-up identities.
 - **Respect the sites you use.** You are responsible for following the terms of

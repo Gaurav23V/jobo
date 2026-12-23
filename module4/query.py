@@ -82,9 +82,9 @@ def list_jobs_to_apply(
             # A parked email draft waits for draft mode to end (email_apply.py).
             and not (email_apply.is_parked(r.module4_last_status) and email_apply.mode() != "send")
         ]
-    # A job whose resume triage has not written yet is skipped by the runner: it goes last,
-    # so it never takes a slot of a capped run.
-    rows = sorted(rows, key=lambda r: not (r.module3_resume_pdf_path or "").strip())
+    # A job whose cover letter triage has not written yet is skipped by the runner: it goes
+    # last, so it never takes a slot of a capped run.
+    rows = sorted(rows, key=lambda r: not (r.module3_cover_pdf_path or "").strip())
     if limit:
         rows = rows[:limit]
     return rows

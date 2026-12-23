@@ -1,4 +1,4 @@
-# Module 3 – Fit decision and application materials
+# Module 3 – Fit decision and cover letter
 
 **Status:** Product overview **and** technical implementation spec (implementer-facing)  
 **Last updated:** March 25, 2026 (paths, backend and layout updated since)
@@ -17,9 +17,11 @@ After Module 1 (collect jobs from email) and Module 2 (enrich each job from its 
 **Module 3** (CLI: **`jobo triage`**, same idea as `collector` / `enrich`—short verb, unique command name) does two things:
 
 1. **Decide** whether to apply to each eligible job, and persist that decision so Module 4 can skip bad fits entirely.
-2. **When the decision is “apply,”** produce the artifacts Module 4 needs: paths to a resume PDF (default or tailored) and a personalized cover letter PDF, stored locally and referenced from the database.
+2. **When the decision is “apply,”** write a personalized cover letter PDF, stored locally and referenced from the database.
 
-Separating “decide” from “generate materials” keeps costs predictable (no resume work for rejects), keeps reasoning inspectable for you as a human, and gives Module 4 a simple contract: read flags and file paths, then automate submission.
+Module 3 never writes, edits or compiles a resume. Every application uploads one final resume, `personal/resume.pdf` (or the file `JOBO_DEFAULT_RESUME_PDF` names), read when the application is made. `jobo triage` and `jobo apply` stop before doing anything when that file is missing or empty.
+
+Separating “decide” from “write the letter” keeps costs predictable (no letters for rejects), keeps reasoning inspectable for you as a human, and gives Module 4 a simple contract: read flags and file paths, then automate submission.
 
 ---
 
@@ -87,8 +89,8 @@ The database needs a **nullable boolean** (column name suggested: `should_apply`
 | Value   | Meaning |
 | ------- | ------- |
 | `NULL`  | The **fit (first) phase** has not completed successfully yet—no durable fit outcome for this row. |
-| `false` | Fit phase completed; decided not to apply; Module 4 skips. Paths stay `NULL`. |
-| `true`  | Fit phase completed; apply. **Materials (second) phase** must finish so both PDF path columns are set (unless you intentionally allow partial state after a crash—see idempotency below). |
+| `false` | Fit phase completed; decided not to apply; Module 4 skips. The cover letter path stays `NULL`. |
+| `true`  | Fit phase completed; apply. **Cover letter (second) phase** must finish so `module3_cover_pdf_path` is set; Module 4 does not apply before that. |
 
 **No `module3_attempted` column:** Progress is inferred from **which columns are already filled**, not from a separate attempt flag (see **Idempotency and when to persist**).
 
@@ -113,27 +115,26 @@ Module 3 is **two phases**. Persist to the DB **as soon as each phase succeeds**
 
 **Skip phase 1 on later runs** when `module3_fit_score IS NOT NULL` (treat a non-null fit score as proof phase 1 completed and was committed). Do **not** call the fit API again for that row unless **`--force`** is used.
 
-### Phase 2 – Materials API + PDFs (only if `should_apply` is true)
+### Phase 2 – Cover letter (only if `should_apply` is true)
 
-After the materials LLM response and successful PDF generation (or default resume path resolution), **commit**:
+After the cover letter LLM response and a successful PDF, **commit** `module3_cover_pdf_path`.
 
-- `module3_resume_pdf_path`
-- `module3_cover_pdf_path`
+**Skip phase 2 on later runs** when `should_apply IS true` **and** `module3_cover_pdf_path` is non-empty. Do **not** call the model again unless **`--force`** is used.
 
-**Skip phase 2 on later runs** when `should_apply IS true` **and** both `module3_resume_pdf_path` and `module3_cover_pdf_path` are non-null and non-empty strings. Do **not** call the materials API or recompile PDFs unless **`--force`** is used.
+A failed cover letter leaves the path `NULL`: Module 4 skips the job without charging an attempt, and the next triage run writes it (the fit score is kept).
 
 ### Row states (without `--force`)
 
 | State | Phase 1 | Phase 2 |
 | ----- | ------- | ------- |
-| Never ran Module 3 | Run fit API → persist | If `should_apply` false, stop; if true, run materials → PDFs → persist paths |
-| Crashed after fit, `should_apply` true, paths missing | Skip (fit already in DB) | Run materials → PDFs → persist paths |
-| Crashed after fit, `should_apply` false | Skip | Skip (nothing to generate) |
-| Fully done (`should_apply` false **or** both paths set when true) | Skip | Skip |
+| Never ran Module 3 | Run fit API → persist | If `should_apply` false, stop; if true, write the cover letter → persist path |
+| Crashed after fit, `should_apply` true, path missing | Skip (fit already in DB) | Write the cover letter → persist path |
+| Crashed after fit, `should_apply` false | Skip | Skip (nothing to write) |
+| Fully done (`should_apply` false **or** cover path set) | Skip | Skip |
 
 ### `--force`
 
-Re-run **both** phases for selected rows: ignore the skip rules above, re-call Gemini as needed, regenerate PDFs, and overwrite the Module 3 columns for those rows (implementation may clear paths before regenerate for clarity).
+Re-run **both** phases for selected rows: ignore the skip rules above, call the model again, rewrite the cover letter PDF and overwrite the Module 3 columns for those rows.
 
 ---
 
@@ -149,19 +150,13 @@ Re-run **both** phases for selected rows: ignore the skip rules above, re-call G
 
 ---
 
-## Second API call – resume and cover (only if `should_apply` is true)
+## Second API call – cover letter (only if `should_apply` is true)
 
-**Inputs:** Job bundle (as above), **base resume LaTeX** (full file from disk, in the cached system prompt with the introduction), **resolved project excerpts** (Markdown or plain text blocks concatenated for only the highlighted projects), and **hard constraints** in the system prompt (e.g. do not change education dates, employers, or fabricated facts; only adjust project/skill emphasis and ordering as instructed).
+**Inputs:** Job bundle (as above), the **resume's LaTeX source** (`personal/resume.tex`, facts only; in the cached system prompt with the introduction) and **resolved project excerpts** (the sections of only the highlighted projects).
 
-**Outputs (logical):**
+**Output:** `cover_letter` – plain text or Markdown, converted to PDF with `pandoc`. Em and en dashes are replaced in code before conversion.
 
-- `resume_needs_update` – Boolean.
-- `skills_section` / `projects_section` – The complete `\section{Programming Skills}` / `\section{Projects}` blocks when tailoring; **empty string** keeps the base block.
-- `cover_letter` – Plain text or Markdown suitable for PDF conversion.
-
-**Policy:** If both sections are empty, use the **default** resume PDF path. Otherwise `resume_splice.splice` pastes them into the base LaTeX (so heading, Education, Experience and Achievements cannot change), compiles it and checks it is one page. On a problem (two pages, compile error, malformed block) the model gets **one** retry with its own blocks and the problem named; if that fails too, the default resume is used.
-
-Before this call, `module4/preflight.py` checks whether the LinkedIn listing is already closed; a provably closed job is marked closed and gets no materials.
+Before this call, `module4/preflight.py` checks whether the LinkedIn listing is already closed; a provably closed job is marked closed and gets no cover letter.
 
 **LLM backend:** `module3/llm.py` sends both calls to Claude Code (`claude -p` with tools, MCP, settings and slash commands off, `--json-schema` for the reply). `JOBO_LLM_BACKEND` may be unset or `claude`; the old Hermes backend was removed after commit `df19a5c` and any other value is an error. The fit phase runs one call first so the shared system prompt is cached before the parallel calls start.
 
@@ -171,22 +166,20 @@ Before this call, `module4/preflight.py` checks whether the LinkedIn listing is 
 2. The same call, and every following call until the block expires, goes to the fallback model through `opencode run --standalone --format json -m <model>` (`module3/opencode_triage.py`): the system text is put in front of the user message, the prompt asks for ONLY a JSON object matching the schema, the last `text` event is parsed and validated against the same Pydantic model, and an invalid answer is retried (3 attempts). The process runs with an empty OpenCode config dir, Claude Code and project config off, every tool permission denied, an empty working directory, secrets scrubbed from its environment and a timeout. After the reset, triage uses Sonnet again by itself.
 3. Only the subscription limit switches models; any other `claude -p` failure stays a failure (retried, then the job is counted failed).
 
-**What is recorded:** each job's fit score is written together with `module3_model` (`jobs.module3_model`): `claude/<model>` (for example `claude/sonnet`) or the fallback model id (`opencode-go/deepseek-v4.1-flash`). The materials call (phase 2) uses the same switch; `module3_model` keeps naming the model that wrote the fit score, and the log line for the job names the model that wrote the materials. `Module3Result.model_counts` counts the jobs scored per model in the run.
+**What is recorded:** each job's fit score is written together with `module3_model` (`jobs.module3_model`): `claude/<model>` (for example `claude/sonnet`) or the fallback model id (`opencode-go/deepseek-v4.1-flash`). The cover letter call (phase 2) uses the same switch; `module3_model` keeps naming the model that wrote the fit score, and the log line for the job names the model that wrote the cover letter. `Module3Result.model_counts` counts the jobs scored per model in the run.
 
-**When both models are out of usage:** a limit of the fallback model (OpenCode `provider.go-limit`, `provider.free-limit` or `provider.quota`, with its `retry-after` / `retryAfterMs` reset time) is written to the same block file. When both are blocked the stage stops at once (no `claude` or `opencode` process is started), does not grind through the remaining jobs, rolls back the current job and leaves the rest unscored (or without materials) for the next run. It logs one line (`Triage stopped early: Both models are out of usage (Sonnet until 14:20, DeepSeek until 13:05); N job(s) left unscored for the next run.`), sets `Module3Result.models_out` and `limit_skipped`, and `triage_health` returns the verdict `STOPPED (models out of usage)` with exit status 6 (`MODELS_OUT_EXIT`). A stage in which some jobs were scored on the fallback model is still `OK`. A missing `opencode` binary while Sonnet is out counts as both being out.
+**When both models are out of usage:** a limit of the fallback model (OpenCode `provider.go-limit`, `provider.free-limit` or `provider.quota`, with its `retry-after` / `retryAfterMs` reset time) is written to the same block file. When both are blocked the stage stops at once (no `claude` or `opencode` process is started), does not grind through the remaining jobs, rolls back the current job and leaves the rest unscored (or without a cover letter) for the next run. It logs one line (`Triage stopped early: Both models are out of usage (Sonnet until 14:20, DeepSeek until 13:05); N job(s) left unscored for the next run.`), sets `Module3Result.models_out` and `limit_skipped`, and `triage_health` returns the verdict `STOPPED (models out of usage)` with exit status 6 (`MODELS_OUT_EXIT`). A stage in which some jobs were scored on the fallback model is still `OK`. A missing `opencode` binary while Sonnet is out counts as both being out.
 
 ---
 
 ## Local artifacts and database paths
 
-- **`module3_resume_pdf_path`** – Filesystem path to the resume PDF Module 4 should upload (`NULL` when `should_apply` is false).
+- **`module3_resume_pdf_path`** – Legacy, unused. Older versions stored a per-job resume here. The column stays so old databases keep working; nothing reads or writes it, and it is never uploaded.
 - **`module3_cover_pdf_path`** – Path to cover letter PDF (`NULL` when `should_apply` is false).
 
 Paths should be stored **relative to a configurable root** (e.g. `JOBO_ARTIFACTS_DIR`) when possible so the repo can move machines; resolve to absolute paths at runtime when calling external tools.
 
-**LaTeX → PDF:** Use `latexmk` or `pdflatex` via `subprocess`; capture stderr on failure and **log** (no requirement to persist errors in DB).
-
-**Cover → PDF:** Prefer **Pandoc** (`pandoc letter.md -o letter.pdf`) if available; document fallback options (e.g. `weasyprint`, or plain `reportlab`) as optional. The implementation should check the tool exists and fail clearly in logs.
+**Cover → PDF:** Prefer **Pandoc** (`pandoc letter.md -o letter.pdf`) if available; document fallback options (e.g. `weasyprint`, or plain `reportlab`) as optional. The implementation should check the tool exists and fail clearly in logs. Pandoc uses `pdflatex`.
 
 ---
 
@@ -208,7 +201,7 @@ Module 2 extracts with code only. Module 3 uses **Google Gemini** over HTTP for 
 | ------ | ---- |
 | **1** | Ingest emails → job rows. |
 | **2** | Enrich posting → `metadata_json` + columns. |
-| **3** | Fit + materials + PDF paths. |
+| **3** | Fit + cover letter. |
 | **4** | Submission automation using `should_apply`, `applied`, paths. |
 
 ---
@@ -216,7 +209,7 @@ Module 2 extracts with code only. Module 3 uses **Google Gemini** over HTTP for 
 ## Resolved design choices
 
 - **No DB provenance** for model id, timestamps, or raw API errors (logs only).
-- **Idempotency:** No `module3_attempted`. **Phase 1** skipped when `module3_fit_score IS NOT NULL` (unless `--force`). **Phase 2** skipped when `should_apply` is true and both PDF path columns are set (unless `--force`). **`should_apply` NULL** means phase 1 never completed successfully.
+- **Idempotency:** No `module3_attempted`. **Phase 1** skipped when `module3_fit_score IS NOT NULL` (unless `--force`). **Phase 2** skipped when `should_apply` is true and the cover letter path is set (unless `--force`). **`should_apply` NULL** means phase 1 never completed successfully.
 - **Threshold:** Code constant (optional CLI override).
 
 ---
@@ -246,7 +239,7 @@ Add to `pyproject.toml` (project already uses Python ≥ 3.11, Click, SQLAlchemy
 "google-genai>=1.0.0",
 ```
 
-(Optional) Document system packages separately: a TeX distribution (`latexmk`, `pdflatex`), and optionally `pandoc` for cover PDFs—they are **not** pip packages.
+System packages (not pip): `pandoc` and `pdflatex` for cover letter PDFs; `latexmk` only if `./setup.sh` should build `resume.pdf` from `resume.tex`.
 
 Update `[tool.setuptools.packages.find]` `include` to add `"module3"`.
 
@@ -269,8 +262,7 @@ Update `[tool.setuptools.packages.find]` `include` to add `"module3"`.
 | `JOBO_TRIAGE_WORKERS` | No | Parallel fit calls. |
 | `JOBO_MIN_FIT_SCORE` | No | Fit score needed for `should_apply` (default 3). |
 | `JOBO_PROFILE_CONTEXT_PATH` | No | Path to profile Markdown (default `personal/profile.md`). |
-| `JOBO_BASE_RESUME_TEX` | No | Path to your base `.tex` resume (default `personal/resume.tex`). |
-| `JOBO_DEFAULT_RESUME_PDF` | No | Pre-built PDF used when no tailored resume is made (default `personal/resume.pdf`). |
+| `JOBO_DEFAULT_RESUME_PDF` | No | The one resume every application uploads (default `personal/resume.pdf`). |
 | `JOBO_ARTIFACTS_DIR` | No | Root for per-job outputs (default `data/module3/artifacts`). |
 
 The original plan used `GEMINI_API_KEY` and `JOBO_GEMINI_MODEL`; they are no longer read. See `.env.example` for the full list.
@@ -289,7 +281,7 @@ Add columns (names are suggestions; keep consistent in ORM + migrations):
 | `module3_fit_score` | INTEGER | Yes | 0–5 from first call; **persist as soon as call 1 succeeds** (idempotency key for skipping call 1). |
 | `module3_fit_reasoning` | TEXT | Yes | Freeform; persist with phase 1. |
 | `module3_highlighted_projects` | TEXT | Yes | JSON array of strings; persist with phase 1. |
-| `module3_resume_pdf_path` | TEXT | Yes | Set when `should_apply` true, after phase 2; **persist when resume PDF is ready** (default or custom). |
+| `module3_resume_pdf_path` | TEXT | Yes | Legacy, unused (see **Local artifacts**). |
 | `module3_cover_pdf_path` | TEXT | Yes | Set when `should_apply` true; **persist when cover PDF is ready**. |
 
 **Migration style:** Mirror `_ensure_jobs_module2_*` in `db/database.py`: use `inspect(engine)` and `ALTER TABLE ... ADD COLUMN` for each missing column so existing `jobs.db` files upgrade in place.
@@ -312,17 +304,15 @@ module3/
   prompts.py            # SYSTEM / USER templates for call 1 and call 2 (strings or functions)
   job_bundle.py         # Build text blob from JobModel + json.dumps(metadata, ensure_ascii=False)
   exclusions.py         # hard exclusions applied whatever the fit score
-  resume_splice.py      # paste the tailored Skills/Projects sections into the base LaTeX
-  resume_guard.py       # checks on the tailored resume
   query.py              # SQLAlchemy query: eligible jobs (see below)
   persist.py            # Apply updates to JobModel; commit session
-  pdf.py                # latex → pdf; cover text/md → pdf; subprocess helpers
+  pdf.py                # cover letter text/md → pdf (pandoc)
   runner.py             # Orchestration loop, logging, dry-run, force
 
 personal/               # gitignored, written by ./setup.sh (see policy/personal.py)
   profile.md            # your profile
-  resume.tex            # your base resume
-  resume.pdf            # compiled base resume
+  resume.tex            # your resume's source
+  resume.pdf            # the resume every application uploads
 ```
 
 (The table below is the original plan; `gemini_client.py` became `claude_client.py` behind `llm.py`.)
@@ -332,15 +322,15 @@ personal/               # gitignored, written by ./setup.sh (see policy/personal
 | File | Responsibility |
 | ---- | ---------------- |
 | `constants.py` | Tunables (threshold, defaults). |
-| `schema.py` | `FitDecisionOutput`, `MaterialsOutput` Pydantic models + `model_json_schema()` for Gemini. |
+| `schema.py` | `FitDecisionOutput`, `CoverLetterOutput` Pydantic models + `model_json_schema()` for Gemini. |
 | `context_loader.py` | Load file; list project names; `get_project_bodies(names: list[str]) -> str` for prompt 2. |
 | `gemini_client.py` | `call_structured(model, system, user, response_type: type[BaseModel]) -> BaseModel`. |
 | `prompts.py` | All prompt wording centralized. |
 | `job_bundle.py` | Deterministic serialization of DB row → prompt-safe text. |
 | `query.py` | `list_jobs_for_module3(session, *, force: bool)` |
 | `persist.py` | Map outputs to columns; handle dry-run (no commit). |
-| `pdf.py` | Write `.tex` to temp dir, run `latexmk`, return path; cover letter PDF. |
-| `runner.py` | For each job: fit → persist → if apply: materials → PDFs → persist paths. |
+| `pdf.py` | Cover letter PDF. |
+| `runner.py` | For each job: fit → persist → if apply: cover letter → persist path. |
 
 ---
 
@@ -351,7 +341,7 @@ personal/               # gitignored, written by ./setup.sh (see policy/personal
 **Include a row in a normal run (`force=False`)** when Module 3 still has work left:
 
 - **Phase 1 needed:** `module3_fit_score IS NULL` → run fit API (then persist).
-- **Phase 2 needed:** `should_apply IS true` **and** (`module3_resume_pdf_path` is null/empty **or** `module3_cover_pdf_path` is null/empty) → run materials API + PDFs (then persist paths). Do **not** re-run phase 1 if `module3_fit_score IS NOT NULL`.
+- **Phase 2 needed:** `should_apply IS true` **and** `module3_cover_pdf_path` is null/empty → write the cover letter (then persist the path). Do **not** re-run phase 1 if `module3_fit_score IS NOT NULL`.
 
 **`--force`:** Include enriched rows per product choice (e.g. all jobs, or all that ever had Module 3 data). Re-execute phases even when skip conditions would apply; overwrite Module 3 columns and artifacts as documented.
 
@@ -391,7 +381,7 @@ out = FitDecisionOutput.model_validate_json(response.text)
 
 If your installed `google-genai` version does not accept `system_instruction` in `config`, prepend the system text to the user message with a clear delimiter (e.g. `SYSTEM:\n...\n\nUSER:\n...`) and consult the SDK’s `GenerateContentConfig` / release notes.
 
-**Materials call** uses a second Pydantic model, e.g. `MaterialsOutput` with `resume_needs_update: bool`, `resume_latex: str`, `cover_letter: str`.
+**Cover letter call** uses a second Pydantic model, `CoverLetterOutput` with `cover_letter: str`.
 
 **Retries:** Optional small retry loop on `ValidationError` or empty `response.text`. **Persist phase 1 as soon as call 1 succeeds** (commit fit columns + `should_apply`); only then start phase 2. If phase 2 fails after commit of phase 1, a **rerun skips call 1** and retries phase 2 only.
 
@@ -406,14 +396,11 @@ For each eligible job (ordered by `id`):
    - Build prompts from `prompts.py` + `job_bundle.py` + full profile text.
    - Call Gemini; validate `FitDecisionOutput`; compute `should_apply`.
    - **Commit** `module3_fit_score`, `module3_fit_reasoning`, `module3_highlighted_projects`, `should_apply` (unless dry-run). This makes the run **idempotent** for phase 1.
-3. If `should_apply` is **false**: continue (no phase 2; paths stay `NULL`). Row is finished for Module 3.
-4. **Phase 2 – Materials:** If `should_apply` is **true** and both PDF path columns are already non-empty and not `force`, **skip** the materials API and PDF steps. Otherwise:
-   - Resolve `highlighted_project_names` via `context_loader`; if name missing, log warning and skip that block or abort phase 2 per policy (document choice).
-   - Read base `.tex` from `JOBO_BASE_RESUME_TEX`.
-   - **Materials call** with structured `MaterialsOutput`.
-   - **Resume PDF:** If `resume_latex` non-empty after strip, write under `JOBO_ARTIFACTS_DIR / {job_id} /`, compile with `pdf.py`; set `module3_resume_pdf_path`. Else set path to `JOBO_DEFAULT_RESUME_PDF` (or copy into artifacts—pick one strategy and document).
-   - **Cover PDF:** Write `cover.md` or `.txt`, convert with Pandoc (or chosen backend), set `module3_cover_pdf_path`.
-   - **Commit** both path columns when both artifacts exist (unless dry-run).
+3. If `should_apply` is **false**: continue (no phase 2; the path stays `NULL`). Row is finished for Module 3.
+4. **Phase 2 – Cover letter:** If `should_apply` is **true** and the cover path is already set and not `force`, **skip**. Otherwise:
+   - Resolve `highlighted_project_names` via `context_loader`; a name with no section is skipped with a warning.
+   - **Cover letter call** with structured `CoverLetterOutput`.
+   - **Cover PDF:** convert with Pandoc, set `module3_cover_pdf_path`, **commit** (unless dry-run).
 
 **Concurrency:** Sequential processing is fine initially; add rate limiting or sleep if you hit quota errors (log HTTP status / message).
 
@@ -421,12 +408,12 @@ For each eligible job (ordered by `id`):
 
 ## CLI integration (`main.py`)
 
-Add a Click command consistent with `collector` and `enrich`. **Command name:** `triage` — triage enriched jobs (fit decision + optional resume/cover PDFs).
+Add a Click command consistent with `collector` and `enrich`. **Command name:** `triage` — triage enriched jobs (fit decision + cover letter).
 
 ```text
 jobo triage [OPTIONS]
   --dry-run    Full pipeline, no DB writes
-  --force      Ignore idempotency; re-run fit and/or materials as implemented
+  --force      Ignore idempotency; re-run fit and/or cover letters
   --quiet      Less logging
   --min-score  Optional; override minimum fit score to set should_apply (if implemented)
 ```
@@ -437,7 +424,7 @@ Wire `init_db()` + `get_session()` like existing commands. The Python package an
 
 ## Logging
 
-Use stdlib `logging`. Log at INFO: job id, URL, `should_apply`, score. Log at WARNING: missing project name, LaTeX compile stderr summary, Gemini API errors. Do not log full API keys or full profile if logs might leave the machine.
+Use stdlib `logging`. Log at INFO: job id, URL, `should_apply`, score. Log at WARNING: missing project name, pandoc stderr summary, Gemini API errors. Do not log full API keys or full profile if logs might leave the machine.
 
 ---
 
@@ -445,7 +432,7 @@ Use stdlib `logging`. Log at INFO: job id, URL, `should_apply`, score. Log at WA
 
 - **Unit:** `context_loader` parsing on fixture Markdown; threshold mapping; path resolution.
 - **Integration (manual):** `--dry-run` against one job with test API key.
-- **PDF:** Smoke test `pdf.py` with minimal `.tex` on developer machine where TeX is installed.
+- **PDF:** `uv run python scripts/test_module3_triage.py` run directly builds real cover letter PDFs.
 
 ---
 
@@ -464,3 +451,4 @@ Use stdlib `logging`. Log at INFO: job id, URL, `should_apply`, score. Log at WA
 | 2026-10-11 | `module3/exclusions.py` keeps internship titles out of the apply queue in code, whatever the fit score. `jobo triage --queued` re-scores and regenerates materials for the apply queue only (use after changing the resume or profile). |
 | 2026-10 | Profile and base resume moved to the gitignored `personal/` directory (`policy/personal.py`, `./setup.sh`). |
 | 2026-12-22 | Sonnet subscription limit: `claude -p` out of usage switches triage to the fallback model (`opencode run`, DeepSeek) until the reset; `jobs.module3_model` records who scored; both out stops the stage (exit 6). Tests: `scripts/test_triage_fallback.py`. |
+| 2026-12-23 | Per-job resume tailoring removed: no resume model call, LaTeX splice, check or compile. Every application uploads the one final resume; `module3_resume_pdf_path` is legacy and unused. |

@@ -25,6 +25,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -52,7 +53,7 @@ class Fakes:
         bins = base / "bin"
         bins.mkdir()
         self.bins = {}
-        for name in ("uv", "claude", "opencode", "crontab", "chromium", "latexmk"):
+        for name in ("uv", "claude", "opencode", "crontab", "chromium", "latexmk", "pdflatex"):
             p = bins / name
             p.write_text("#!/bin/sh\nexit 0\n")
             self.bins[name] = str(p)
@@ -197,6 +198,18 @@ def main() -> int:
                   all(checks[n].status == doctor.NEEDS_LOGIN
                       for n in ("gmail client", "gmail token", "linkedin session", "opencode sign-in")))
             check("fictional person flagged as WARN", checks["candidate.json"].status == doctor.WARN)
+            check("resume rows OK, LaTeX found, no one-page check any more",
+                  checks["resume.tex"].status == doctor.OK and checks["resume.pdf"].status == doctor.OK
+                  and checks["latex"].status == doctor.OK and not [n for n in checks if "pdfinfo" in n])
+            with patch.dict(os.environ, {"JOBO_DEFAULT_RESUME_PDF": str(base / "nowhere.pdf")}):
+                row = {c.name: c for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}["resume.pdf"]
+            check("doctor checks the file applications would upload (JOBO_DEFAULT_RESUME_PDF)",
+                  row.status == doctor.MISSING and "nowhere.pdf" in row.detail, f"{row.status} {row.detail}")
+            latexmk_only = fakes.bins.pop("pdflatex")
+            row = {c.name: c for c in doctor.run_checks(root, offline=True, probe=fakes.probe)}["latex"]
+            fakes.bins["pdflatex"] = latexmk_only
+            check("pdflatex is what cover letter PDFs need: latexmk alone is not enough",
+                  row.status == doctor.MISSING and "cover letter" in row.detail, f"{row.status} {row.detail}")
             check("cron + data repo are optional WARNs",
                   checks["cron"].status == doctor.WARN and checks["data backup repo"].status == doctor.WARN)
             online = doctor.run_checks(root, offline=False, probe=fakes.probe)
@@ -369,7 +382,8 @@ def main() -> int:
             fakes.calls.clear()
             code, wiz, _ = run_wizard(root, fakes, {**ANSWERS, "resume_tex": str(bad), "data_repo": "alex/jobo-data"})
             st = statuses(wiz)
-            check("resume without Programming Skills is refused", st["resume.tex"] == "FAIL" and code == 1)
+            check("a resume with any sections is accepted: nothing edits it", st["resume.tex"] != "FAIL" and code == 0,
+                  str(st))
             check("JOBO_DATA_REPO set, gh repo create skipped",
                   "JOBO_DATA_REPO=alex/jobo-data" in (root / ".env").read_text()
                   and st["gh repo create"] == "SKIPPED" and fakes.calls == [])

@@ -308,7 +308,7 @@ def add_job(session, jid, *, url=None, last_status=None, attempts=0, pdf=None, f
         applied=False, referred_json="[]", metadata_json="{}",
         module2_attempted=True, module2_enriched_at=datetime.now(),
         should_apply=True, module3_fit_score=5 - (jid % 3) if fit is None else fit,
-        module3_resume_pdf_path=pdf, module3_cover_pdf_path=pdf,
+        module3_cover_pdf_path=pdf,
         module4_attempts=attempts, module4_last_status=last_status,
     ))
     session.commit()

@@ -9,8 +9,10 @@ named by ``JOBO_PERSONAL_DIR``):
     personal/candidate_facts.md the "Candidate facts" block shown to the apply
                                 agent (free text, single source of truth)
     personal/profile.md         module3 profile (intro, experience, projects)
-    personal/resume.tex         base LaTeX resume (module3 tailors a copy)
-    personal/resume.pdf         compiled base resume (fallback upload)
+    personal/resume.tex         LaTeX source of the resume (./setup.sh builds resume.pdf
+                                from it; its text is given to the cover letter call)
+    personal/resume.pdf         the one resume every application uploads
+                                (JOBO_DEFAULT_RESUME_PDF names another file)
     personal/secrets.json       no longer holds job-site passwords (they live only
                                 in Bitwarden, see module4/bitwarden.py). Old
                                 `account_password` / `site_passwords` keys are
@@ -42,6 +44,7 @@ FACTS_FILE = "candidate_facts.md"
 PROFILE_FILE = "profile.md"
 RESUME_TEX_FILE = "resume.tex"
 RESUME_PDF_FILE = "resume.pdf"
+RESUME_PDF_ENV = "JOBO_DEFAULT_RESUME_PDF"
 SECRETS_FILE = "secrets.json"
 
 
@@ -216,6 +219,33 @@ def resume_tex_path() -> Path:
 
 def resume_pdf_path() -> Path:
     return path(RESUME_PDF_FILE)
+
+
+def final_resume_path(override: str | None = None) -> Path:
+    """The one resume every application uploads: JOBO_DEFAULT_RESUME_PDF when set, else
+    personal/resume.pdf. Resolved on every call, so it is always the current file.
+
+    `override` replaces the environment value (doctor reads it from .env)."""
+    raw = (os.environ.get(RESUME_PDF_ENV, "") if override is None else override).strip()
+    if not raw:
+        return resume_pdf_path().resolve()
+    p = Path(raw).expanduser()
+    return (p if p.is_absolute() else REPO_ROOT / p).resolve()
+
+
+def final_resume_problem() -> str | None:
+    """Why nothing may be scored or applied to right now, None when the resume is there.
+
+    A JOBO_DEFAULT_RESUME_PDF that names no file is a problem too: another resume is
+    never substituted for the one asked for."""
+    p = final_resume_path()
+    try:
+        if p.is_file() and p.stat().st_size:
+            return None
+    except OSError:
+        pass
+    named = f" (named by {RESUME_PDF_ENV})" if os.environ.get(RESUME_PDF_ENV, "").strip() else ""
+    return f"resume PDF missing or empty: {p}{named}. Put your final resume there (./setup.sh can build it)"
 
 
 def legacy_secret_passwords() -> tuple[str, dict[str, str]]:

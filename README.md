@@ -2,8 +2,8 @@
 
 jobo is a personal job-application pipeline. It reads the job-alert emails in
 your Gmail, opens each job page, asks an LLM whether the job fits your profile,
-tailors your resume and writes a cover letter for the good fits, and then has a
-browser agent fill in and submit the application. It is meant to run on its
+writes a cover letter for the good fits, and then has a browser agent fill in
+and submit the application with your resume. It is meant to run on its
 own twice a day on your own Linux machine; it also runs on macOS, where you
 start each run by hand for now (see "macOS").
 
@@ -25,7 +25,7 @@ data/jobs.db  (SQLite, one row per job link)
 structured job fields (title, company, location, description, ...)
       │  module3  sort     (claude CLI)
       ▼
-should_apply + tailored resume PDF + cover letter PDF
+should_apply + cover letter PDF
       │  module4  apply    (OpenCode agent with jobo's browser tools, in jobo's own Chromium)
       ▼
 application submitted / skipped / failed, recorded per job
@@ -64,15 +64,17 @@ description itself. Each row is tried once; `--force` retries.
   A score of 3 or more (`JOBO_MIN_FIT_SCORE`, `--min-score`) sets
   `should_apply`. Hard exclusions in code (`module3/exclusions.py`, e.g.
   internships) stay out whatever the score.
-- for jobs worth applying to, a **materials call** rewrites only the Skills and
-  Projects sections of your LaTeX resume (`personal/resume.tex`), which are
-  spliced back into the original so the rest cannot change, compiles it with
-  `latexmk` and checks it is still one page (otherwise the base resume is
-  used). It also writes a cover letter, turned into a PDF with `pandoc`.
+- for jobs worth applying to, a **cover letter call** writes a cover letter
+  from your profile and resume, turned into a PDF with `pandoc`.
+
+Your resume is never rewritten. Every application (Easy Apply, employer forms,
+email, Google Forms) uploads the same final file, `personal/resume.pdf` (or the
+one `JOBO_DEFAULT_RESUME_PDF` names), as it is at the moment of applying.
+`triage` and `apply` stop before doing anything if that file is missing.
 
 The LLM is the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`,
-default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the materials call, a LinkedIn listing that is
-already closed is marked closed and gets no materials.
+default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the cover letter call, a LinkedIn listing that is
+already closed is marked closed and gets no cover letter.
 
 **4. Apply (`module4/`, `jobo apply`).** An [OpenCode](https://opencode.ai) agent
 opens each `should_apply` job and fills in the real application form. OpenCode is
@@ -136,7 +138,8 @@ the only apply runner; the earlier Hermes runner was removed after commit
   LinkedIn-signed-in browser, applies to LinkedIn Easy Apply jobs and routes the
   rest; up to 5 form workers, each with its own fresh Chromium profile that never
   signs in to LinkedIn, apply on employers' own sites (`module4/parallel.py`).
-- Code, not the model, does the fiddly parts: uploading this job's resume,
+- Code, not the model, does the fiddly parts: uploading your resume (under a
+  file name unique to the job, so it can't be confused with an old saved one),
   choosing dropdown values (`module4/answer_book.py`), reading the one-time
   codes that application sites email you (`module4/otp_lookup.py`, which reads
   only recent codes from your Gmail), and typing job-site passwords out of
@@ -228,7 +231,7 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 | `scripts/` | pipeline, backup and the regression tests |
 | `personal.example/` | a complete config for a fictional person (Alex Example) |
 | `personal/` | **your** config (gitignored, written by `./setup.sh`) |
-| `data/` | `jobs.db`, logs and per-job resumes/cover letters (gitignored) |
+| `data/` | `jobs.db`, logs and per-job cover letters (gitignored) |
 | `credentials/` | Gmail OAuth client and token (gitignored) |
 | `docs/` | design notes for modules 1-3 |
 
@@ -249,8 +252,8 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - The **Bitwarden CLI** (`bw`) and a Bitwarden account, for the passwords of
   job-site accounts (see "Job-site passwords (Bitwarden)"). Jobs that never meet a
   password field run without it.
-- **LaTeX** (`latexmk`, `pdflatex`) for resumes, **pandoc** for cover letters and
-  `pdfinfo` (poppler) for the one-page resume check.
+- **pandoc** and **LaTeX** (`pdflatex`) for cover letter PDFs. `latexmk` is only
+  used by `./setup.sh` to build `resume.pdf` from a LaTeX resume.
 - A **Google Cloud project of your own** with the Gmail API enabled and a
   Desktop-app OAuth client. Nothing is shared; `./setup.sh` lists the steps.
 - A **LinkedIn account**. Job alerts come from LinkedIn and Easy Apply needs it.
@@ -259,7 +262,7 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 ## macOS
 
 ```bash
-brew install uv pandoc poppler bitwarden-cli
+brew install uv pandoc bitwarden-cli
 brew install --cask google-chrome       # skip if Chrome is already installed
 ```
 
@@ -326,8 +329,8 @@ and it asks before replacing a file.
    current job and work history, pay, notice period, work authorization, job
    preferences, skills and projects. Written to `personal/`.
 4. **Resume**: the path to your LaTeX resume (or start from the bundled
-   template). It must have `Programming Skills` and `Projects` sections; these
-   are the only parts triage tailors. Compiled to `personal/resume.pdf`.
+   template). Compiled to `personal/resume.pdf`, the file every application
+   uploads; you can also just put your own final PDF there.
 5. **Job-site passwords**: asks for nothing and stores nothing. It prints how
    Bitwarden is used (see "Job-site passwords (Bitwarden)") and writes an empty
    `personal/secrets.json` if there is none. If an old `secrets.json` still holds
@@ -442,7 +445,7 @@ use most:
 | `jobo collect-jobfound [--dry-run] [--quiet]` | read new jobs from jobfound.org, filter and dedup them, and store them already enriched (see `docs/sources.md`) |
 | `jobo enrich [--job-id ID] [--force] [--dry-run]` | read the pages of jobs not read yet |
 | `jobo prefilter [--dry-run] [--quiet]` | drop enriched, unscored jobs that fail the rule filters (`policy/job_filters.py`) before triage; no Claude |
-| `jobo triage [--job-id ID] [--min-score N] [--queued] [--force] [--dry-run]` | score fit and make resume/cover PDFs; `--queued` redoes only the jobs waiting to be applied to (after you change your resume or profile) |
+| `jobo triage [--job-id ID] [--min-score N] [--queued] [--force] [--dry-run]` | score fit and write cover letters; `--queued` redoes only the jobs waiting to be applied to (after you change your resume or profile) |
 | `jobo apply [--limit N] [--job-id ID] [--form-workers N]` | **submit real applications** |
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
 | `jobo needs [--json]` | list the jobs jobo cannot finish without you: a question it has no true answer to, a captcha, a sign-in, an application that may already have gone out. Each has a plain reason and what to do. They are never retried or charged an attempt until you clear them. jobo never notifies you; look when you want |
@@ -591,8 +594,8 @@ Everything about you lives in `personal/` at the repo root. It is gitignored and
 | `candidate.json` | structured facts the apply code uses directly: name, email, phone, location, LinkedIn/GitHub/website URLs, the file name used for uploads, and other spellings of your school and city (forms spell them differently) |
 | `candidate_facts.md` | the "Candidate facts" block the apply agent sees: education, current job, work history, pay, notice period, work authorization, relocation. Free text; the single source of truth for answering form questions |
 | `profile.md` | your profile for triage: introduction, what you want next, experience, and a `# Projects` section where each `## Heading` is one project |
-| `resume.tex` | your base LaTeX resume. Triage only replaces its `Programming Skills` and `Projects` sections |
-| `resume.pdf` | the compiled base resume, uploaded when no tailored one is made |
+| `resume.tex` | the LaTeX source of your resume: `./setup.sh` builds `resume.pdf` from it and the cover letter is written from its text |
+| `resume.pdf` | your final resume, the file every application uploads (`JOBO_DEFAULT_RESUME_PDF` names another) |
 | `secrets.json` | `{}`: holds no job-site password any more (they live only in Bitwarden). An old `account_password` or `site_passwords` key is ignored; `jobo doctor` warns and `jobo passwords import` moves it into Bitwarden. Keep the file mode 600 until the old keys are gone |
 
 Keep these files truthful. The apply agent copies from them into real forms.
@@ -752,7 +755,8 @@ runs without the file. The main keys:
 | `JOBO_CLAUDE_MODEL`, `JOBO_CLAUDE_FIT_MODEL` | `sonnet`, same | triage models (the fit call can use a cheaper one) |
 | `JOBO_TRIAGE_WORKERS` | | parallel fit calls |
 | `JOBO_MIN_FIT_SCORE` | `3` | fit score needed for `should_apply` |
-| `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where tailored resumes and cover letters go |
+| `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where cover letters go |
+| `JOBO_DEFAULT_RESUME_PDF` | `personal/resume.pdf` | the one resume every application uploads |
 | `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
 | `JOBO_QUIET_BROWSER` | on | macOS only: `0` lets jobo's browsers take the keyboard focus like any other app |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
@@ -856,9 +860,9 @@ counts and file names, never the matched value.
 
 - **It submits real applications in your name.** Every form it completes goes to
   a real employer. Watch the first runs and check the results.
-- **The LLMs make mistakes.** Fit scores can be wrong, a tailored resume can
+- **The LLMs make mistakes.** Fit scores can be wrong, a cover letter can
   stress the wrong thing, and the agent can misread a form field or pick the
-  wrong option. Read a sample of the tailored resumes and cover letters in
+  wrong option. Read a sample of the cover letters in
   `data/module3/artifacts/` before trusting it.
 - **Captchas and bot checks are not bypassed.** Jobs behind them are skipped.
   Some sites need a sign-in method jobo can't do (e.g. Google-only sign-in) or

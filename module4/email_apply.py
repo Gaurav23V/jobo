@@ -9,7 +9,8 @@ with the posting's mailto link, and this module does the rest in code:
      body template it pre-fills (Lamna's has four questions to answer);
   2. write a short plain-text body from personal/candidate_facts.md, the
      profile and the job (one model call, module3/llm.py);
-  3. attach the job's tailored resume, and its cover letter if there is one;
+  3. attach the final resume (policy/personal.py), and the job's cover letter
+     if there is one;
   4. send it from the candidate's Gmail with the collector's OAuth token
      (scope gmail.modify, which can send) - or, in draft mode, only create a
      Gmail draft for the candidate to read first.
@@ -31,7 +32,9 @@ import os
 import re
 import urllib.parse
 from dataclasses import dataclass
+from email import message_from_bytes
 from email.message import EmailMessage
+from email.policy import default as default_policy
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -214,14 +217,21 @@ def check_draft(draft: EmailDraft, template: str = "") -> str:
     return ""
 
 
+def _resume_copy(job_id: int) -> Path:
+    """The final resume as it is now, under this job's upload name. Raises without one."""
+    problem = personal.final_resume_problem()
+    if problem:
+        raise FileNotFoundError(problem)
+    src = str(personal.final_resume_path())
+    return Path(upload_names.prepare(job_id, src, "resume") or src)
+
+
 def attachments(job) -> list[Path]:
-    """Upload-named copies of the tailored resume (required) and cover letter."""
-    out = []
-    for kind, src in (("resume", job.module3_resume_pdf_path), ("cover", job.module3_cover_pdf_path)):
-        if src and Path(src).is_file():
-            out.append(Path(upload_names.prepare(job.id, src, kind) or src))
-        elif kind == "resume":
-            raise FileNotFoundError(f"job {job.id} has no tailored resume at {src!r}")
+    """Upload-named copies of the final resume (required) and this job's cover letter."""
+    out = [_resume_copy(job.id)]
+    cover = job.module3_cover_pdf_path
+    if cover and Path(cover).is_file():
+        out.append(Path(upload_names.prepare(job.id, cover, "cover") or cover))
     return out
 
 
@@ -264,9 +274,42 @@ def send_message(msg: EmailMessage, svc=None) -> str:
     return svc.users().messages().send(userId="me", body={"raw": raw}).execute()["id"]
 
 
-def send_draft(draft_id: str, svc=None) -> str:
+def _is_resume_attachment(name: str) -> bool:
+    return "_Resume_" in name or name.lower() == "resume.pdf"
+
+
+def _refresh_draft_resume(svc, draft_id: str, job_id: int) -> None:
+    """A parked draft carries the resume of the day it was written, possibly an old per-job
+    one. Swap in the current final resume, keeping the recipient, text and cover letter."""
+    resume = _resume_copy(job_id)
+    data = resume.read_bytes()
+    drafts = svc.users().drafts()
+    raw = drafts.get(userId="me", id=draft_id, format="raw").execute()["message"]["raw"]
+    msg = message_from_bytes(base64.urlsafe_b64decode(raw), policy=default_policy)
+    old = [p for p in msg.iter_attachments() if _is_resume_attachment(p.get_filename() or "")]
+    if len(old) == 1 and old[0].get_payload(decode=True) == data:
+        return
+    keep = [p for p in msg.iter_attachments() if not _is_resume_attachment(p.get_filename() or "")]
+    body = msg.get_body(("plain", "html"))
+    fresh = EmailMessage()
+    for header in ("To", "Cc", "Bcc", "From", "Subject"):
+        if msg[header]:
+            fresh[header] = str(msg[header])
+    fresh.set_content(body.get_content() if body else "", subtype=body.get_content_subtype() if body else "plain")
+    fresh.add_attachment(data, maintype="application", subtype="pdf", filename=resume.name)
+    for part in keep:
+        fresh.add_attachment(part.get_payload(decode=True), maintype=part.get_content_maintype(),
+                             subtype=part.get_content_subtype(), filename=part.get_filename())
+    raw = base64.urlsafe_b64encode(fresh.as_bytes()).decode()
+    drafts.update(userId="me", id=draft_id, body={"message": {"raw": raw}}).execute()
+    logger.info("[%s] Parked draft %s now carries the current resume (%s).", job_id, draft_id, resume.name)
+
+
+def send_draft(draft_id: str, job_id: int, svc=None) -> str:
+    """Send a parked draft, after making sure it carries the current final resume."""
     svc = svc or _service()
     _check_sender(svc)
+    _refresh_draft_resume(svc, draft_id, job_id)
     return svc.users().drafts().send(userId="me", body={"id": draft_id}).execute()["id"]
 
 
@@ -309,8 +352,8 @@ def apply_by_email(job, mailto: Mailto, note: str = "", *, how: str | None = Non
     how = how or mode()
     if how not in ("send", "draft"):
         raise ValueError(f"email apply is {how}")
+    files = attachments(job)  # first: without a resume no email is even written
     draft = compose(job, mailto, note, generate=generate)
-    files = attachments(job)
     msg = build_message(mailto.to, draft, files)
     common = dict(to=mailto.to, subject=draft.subject, body=draft.body,
                   files=tuple(f.name for f in files))

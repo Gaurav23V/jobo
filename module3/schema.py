@@ -17,43 +17,12 @@ class FitDecisionOutput(BaseModel):
         default_factory=list,
         description=(
             "Project names that exactly match ## headings in the candidate profile "
-            "markdown; used to tailor resume emphasis."
+            "markdown; their write-ups ground the cover letter."
         ),
     )
 
 
-class MaterialsOutput(BaseModel):
-    resume_needs_update: bool = Field(
-        description="True if the Skills and/or Projects blocks should be replaced.",
-    )
-    skills_section: str = Field(
-        default="",
-        description=(
-            "Full LaTeX of the \\section{Programming Skills} block when tailoring it; "
-            "empty to keep the base block."
-        ),
-    )
-    projects_section: str = Field(
-        default="",
-        description=(
-            "Full LaTeX of the \\section{Projects} block when tailoring it; "
-            "empty to keep the base block."
-        ),
-    )
+class CoverLetterOutput(BaseModel):
     cover_letter: str = Field(
-        default="",
         description="Concise personalized cover letter (plain text or markdown).",
-    )
-
-
-class ResumeSectionsOutput(BaseModel):
-    """Retry output when the spliced resume failed verification (e.g. 2 pages)."""
-
-    skills_section: str = Field(
-        default="",
-        description="Corrected full LaTeX of the \\section{Programming Skills} block.",
-    )
-    projects_section: str = Field(
-        default="",
-        description="Corrected full LaTeX of the \\section{Projects} block.",
     )

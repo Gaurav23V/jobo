@@ -77,7 +77,7 @@ def _job(s, jid, url, *, attempts=0, last=None):
     pdf.write_bytes(b"%PDF-1.4\n")
     j = JobModel(id=jid, company_name="Contoso", job_title="Software Engineer", job_url=url,
                  should_apply=True, applied=False, module2_enriched_at=datetime.datetime.now(),
-                 module3_resume_pdf_path=str(pdf), module4_attempts=attempts, module4_last_status=last)
+                 module3_cover_pdf_path=str(pdf), module4_attempts=attempts, module4_last_status=last)
     s.add(j)
     s.commit()
     return j
