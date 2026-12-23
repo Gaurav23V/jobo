@@ -632,6 +632,13 @@ def test_exclusions():
     compact = context_loader.build_fit_profile(profile)
     check("fit profile carries the hard exclusions",
           "Internships of any kind" in compact and "9 LPA" in compact)
+    from module3 import prompts
+
+    system = prompts.fit_system(profile_markdown=compact)
+    check("fit prompt: a missing salary alone fails no floor, a rule requiring a stated one applies",
+          "does not fail a salary floor for that reason alone" in system
+          and "explicitly requires the posting to state the salary" in system
+          and "never fails a salary floor" not in system)
 
 
 def test_queued_selection():
