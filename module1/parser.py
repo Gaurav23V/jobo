@@ -5,13 +5,10 @@ import re
 from typing import Optional
 
 from db.models import Job
-from module1.collector import RawEmail
+from module1.collector import LINKEDIN_JOB_ALERT_SENDER, RawEmail
 
 
 logger = logging.getLogger(__name__)
-
-# LinkedIn job alert sender
-LINKEDIN_JOB_ALERT_SENDER = "jobalerts-noreply@linkedin.com"
 
 
 def _normalize_linkedin_url(url: str) -> Optional[str]:
@@ -50,7 +47,7 @@ def parse_email_to_jobs(email: RawEmail) -> list[Job]:
     jobs = []
 
     # Only process LinkedIn job alerts
-    if LINKEDIN_JOB_ALERT_SENDER not in email.sender:
+    if LINKEDIN_JOB_ALERT_SENDER not in email.sender.lower():
         logger.debug(f"Skipping non-LinkedIn job alert: {email.sender}")
         return jobs
 

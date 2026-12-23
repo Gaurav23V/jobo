@@ -44,11 +44,11 @@ again without doing anything twice.
 ### The stages
 
 **1. Collect (`module1/`, `jobo collector`).** Signs in to Gmail with an OAuth
-client from your own Google Cloud project, lists recent mail (`--hours`, 7 days
-by default), parses job-alert emails (LinkedIn and other boards) and stores each
-job link as a row in `data/jobs.db`. Links already in the database are skipped.
-The OAuth scope is `gmail.modify`: jobo reads job-alert mail and marks it read;
-it never sends or deletes mail.
+client from your own Google Cloud project, asks only for recent LinkedIn
+job-alert mail (from `jobalerts-noreply@linkedin.com`; `--hours`, 7 days by
+default) and stores each job link as a row in `data/jobs.db`. Links already in
+the database are skipped. The OAuth scope is `gmail.modify`: this stage marks
+those alerts read (`--dry-run` marks nothing) and leaves all other mail alone.
 
 **2. Read (`module2/`, `jobo enrich`).** Opens each new LinkedIn job page with
 Playwright (other links get one plain HTTP request, no browser) and saves what
@@ -411,7 +411,7 @@ Commands:
   all          Run collector then enrich, each with its default options.
   apply        Module 4: submit applications for should_apply jobs...
   auth-check   Can Claude authenticate?
-  collector    Collect job-alert emails from Gmail and store in database
+  collector    Collect LinkedIn job-alert emails from Gmail and...
   doctor       Check this machine is ready to run jobo: one line per...
   enrich       Enrich job rows by reading their job pages...
   funnel       The apply-rate funnel: of should_apply=1 jobs still open,...
@@ -424,7 +424,7 @@ use most:
 
 | Command | What it does |
 | ------- | ------------ |
-| `jobo collector [--hours N] [--dry-run]` | read job alerts from the last N hours (default 168) into `data/jobs.db` |
+| `jobo collector [--hours N] [--dry-run]` | read LinkedIn job alerts from the last N hours (default 168) into `data/jobs.db` and mark them read; `--dry-run` only lists them |
 | `jobo collect-jobfound [--dry-run] [--quiet]` | read new jobs from jobfound.org, filter and dedup them, and store them already enriched (see `docs/sources.md`) |
 | `jobo enrich [--job-id ID] [--force] [--dry-run]` | read the pages of jobs not read yet |
 | `jobo prefilter [--dry-run] [--quiet]` | drop enriched, unscored jobs that fail the rule filters (`policy/job_filters.py`) before triage; no Claude |

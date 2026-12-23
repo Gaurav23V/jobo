@@ -31,9 +31,9 @@ def cli():
 @cli.command()
 @click.option("--hours", default=168, help="Fetch emails from past N hours (default: 7 days)")
 @click.option("--quiet", is_flag=True, help="Suppress verbose output")
-@click.option("--dry-run", is_flag=True, help="Parse and log without writing to DB")
+@click.option("--dry-run", is_flag=True, help="List the alerts found; no DB writes, nothing marked read")
 def collector(hours: int, quiet: bool, dry_run: bool):
-    """Collect job-alert emails from Gmail and store in database"""
+    """Collect LinkedIn job-alert emails from Gmail and store in database"""
 
     if quiet:
         logging.basicConfig(level=logging.WARNING)
