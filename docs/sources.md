@@ -104,7 +104,7 @@ employment type. When a value is unclear, the job goes through to triage.
 | `qa_testing` | the Quality Assurance category is set, or the title is a QA/testing title | `QA_CATEGORIES`, `QA_TITLE_RE` |
 | `non_tech` | categories are known and none of them is tech. If the only categories are neutral ("Entry Level"), the title decides. | `TECH_CATEGORIES`, `NEUTRAL_CATEGORIES`, `TECH_TITLE_RE` |
 | `too_senior` | the minimum years in the experience tag is at least 5 ("5++ years" counts) | `MAX_MIN_YEARS` |
-| `low_pay` | the salary is in LPA and the top of its range is below 12 ("10-12 LPA" is kept) | `MIN_TOP_LPA` |
+| `low_pay` | the salary is in LPA and its guaranteed (lower) end is below 24 ("20-25 LPA" is dropped, "24-30 LPA" and "24 LPA" are kept) | `MIN_BASE_LPA` |
 
 There is no location rule on purpose. Non-India jobs go to triage, and its
 profile rules decide. Pay in other currencies and "Competitive" are left to

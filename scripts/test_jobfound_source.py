@@ -192,9 +192,15 @@ def test_filters() -> None:
     print("\n[3] collection-time filter rules")
     eng = "Engineering and Development"
     cases = [
-        ("10-12 LPA kept", facts("Software Engineer", eng, "Salary: 10-12 LPA"), None),
         ("8-11 LPA dropped", facts("Software Engineer", eng, "Salary: 8-11 LPA"), "low_pay"),
-        ("12-16 LPA kept", facts("Software Engineer", eng, "Salary: 12-16 LPA"), None),
+        ("20-25 LPA dropped (lower end decides)", facts("Software Engineer", eng, "Salary: 20-25 LPA"), "low_pay"),
+        ("reversed 30-20 LPA dropped (lower end)", facts("Software Engineer", eng, "Salary: 30-20 LPA"), "low_pay"),
+        ("₹20 to ₹30 LPA dropped", facts("Software Engineer", eng, "Salary: ₹20 to ₹30 LPA"), "low_pay"),
+        ("23.9 LPA dropped", facts("Software Engineer", eng, "Salary: 23.9 LPA"), "low_pay"),
+        ("23.9-40 LPA dropped", facts("Software Engineer", eng, "Salary: 23.9-40 LPA"), "low_pay"),
+        ("24 LPA kept", facts("Software Engineer", eng, "Salary: 24 LPA"), None),
+        ("24-30 LPA kept", facts("Software Engineer", eng, "Salary: 24-30 LPA"), None),
+        ("no salary never dropped for pay", facts("Software Engineer", eng), None),
         ("5++ years dropped", facts("Platform Engineer", "DevOps", "Experience: 5++ years"), "too_senior"),
         ("2-4+ years kept", facts("Platform Engineer", "DevOps", "Experience: 2-4+ years"), None),
         ("no experience tag kept", facts("Platform Engineer", "DevOps"), None),
@@ -227,7 +233,7 @@ def test_page_and_text() -> None:
           (p.id, p.title, p.company, p.via) == ("f00d0000000000000015", "Site Reliability Engineer", "Wonka Platforms", "page")
           and p.apply_url.endswith("4000000021?source=jobfound.org"), repr(p))
     check("page labels rebuilt in feed form",
-          p.labels == ["DevOps", "Job Type: Full-time", "Location: India", "Salary: 12-16 LPA", "Experience: 2-4+ years"],
+          p.labels == ["DevOps", "Job Type: Full-time", "Location: India", "Salary: 28-36 LPA", "Experience: 2-4+ years"],
           repr(p.labels))
     check("page location + workplace type", (p.location, p.workplace_type) == ("Springfield, Northshire, India", "hybrid"))
     text_ = jf.html_to_text(p.description_html)
@@ -313,11 +319,11 @@ def test_collect() -> None:
           == ("jobfound", "Acme Analytics", "Data Engineer", "India")
           and r.date_released == datetime(2026, 10, 17, 18, 7))
     check("metadata in module-2 shape",
-          meta.get("employment_type") == "Full-time" and meta.get("salary") == "12-16 LPA"
+          meta.get("employment_type") == "Full-time" and meta.get("salary") == "26-32 LPA"
           and meta.get("experience") == "2-4+ years" and meta.get("categories") == ["Data & AI"]
           and len(meta.get("description_full", "")) > 300 and "remote_hybrid_onsite" in meta, repr(meta)[:300])
     check("_facts + _jobfound provenance",
-          meta.get("_facts") == {"job_type": "Full-time", "categories": ["Data & AI"], "salary": "12-16 LPA", "experience": "2-4+ years"}
+          meta.get("_facts") == {"job_type": "Full-time", "categories": ["Data & AI"], "salary": "26-32 LPA", "experience": "2-4+ years"}
           and meta.get("_jobfound", {}).get("id") == "f00d0000000000000001"
           and meta["_jobfound"].get("via") == "feed"
           and meta["_jobfound"].get("apply_url_raw", "").endswith("?source=jobfound.org")

@@ -37,10 +37,11 @@ REASON_NON_TECH = "non_tech"
 REASON_TOO_SENIOR = "too_senior"
 REASON_LOW_PAY = "low_pay"
 
-# Pay: an LPA salary whose top of range is BELOW this is dropped. "10-12 LPA"
-# has top 12 and is kept; "8-11 LPA" is dropped. Non-LPA pay ($, GBP, "Competitive")
-# is never dropped here; triage's pay rule handles it.
-MIN_TOP_LPA = 12.0
+# Pay: guaranteed base floor. A range is judged by its lower (guaranteed) end,
+# never its top: "20-25 LPA" is dropped, "24-30 LPA" and "24 LPA" are kept.
+# Non-LPA pay ($, GBP, "Competitive") and a missing salary are never dropped
+# here; triage's pay rules handle them.
+MIN_BASE_LPA = 24.0
 
 # Experience: dropped when the MINIMUM years asked for is at least this.
 # "5++ years" -> 5 -> dropped; "2-4+ years" -> 2 -> kept.
@@ -234,13 +235,13 @@ def facts_from_row(job_title: Optional[str], metadata_json: Optional[str]) -> Jo
 # ---------------------------------------------------------------------------
 
 
-def lpa_top(salary: Optional[str]) -> Optional[float]:
-    """Top of an LPA range ("4-6 LPA" -> 6.0), or None when not an LPA value."""
+def lpa_bottom(salary: Optional[str]) -> Optional[float]:
+    """Lower end of an LPA range ("4-6 LPA" -> 4.0), or None when not an LPA value."""
     m = _LPA_RE.match(salary or "")
     if not m:
         return None
     if m.group(2) is not None:
-        return max(float(m.group(1)), float(m.group(2)))
+        return min(float(m.group(1)), float(m.group(2)))
     return float(m.group(3))
 
 
@@ -295,8 +296,8 @@ def is_too_senior(f: JobFacts) -> bool:
 
 
 def is_low_pay(f: JobFacts) -> bool:
-    top = lpa_top(f.salary)
-    return top is not None and top < MIN_TOP_LPA
+    bottom = lpa_bottom(f.salary)
+    return bottom is not None and bottom < MIN_BASE_LPA
 
 
 # Order matters only for which reason is reported first.

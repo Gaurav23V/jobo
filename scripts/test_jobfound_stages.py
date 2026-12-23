@@ -255,10 +255,10 @@ def t2_prefilter() -> None:
                                               company_name="Treyco")),
         "jf_low": seed(Session, **jobfound(job_url=GH, job_title="Backend Engineer", company_name="Northwind Labs",
                                            metadata_json=jobfound_meta({"categories": ["Engineering and Development"],
-                                                                        "salary": "8-11 LPA"}))),
+                                                                        "salary": "20-25 LPA"}))),
         "jf_ok": seed(Session, **jobfound(job_url=LI.format(12), job_title="Backend Engineer", company_name="Poplar",
                                           metadata_json=jobfound_meta({"categories": ["Engineering and Development"],
-                                                                       "salary": "10-12 LPA"}))),
+                                                                       "salary": "24-30 LPA"}))),
         "scored": seed(Session, **enriched(job_url=LI.format(13), job_title="Data Intern", module3_fit_score=2,
                                            should_apply=False)),
         "queued": seed(Session, **queued(job_url=LI.format(14), job_title="Analytics Intern")),
@@ -288,9 +288,9 @@ def t2_prefilter() -> None:
     check("LinkedIn 'Data Analyst' without _facts kept", after["li_analyst"][0] is None and after["li_analyst"][1] is None)
     check("'Software Engineer Intern' dropped",
           after["li_intern"] == ("internship", False, "prefilter: internship", None), str(after["li_intern"]))
-    check("jobfound 8-11 LPA dropped", after["jf_low"] == ("low_pay", False, "prefilter: low_pay", None),
+    check("jobfound 20-25 LPA dropped (lower end below 24)", after["jf_low"] == ("low_pay", False, "prefilter: low_pay", None),
           str(after["jf_low"]))
-    check("jobfound 10-12 LPA kept", after["jf_ok"][0] is None)
+    check("jobfound 24-30 LPA kept", after["jf_ok"][0] is None)
     for k in ("scored", "queued", "applied", "closed", "tried", "unenriched"):
         check(f"{k} row untouched", after[k] == before[k], f"{before[k]} -> {after[k]}")
     with Session() as s:
