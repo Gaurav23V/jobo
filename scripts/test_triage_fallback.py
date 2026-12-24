@@ -301,11 +301,13 @@ def section_claude(root: Path) -> None:
     check("message is claude's own line", "hit your session limit" in getattr(err, "message", ""))
 
     # (b) stderr only, empty stdout
-    script("claude", [{"resp": {"rc": 1, "stdout": "", "stderr": "Error: You've hit your weekly limit · resets Dec 24, 5pm\n"}}])
+    reset_day = datetime.now() + timedelta(days=2)
+    reset_text = f"{reset_day:%b} {reset_day.day}, 5pm"
+    script("claude", [{"resp": {"rc": 1, "stdout": "", "stderr": f"Error: You've hit your weekly limit · resets {reset_text}\n"}}])
     _, err = raised(run_claude)
     check("stderr-only, empty stdout -> ClaudeLimitError, one call",
           isinstance(err, claude_client.ClaudeLimitError) and len(calls("claude")) == 1, repr(err)[:60])
-    check("'resets Dec 24, 5pm' parsed", getattr(err, "until", None) is not None and err.until > datetime.now(timezone.utc))
+    check("'resets <month day>, 5pm' parsed", getattr(err, "until", None) is not None and err.until > datetime.now(timezone.utc))
 
     # (c) plain text on stdout, exit 0 and exit 1, with the epoch form
     epoch = int((datetime.now(timezone.utc) + timedelta(hours=2)).timestamp())
