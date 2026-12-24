@@ -78,7 +78,11 @@ NATIONALITY_PREF_RE = re.compile(
 AUTOMATION_RE = re.compile(
     r"(?:\b(?:this\s+)?(?:letter|application|cover\s+letter)\s+(?:was\s+|is\s+)?"
     r"(?:generated|written|prepared|submitted|automated)\s+(?:by\s+|with\s+|using\s+|automatically))|"
-    r"\b(?:ai[- ]generated|generated\s+by\s+ai|\bjobo\b|"
+    r"\b(?:ai[- ]generated|generated\s+by\s+ai|"
+    # Naming the jobo project as work done is fine (the résumé does); saying it
+    # wrote or sent this letter is not.
+    r"(?:applied|applying|submitted|sent|written)\s+(?:\w+\s+){0,3}?(?:through|with|by|using|via)\s+jobo|"
+    r"jobo\s+(?:wrote|sent|submitted|generated|prepared|filled)|"
     r"auto[- ]applied|applied\s+automatically|written\s+by\s+(?:an?\s+)?(?:bot|model|script|tool|ai)|"
     r"generated\s+automatically)\b",
     re.I,

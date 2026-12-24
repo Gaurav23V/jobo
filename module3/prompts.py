@@ -111,7 +111,7 @@ COVER_LETTER_SYSTEM = """You write a short cover letter for one candidate applyi
 - **State plainly that {first_name} is based in {home_country} and works remotely from {home_country}.** Do not imply living in, being authorised to work in, or being open to relocating to another country.
 - **No pay, salary, CTC, currency, visa/sponsorship/relocation preference, or company-nationality preference** anywhere in the letter. Do not mention pay, a currency, a salary figure, a visa, relocation, or the employer's nationality.
 - **Start with a greeting line** ("Dear ...", a named person if the posting names one, otherwise the hiring team). **Name the company exactly** and **the role title exactly** as given in the job bundle, in the first paragraph. Name the role title and company exactly, without paraphrasing.
-- **No placeholders** ([Company], {{role}}, TODO, TBD, XXX) and **no mention of AI, automation, jobo, a bot, or that the letter was generated**. Do not tell the employer that a tool or template wrote the letter.
+- **No placeholders** ([Company], {{role}}, TODO, TBD, XXX) and **never say or hint that this letter or this application was written, generated or sent by AI, a bot, a tool or a template**. This is only about the letter itself: the candidate's own AI, agent and automation work is real experience. When the posting asks for AI, LLM or agent work, lead with that experience as the sources state it, and do not say the candidate lacks it when the sources show it.
 - No flattery boilerplate: avoid "I'll be upfront", "I'm excited to apply", "I would be a great fit", "passionate about", "leveraging my skills", "thrilled", "dream company", or any sentence that would fit any other candidate with the company name swapped.
 
 ## Voice for the cover letter (critical - read carefully)
@@ -230,7 +230,7 @@ Rewrite the cover letter so every problem above is fixed. Keep every rule from t
 system instructions: greeting first, exact company name and role title, plainly based in \
 the candidate's country and working remotely, only claims supported by the résumé / \
 excerpts / introduction and the job posting, no pay/currency/visa/nationality \
-preferences, no placeholders, no mention of automation. Produce JSON only. Always fill \
+preferences, no placeholders, nothing saying this letter or application was automated. Produce JSON only. Always fill \
 cover_letter."""
 
 
@@ -250,7 +250,7 @@ Mark supported true ONLY when all of these hold:
 - Every statement about the employer, role, team or product is supported by the job posting; no guessed company nationality, size, funding, mission or culture.
 - The letter says plainly that the candidate is based in {home_country} and works remotely. It does not imply living or working legally in another country.
 - No pay, salary, CTC, currency (USD, dollars, LPA, rupees, etc.), visa/sponsorship/relocation preference, or company-nationality preference.
-- A greeting is present, the company name and role title are present, there are no placeholders, no flattery boilerplate, and nothing says the letter was generated or the application automated.
+- A greeting is present, the company name and role title are present, there are no placeholders, no flattery boilerplate, and nothing says this letter was generated or this application automated. Describing the candidate's own AI, agent or automation projects is allowed.
 
 If anything fails, supported=false and problems lists each problem in one short sentence, quoting the exact claim and saying what the sources actually state (or that they do not state it). Do not invent facts, do not rewrite the letter, do not suggest style improvements that are not rule violations. If everything passes, problems is an empty list.
 """

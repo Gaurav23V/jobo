@@ -1071,6 +1071,8 @@ def test_honest_letters() -> None:
         ("placeholder TODO", GOOD_LETTER + " TODO add a story.", "placeholder"),
         ("automated mention", GOOD_LETTER + " This letter was generated automatically.", "automated"),
         ("AI mention", GOOD_LETTER + " It was written by an AI.", "automated"),
+        ("project named as the sender", GOOD_LETTER + " I applied through jobo, my own pipeline.", "automated"),
+        ("project wrote this letter", GOOD_LETTER + " Jobo wrote this letter.", "automated"),
         ("frequency claim not in sources", GOOD_LETTER + " I write Python daily.", "duration/frequency"),
         ("duration claim not in sources", GOOD_LETTER + " I spent the last year on security.", "duration/frequency"),
     ]
@@ -1086,6 +1088,13 @@ def test_honest_letters() -> None:
         sources=sources + " daily",
     )
     check("a duration word the sources do state is allowed", allowed == [], str(allowed))
+    for text in ("I built jobo, a pipeline with a browser agent and its own MCP tool server.",
+                 "I fixed a production AI agent that repeated tool calls."):
+        probs = letter_check.code_problems(
+            GOOD_LETTER + " " + text, company="RetryCo", title="Backend Engineer", country="India", sources=sources
+        )
+        check(f"AI and agent work is allowed: {text[:32]}", probs == [], str(probs))
+    check("the letter prompt does not ban AI experience", "no mention of AI" not in prompts.COVER_LETTER_SYSTEM)
     # Company/title words that look like banned categories must not trip the checks.
     for label, comp, title, text in (
         ("company Amazon Pay", "Amazon Pay", "Backend Engineer",
@@ -1169,7 +1178,7 @@ Backend Engineer at Example Corp.
             ("prompt requires greeting", "Start with a greeting line"),
             ("prompt requires exact company and title", "Name the company exactly"),
             ("prompt forbids pay/currency", "No pay, salary, CTC, currency"),
-            ("prompt forbids automation mention", "no mention of AI, automation"),
+            ("prompt forbids automation mention", "never say or hint that this letter or this application was written"),
             ("prompt forbids duration claims", "No duration or frequency claims"),
             ("prompt requires claims tied to right employer/dates", "Tie each result, tool and language to the employer and dates"),
             ("prompt forbids employer nationality claims", "Do not guess or state the company's nationality"),
