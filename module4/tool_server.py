@@ -51,6 +51,7 @@ Configuration comes from the environment the driver puts in the MCP config:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -115,6 +116,11 @@ MAX_FULL_CHARS = 60000
 # Tools that put input into the page. A flagged captcha wall refuses all of them.
 INPUT_TOOLS = {"click", "type_text", "press_key", "set_field", "upload_file", "click_button",
                "solve_slider", "get_email_code", "fill_password", "open_reset_link"}
+# When any per-tool limit is hit the server halts for good (self.halted): only these read-only
+# looks and the verdict still work. Everything else is refused before any browser/CDP action.
+HALT_ALLOWED_TOOLS = {"view_page", "scroll", "screenshot", "finish"}
+# A press of one of these keys can submit a focused form (Enter in a field, Space on a button).
+SUBMIT_KEYS = {"enter", "return", "space", " "}
 PURPOSES = ("sign_in", "create_account", "reset")
 # fill_password calls per job (a sign-in, a sign-up with its confirm box, a reset with its confirm box, retries)
 MAX_PASSWORD_FILLS = 16
@@ -344,13 +350,20 @@ class ToolServer:
         self.counts: dict[str, int] = {}
         self.finished = False
         self.stopped = False
+        # A per-tool limit was hit: the reason ("" while running). Once set, no tool may change
+        # the page or submit any more; see call_tool and HALT_ALLOWED_TOOLS.
+        self.halted = ""
+        # The agent did something that could submit the form (submit-like click, Enter/Space,
+        # text with a newline); submit_confirmed is set when the page then showed a confirmation.
+        self.submit_maybe = False
+        self.submit_confirmed = False
         # Everything counted toward "this job may already have been sent".
         self.actions: dict[str, int] = {}
         self._input_events = 0
         self.captcha: dict = {"active": False, "kind": "", "host": "", "seen": False}
         self.field_failures: dict[str, int] = {}
         self.fields_set: set[str] = set()
-        self.refunds = {"new_field": 0, "stale": 0, "already": 0, "resume": 0}
+        self.refunds = {"new_field": 0, "stale": 0, "already": 0, "resume": 0, "click_progress": 0}
         self.auto_relists = 0
         self.extra_steps = 0
         self.extra_sec = 0
@@ -390,6 +403,85 @@ class ToolServer:
         self._input_events += 1
         if self._input_events == 1:
             self._write_state()
+
+    # -- halting: a limit means stop ------------------------------------------
+
+    def _halt(self, reason: str) -> None:
+        """Put the job into the persistent stopped state (the first reason wins)."""
+        if not self.halted:
+            self.halted = reason
+        self._write_state()
+
+    def _halt_refusal(self, extra: str = "") -> str:
+        reason = self.halted or "a tool limit"
+        text = (f"REFUSED: request limit reached ({reason}); this job is stopped and no further actions "
+                "are allowed. Call finish now with the status that fits what you have done.")
+        return f"{text} {extra}" if extra else text
+
+    def _halt_and_refuse(self, reason: str, extra: str = "") -> dict:
+        self._halt(reason)
+        return _error(self._halt_refusal(extra))
+
+    def _is_submitish_label(self, label: str) -> bool:
+        return bool(agent_driver._SUBMITISH_CLICK_RE.search(label or ""))
+
+    def _is_submitish_element(self, role: str, label: str, ref) -> bool:
+        if self._is_submitish_label(label):
+            return True
+        if ref is None or self.browser is None:
+            return False
+        if str(role or "").lower() not in ("button", "checkbox", "radio", "switch", "menuitem"):
+            return False
+        try:
+            info = self.browser.node_info(ref) or {}
+        except Exception:
+            return False
+        return str(info.get("type") or "").lower() == "submit"
+
+    @staticmethod
+    def _click_reply_sent(reply: str) -> bool:
+        """Whether a NEED_CLICK reply says the click was actually delivered."""
+        head = (reply or "").lstrip()
+        if head.startswith("CLICKED:"):
+            return True
+        if "No click was sent" in (reply or "") or head.startswith("BLOCKED by jobo"):
+            return False
+        if head.startswith("CLICK_FAILED"):
+            return "The click was sent once" in reply or "The click reached " in reply
+        return False
+
+    def _page_snapshot(self) -> tuple[str, str]:
+        """(fingerprint, normalized text) of the page right now, or ('', '') when it cannot be read.
+        Uses the browser abstraction's snapshot; the refs it issues are put back so taking a
+        fingerprint never invalidates the model's refs."""
+        b = self.browser
+        if b is None:
+            return "", ""
+        # Only read a page this server is already attached to: never open a new CDP connection
+        # just to take a fingerprint (tools mocked in tests, or a server before view_page).
+        if hasattr(b, "session") and (b.session is None or getattr(b.session, "dead", False)):
+            return "", ""
+        saved = None
+        if hasattr(b, "refs") and hasattr(b, "next_ref"):
+            saved = (getattr(b, "next_ref", 1), dict(getattr(b, "refs", {}) or {}),
+                     getattr(b, "last_issued", 0))
+        try:
+            snap = b.snapshot(full=False)
+        except Exception as e:
+            logger.debug("page fingerprint failed: %s", e)
+            return "", ""
+        finally:
+            if saved is not None:
+                b.next_ref, b.refs, b.last_issued = saved[0], saved[1], saved[2]
+        text = re.sub(r"\s+", " ", str(snap.text or "")).strip()
+        fp = hashlib.sha256(f"{snap.url}\n{snap.title}\n{text}".encode("utf-8", "replace")).hexdigest()
+        return fp, text
+
+    def _check_submitted_confirmation(self) -> None:
+        """A submit-like action just ran: did the page show an application confirmation?"""
+        _, text = self._page_snapshot()
+        if text and agent_driver.SUBMITTED_CONFIRM_RE.search(text):
+            self.submit_confirmed = True
 
     def stop_requested(self) -> bool:
         return bool(self.stop_path) and os.path.exists(self.stop_path)
@@ -464,8 +556,12 @@ class ToolServer:
             elif self.finished and name != "finish":
                 result = _error("The job is already finished (finish was called). Stop now.")
             elif self.calls > self.max_calls and name != "finish":
-                result = _error(f"Tool-call limit reached ({self.max_calls} calls). Call finish now "
-                                "with the status that fits what you have done.")
+                self._halt(f"tool-call limit ({self.max_calls} calls)")
+                result = _error(f"Tool-call limit reached ({self.max_calls} calls). This job is stopped and no "
+                                "further actions are allowed. Call finish now with the status that fits what "
+                                "you have done.")
+            elif self.halted and name not in HALT_ALLOWED_TOOLS:
+                result = _error(self._halt_refusal())
             elif name in INPUT_TOOLS and self.captcha["active"]:
                 result = _error(self._captcha_refusal())
             else:
@@ -537,6 +633,9 @@ class ToolServer:
         return {
             "job_id": self.job_id, "pid": os.getpid(), "calls": self.calls, "tool_counts": dict(self.counts),
             "finished": self.finished, "long_form_extra": self.long_form_extra,
+            "halted": bool(self.halted), "halt_reason": self.halted,
+            "submit_maybe": self.submit_maybe, "submit_confirmed": self.submit_confirmed,
+            "refunds": dict(self.refunds),
             "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
             "last_url": self._hide(self.last_url),
@@ -667,6 +766,8 @@ class ToolServer:
         return self.browser
 
     def t_open_url(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         self._need_browser()
         url = str(a.get("url") or "").strip()
         if not re.match(r"^https?://", url, re.I):
@@ -692,17 +793,25 @@ class ToolServer:
         return role, label, f"@{key}"
 
     def t_click(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         self._need_browser()
         ref = a.get("ref")
         role, label, ref_text = self._live_ref(ref)
         blocked = self._gate("browser_click", {"ref": ref_text})
         if blocked:
             return _error(blocked)
+        submitish = self._is_submitish_element(role, label, ref)
         self.note_action("click")
+        if submitish:
+            self.submit_maybe = True
         self._write_state()  # recorded BEFORE the click: a crash mid-click still counts
         note = self.browser.click(ref)
         self._close_listing_tab()
-        return _text(self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else "")))
+        page = self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else ""))
+        if submitish and agent_driver.SUBMITTED_CONFIRM_RE.search(page):
+            self.submit_confirmed = True
+        return _text(page)
 
     _PASSWORD_REFUSAL = ("REFUSED: that is a password field, and you never type passwords. Call "
                          "fill_password(ref, purpose) on it (ref from view_page; purpose sign_in, create_account or "
@@ -726,8 +835,11 @@ class ToolServer:
         return ""
 
     def t_type_text(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         self._need_browser()
         ref, text = a.get("ref"), str(a.get("text") if a.get("text") is not None else "")
+        newline = bool(re.search(r"[\r\n]", text))
         role, label, ref_text = self._live_ref(ref)
         refused = self._password_refusal(ref, text)
         if refused:
@@ -735,19 +847,34 @@ class ToolServer:
         blocked = self._gate("browser_type", {"ref": ref_text, "text": text})
         if blocked:
             return _error(blocked)
-        return _text(f"{self.browser.type_text(ref, text)} ({role} {label!r})")
+        if newline:  # text with a line break can submit a form: count it like a key
+            self.submit_maybe = True
+            self.note_action("type_text")
+            self._write_state()
+        typed = self.browser.type_text(ref, text)
+        if newline:
+            self._check_submitted_confirmation()
+        return _text(f"{typed} ({role} {label!r})")
 
     def t_press_key(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         self._need_browser()
         key = str(a.get("key") or "")
         blocked = self._gate("browser_press", {"key": key})
         if blocked:
             return _error(blocked)
+        submitish = key.strip().lower() in SUBMIT_KEYS
         self.note_action("press_key")  # ANY key: Space on a focused button and Enter in a field submit too
+        if submitish:
+            self.submit_maybe = True
         self._write_state()
         self.browser.press(key)
         self._close_listing_tab()
-        return _text(self.page_view(f"pressed {key}"))
+        page = self.page_view(f"pressed {key}")
+        if submitish and agent_driver.SUBMITTED_CONFIRM_RE.search(page):
+            self.submit_confirmed = True
+        return _text(page)
 
     def t_scroll(self, a: dict) -> dict:
         self._need_browser()
@@ -795,9 +922,10 @@ class ToolServer:
     # -- wrappers over the existing agent_driver._resolve_* handlers ---------------
 
     def t_list_fields(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         if self.counts.get("list_fields", 0) > agent_driver.MAX_FIELD_LIST_ROUNDS:
-            return _error("No further field listings can be provided for this job (request limit reached). "
-                          "Fill the remaining fields with the numbers you already have, or call finish now.")
+            return self._halt_and_refuse(f"list_fields limit ({agent_driver.MAX_FIELD_LIST_ROUNDS} listings)")
         start = max(1, int(a.get("start") or 1))
         listing = agent_driver._resolve_fields_listing(cdp_url=self.cdp_url, job_id=self.job_id, start=start)
         return _text(listing + self._long_form_note(listing))
@@ -832,6 +960,10 @@ class ToolServer:
         return {"types": {row["type"] for row in rows}, "labels": [row["label"] for row in rows]} if rows else None
 
     def t_set_field(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
+        if self.field_rounds >= agent_driver.MAX_FIELD_ROUNDS:
+            return self._halt_and_refuse(f"set_field limit ({agent_driver.MAX_FIELD_ROUNDS} fields)")
         try:
             number = int(a.get("number"))
         except (TypeError, ValueError):
@@ -850,9 +982,6 @@ class ToolServer:
             return _error(self._PASSWORD_REFUSAL)
         if value and value in submission_audit._known_passwords():
             return _error("REFUSED: that value is an account password; passwords are never typed by you.")
-        if self.field_rounds >= agent_driver.MAX_FIELD_ROUNDS:
-            return _error("No further field-set requests can be performed for this job (request limit reached). "
-                          "Fill any remaining fields yourself, or call finish now.")
         self.field_rounds += 1
         line = f'NEED_FIELD: #{number} = {value if value else chr(34) * 2}'
         reply = agent_driver._resolve_field(line, cdp_url=self.cdp_url, job_id=self.job_id,
@@ -876,12 +1005,13 @@ class ToolServer:
         return _text(reply)
 
     def t_upload_file(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         kind = str(a.get("kind") or "resume").strip().lower()
         if kind not in ("resume", "cover"):
             return _error("kind must be 'resume' or 'cover'.")
         if self.upload_rounds >= agent_driver.MAX_UPLOAD_ROUNDS:
-            return _error("No further file uploads can be performed for this job (request limit reached). "
-                          "Continue with the remaining fields, or call finish now.")
+            return self._halt_and_refuse(f"upload_file limit ({agent_driver.MAX_UPLOAD_ROUNDS} uploads)")
         self.upload_rounds += 1
         self.note_action("upload_file")
         self._write_state()
@@ -895,35 +1025,50 @@ class ToolServer:
         return _text(reply)
 
     def t_click_button(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         label = re.sub(r"\s+", " ", str(a.get("label") or "")).strip()
         if self.click_rounds >= agent_driver.MAX_CLICK_ROUNDS:
-            return _error("No further clicks of this kind can be performed for this job (request limit "
-                          "reached). Call finish now.")
+            return self._halt_and_refuse(f"click_button limit ({agent_driver.MAX_CLICK_ROUNDS} clicks)")
+        before_fp, _ = self._page_snapshot()
         self.click_rounds += 1
+        submitish = self._is_submitish_label(label)
         self.note_action("click_button")
         self._write_state()  # before the click: a crash mid-click still counts
         reply = agent_driver._resolve_click(f"NEED_CLICK: {label}", cdp_url=self.cdp_url, job_id=self.job_id)
+        after_fp, after_text = self._page_snapshot()
         if "Submit refused" in reply and self.refunds["resume"] < agent_driver.MAX_RESUME_REFUSALS:
             self.click_rounds -= 1
             self.refunds["resume"] += 1
             self.note_action("click_button", -1)
+        elif (before_fp and after_fp and before_fp != after_fp
+              and self.refunds["click_progress"] < agent_driver.MAX_CLICK_PROGRESS_REFUNDS):
+            # The page really moved to a new step: progress, not a loop, so it is not charged.
+            self.click_rounds -= 1
+            self.refunds["click_progress"] += 1
+        if submitish and self._click_reply_sent(reply):
+            self.submit_maybe = True
+        if submitish and after_text and agent_driver.SUBMITTED_CONFIRM_RE.search(after_text):
+            self.submit_confirmed = True
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):
             reply += self._grant_account_budget()
         self._close_listing_tab()
         return _text(reply)
 
     def t_solve_slider(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         if self.counts.get("solve_slider", 0) > agent_driver.MAX_SLIDER_ROUNDS:
-            return _error("No further slider solves can be performed for this job (request limit reached). "
-                          "Do not drag the slider yourself; finish with captcha_failed if it is not verified.")
+            return self._halt_and_refuse(f"solve_slider limit ({agent_driver.MAX_SLIDER_ROUNDS} solves)")
         self.note_action("solve_slider")
         self._write_state()
         return _text(agent_driver._resolve_slider(cdp_url=self.cdp_url, job_id=self.job_id))
 
     def t_get_email_code(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         if self.counts.get("get_email_code", 0) > agent_driver.MAX_OTP_ROUNDS:
-            return _error("No further verification codes can be retrieved for this job (request limit reached). "
-                          "If you cannot proceed, call finish with the reason.")
+            return self._halt_and_refuse(f"get_email_code limit ({agent_driver.MAX_OTP_ROUNDS} codes)")
         sender = str(a.get("sender_domain") or "").strip()
         hint = str(a.get("subject_hint") or "").strip()
         seen: dict = {}
@@ -1055,11 +1200,14 @@ class ToolServer:
     }
 
     def t_fill_password(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
         purpose = str(a.get("purpose") or "").strip().lower()
         if purpose not in PURPOSES:
             return self._refused("purpose must be sign_in, create_account or reset")
         if self.password_fills >= MAX_PASSWORD_FILLS:
-            return self._refused("too many password fills in this job; call finish with what you have")
+            return self._halt_and_refuse(f"fill_password limit ({MAX_PASSWORD_FILLS} fills)",
+                                         "too many password fills in this job.")
         self._need_browser()
         ref = a.get("ref")
         try:
@@ -1116,10 +1264,12 @@ class ToolServer:
 
     def t_open_reset_link(self, a: dict) -> dict:
         """The site's reset mail (Gmail, same gate as get_email_code), opened by CODE in this tab."""
+        if self.halted:
+            return _error(self._halt_refusal())
         self._need_browser()
         if self.counts.get("open_reset_link", 0) > agent_driver.MAX_PASSWORD_RESET_ROUNDS:
-            return _error("No further password resets can be started for this job (request limit reached). "
-                          "If you cannot proceed, call finish with the reason.")
+            return self._halt_and_refuse(
+                f"open_reset_link limit ({agent_driver.MAX_PASSWORD_RESET_ROUNDS} resets)")
         domain = re.sub(r"\s+", "", str(a.get("domain") or ""))
         if not domain:
             return _error("domain is required: the site's domain, e.g. the host of the page you are on.")
@@ -1159,9 +1309,19 @@ class ToolServer:
         # scrub the passwords, then make every string storable: a lone surrogate in the detail
         # would otherwise reach the database layer and end the whole stage.
         clean = lambda v: submission_audit.safe_text(submission_audit.scrub_passwords(str(v)))  # noqa: E731
+        detail = clean(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip())
+        if self.halted and status in ("submitted", "stuck"):
+            # A stop is a stop: an agent saying "submitted" after it can only stand if a submit
+            # really happened and the page confirmed it. Otherwise record the truthful stop.
+            if self.submit_maybe and not self.submit_confirmed:
+                status = "stuck"
+                detail = clean(agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=self.halted))
+            elif not (self.submit_maybe and self.submit_confirmed):
+                status = "stuck"
+                detail = clean(agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=self.halted))
         result = {
             "status": status,
-            "detail": clean(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip()),
+            "detail": detail,
             # keys too: a model that labels a field with the password it typed
             "fields_filled": {clean(k): clean(v) for k, v in fields.items()},
             "mailto": clean(str(a.get("mailto") or "").strip()),

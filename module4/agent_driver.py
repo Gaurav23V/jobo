@@ -128,8 +128,14 @@ _PAGED_TOTAL_RE = re.compile(r"\bof (\d+) controls\b")
 _LISTED_COUNT_RE = re.compile(r"^FIELDS_LISTED: (\d+)\b", re.MULTILINE)
 _FIELD_SET_LABEL_RE = re.compile(r"^FIELD_SET: (.+?) = ", re.MULTILINE)
 # Clicking is cheap, but a runaway loop of Submit clicks risks duplicate
-# applications, so keep this tight.
+# applications, so keep this tight. A click that really advances the form to a
+# new step is progress, not a loop: its increment is refunded (see
+# MAX_CLICK_PROGRESS_REFUNDS and tool_server.t_click_button).
 MAX_CLICK_ROUNDS = 5
+# Clicks that changed the page (a new step, a confirmation) do not consume MAX_CLICK_ROUNDS,
+# up to this many per job; past it every click is charged again, so an agent cycling through
+# steps for ever still hits the click limit.
+MAX_CLICK_PROGRESS_REFUNDS = 40
 # Each round already makes up to 3 drags; a second round covers a puzzle the
 # site redraws after a failed submit.
 MAX_SLIDER_ROUNDS = 2
@@ -203,6 +209,17 @@ class ApplyOutcome:
 # Apply modal is open (the gate then allows), and a label like "Apply" must
 # not slip past it while one is.
 _SUBMITISH_CLICK_RE = re.compile(r"^\s*$|\bsubmit\b|\bsend\b|\bapply\b|\bfinish\b", re.I)
+# Wording a page shows once an application really went through (clicker.py's SUCCESS list).
+SUBMITTED_CONFIRM_RE = re.compile(
+    r"\bapplication (?:submitted|received|sent)\b|\bthank you for applying\b|"
+    r"\bsuccessfully submitted\b|\bwe have received your application\b|\bthanks for applying\b",
+    re.I,
+)
+# How a job the tool server halted is recorded when it never confirmed a submission.
+HALT_NOT_SENT_TEMPLATE = "stopped at {reason} before submitting; not sent"
+HALT_MAYBE_SENT_TEMPLATE = (
+    "stopped at {reason} after an action that may have submitted; it may already have been sent"
+)
 MAX_RESUME_REFUSALS = 3
 
 

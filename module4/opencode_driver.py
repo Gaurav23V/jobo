@@ -851,11 +851,29 @@ def verdict_text(result: dict, state: dict) -> str:
         else:
             status = "captcha_failed"
             detail = detail or f"{kind or 'captcha'} wall at {host}; cannot be passed by an agent"
+    halt = _halt_reason(state)
+    if halt:
+        submit_maybe = bool(state.get("submit_maybe"))
+        confirmed = bool(state.get("submit_confirmed"))
+        if status == "submitted" and not (submit_maybe and confirmed):
+            status = "stuck"
+            detail = (agent_driver.HALT_MAYBE_SENT_TEMPLATE if submit_maybe
+                      else agent_driver.HALT_NOT_SENT_TEMPLATE).format(reason=halt)
+        elif status == "stuck" and submit_maybe and not confirmed:
+            detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt)
     lines = [f"STATUS: {status}", f"DETAIL: {detail}",
              "FIELDS_FILLED_JSON: " + json.dumps(result.get("fields_filled") or {}, ensure_ascii=False)]
     if result.get("mailto"):
         lines.append(f"EMAIL_APPLY: {result['mailto']}")
     return "\n".join(lines)
+
+
+def _halt_reason(state: dict | None) -> str:
+    """The tool server's stop reason when it halted on a limit, else ''."""
+    state = state or {}
+    if not (state.get("halted") or state.get("halt_reason")):
+        return ""
+    return " ".join(str(state.get("halt_reason") or "a tool limit").split()) or "a tool limit"
 
 
 def _budget_detail(base_budget: int, state: dict) -> str:
@@ -940,6 +958,23 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
         # Bitwarden could not supply a password: this job needs the user (needs_you lists
         # "needs an account password" as a sign-in need).
         outcome.detail = f"needs an account password: {blocker[0]} ({blocker[1]})" + note
+    # The tool server halted on a per-tool limit: a stop is a stop. Never record "submitted"
+    # because the agent said so after it; without a confirmed submission it is not sent, and
+    # after any action that could have submitted it may already be out (parked, never retried).
+    halt = _halt_reason(report.state)
+    if halt:
+        state = report.state or {}
+        submit_maybe = bool(state.get("submit_maybe"))
+        confirmed = bool(state.get("submit_confirmed"))
+        if outcome.status in ("submitted", "stuck"):
+            if submit_maybe and not confirmed:
+                outcome.status = "stuck"
+                outcome.detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt) + note
+            elif not (submit_maybe and confirmed):
+                outcome.status = "stuck"
+                outcome.detail = agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=halt) + note
+        if submit_maybe and not confirmed and outcome.status != "submitted":
+            outcome.may_have_been_sent = True
     outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
     outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
     outcome.email_mailto = submission_audit.safe_text(outcome.email_mailto)

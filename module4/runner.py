@@ -1244,7 +1244,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
             result.sent_parked += 1
             result.details.append(
-                f"job_id={jid}: PARKED, the model ran out of usage after the agent had acted; "
+                f"job_id={jid}: PARKED, the run stopped after the agent had acted; "
                 "it may already have been sent (attempt not counted): check the employer's confirmation, "
                 "then re-run with --job-id")
             logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
@@ -1429,7 +1429,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             result.details.append(
                 f"job_id={jid}: RESUME RULE VIOLATION ({outcome.resume_rule_violation})")
 
-        if outcome.status == "submitted":
+        if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
+            # Parked above (module4/sent_park.py): never charged and never overwritten as an
+            # ordinary failed attempt. (A usage limit continues before this chain; this is the
+            # per-tool limit stop.)
+            result.attempted -= 1
+        elif outcome.status == "submitted":
             persist.mark_applied(session, job, dry_run=dry_run)
             result.submitted += 1
             result.details.append(f"job_id={jid}: SUBMITTED ({outcome.detail})")

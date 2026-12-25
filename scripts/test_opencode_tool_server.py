@@ -630,6 +630,29 @@ PAGES = {
     "/relabel": """<!doctype html><title>Wizard</title><h1>Step</h1>
 <label for=cv>Resume</label><input id=cv type=file>
 <button type=button id=b onclick="window.clicked=(window.clicked||0)+1">Next</button>""",
+    "/steps": """<!doctype html><title>Apply at Acme Widgets</title>
+<h1 id=h>Application step 1</h1>
+<form id=f method=post action=/posted>
+<p>Answer a couple of questions for the Acme Widgets backend role.</p>
+<button type=button id=next onclick="nextStep()">Next</button>
+<button type=submit id=submit style="display:none">Submit application</button>
+</form>
+<script>
+let step = 1;
+function nextStep() {
+  step++;
+  if (step <= 8) {
+    document.getElementById('h').textContent = 'Application step ' + step;
+  }
+  if (step === 9) {
+    document.getElementById('h').textContent = 'Review and submit';
+    document.getElementById('next').style.display = 'none';
+    document.getElementById('submit').style.display = '';
+  }
+}
+</script>""",
+    "/posted": """<!doctype html><title>Application submitted</title>
+<h1>Application submitted</h1><p>Thank you for applying to Acme Widgets.</p>""",
 }
 
 
@@ -638,6 +661,7 @@ class Env:
     cdp = ""
     site = ""
     http = None
+    posts = 0
 
 
 def chrome_binary() -> str | None:
@@ -670,13 +694,30 @@ def start_browser() -> bool:
             self.end_headers()
             self.wfile.write((body or "nope").encode())
 
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path.split("?")[0] != "/posted":
+                self.send_response(404)
+                self.end_headers()
+                return
+            Env.posts += 1
+            body = PAGES["/posted"].encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     Env.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=Env.http.serve_forever, daemon=True).start()
     Env.site = f"http://127.0.0.1:{Env.http.server_port}"
     profile = TMP / "profile"
     Env.chrome = subprocess.Popen(
-        [binary, "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-         f"--user-data-dir={profile}", "--no-first-run", "--window-size=1000,720", "about:blank"],
+        [binary, "--headless=new", "--use-mock-keychain", "--remote-debugging-address=127.0.0.1",
+         "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run",
+         "--window-size=1000,720", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port_file = profile / "DevToolsActivePort"
     for _ in range(100):
@@ -809,6 +850,10 @@ def test_new_tab_and_screenshot():
     _, v = call(s, "view_page")
     err, text = call(s, "click", ref=ref_of(v, "link", "Apply on company website"))
     check("the click result is the NEW tab's form", not err and "Apply to Acme" in text, text[:300])
+    for _ in range(30):  # /json/close is asynchronous; a loaded machine can take a moment
+        if len(s.browser.pages()) == 1:
+            break
+        time.sleep(0.1)
     check("the listing tab was closed (one tab left)", len(s.browser.pages()) == 1,
           str([p["url"] for p in s.browser.pages()]))
     reply = rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
@@ -1116,21 +1161,374 @@ def test_view_page_filtering():
         fake_server(FakeBrowser(text=long_text), resume=False), "view_page")[1])
 
 
+class StepBrowser:
+    """A fake multi-step form browser for the click-limit and halt tests."""
+
+    def __init__(self, steps=8, advance=True):
+        self.steps = steps
+        self.advance = advance
+        self.step = 0
+        self.state_text = "Step 0"
+        self.url = "https://apply.example/form/step/0"
+        self.clicks = 0
+        self.keys: list[str] = []
+        self.typed: list[tuple] = []
+        self.nav: list[str] = []
+        self.scrolled: list[str] = []
+        self.screenshots = 0
+
+    def _label(self):
+        return "Submit application" if self.step >= self.steps else "Next"
+
+    def ref_info(self, ref):
+        return {"backend": 1, "role": "button", "name": self._label()}
+
+    def live_label(self, ref):
+        return "button", self._label()
+
+    def node_info(self, ref):
+        return {"tag": "input", "type": "text", "label": self._label(), "role": "textbox"}
+
+    def is_secret(self, ref):
+        return False
+
+    def click(self, ref=None):
+        self.clicks += 1
+        if self.advance:
+            self.step += 1
+            if self.step > self.steps:
+                self.state_text = "Application submitted"
+                self.url = "https://apply.example/form/done"
+            else:
+                self.state_text = f"Step {self.step}"
+                self.url = f"https://apply.example/form/step/{self.step}"
+        return ""
+
+    def click_button(self, label):
+        self.clicks += 1
+        if self.advance:
+            if "submit" in (label or "").lower() or self.step >= self.steps:
+                self.step = self.steps + 1
+                self.state_text = "Application submitted"
+                self.url = "https://apply.example/form/done"
+            else:
+                self.step += 1
+                self.state_text = f"Step {self.step}"
+                self.url = f"https://apply.example/form/step/{self.step}"
+        return ""
+
+    def type_text(self, ref, text):
+        self.typed.append((ref, text))
+        return "typed"
+
+    def press(self, key):
+        self.keys.append(key)
+
+    def navigate(self, url):
+        self.nav.append(url)
+
+    def scroll(self, direction):
+        self.scrolled.append(direction)
+
+    def screenshot(self):
+        self.screenshots += 1
+        return b"\xff\xd8step"
+
+    def snapshot(self, *, full=False):
+        from module4 import cdp_browser
+        return cdp_browser.Snapshot(
+            text=f'- heading "{self.state_text}"\n- button "Next" [ref=e9]\n',
+            refs={9: {"backend": 1, "role": "button", "name": "Next"}},
+            url=self.url, title="Apply at Acme Widgets")
+
+    def take_dialogs(self):
+        return []
+
+    def pages(self):
+        return [{}]
+
+    def current_page(self):
+        return {"url": self.url, "title": "Apply at Acme Widgets"}
+
+
+def _step_server(browser: StepBrowser, **env):
+    s = new_server(JOBO_TOOL_CDP_URL="http://127.0.0.1:65534", **env)
+    s.browser = browser
+    return s
+
+
+def test_click_limit_progress_and_halt():
+    print("\n[8g] click limit counts loops, not progress; hitting any limit halts the job for good")
+    # 1. an 8-step form + final submit: every click changes the page, so none is charged
+    b = StepBrowser(steps=8)
+    s = _step_server(b)
+
+    def resolve(line, **kw):
+        b.click_button(line.split("NEED_CLICK:", 1)[-1].strip())
+        return "CLICKED: x"
+
+    with patch.object(agent_driver, "_resolve_click", side_effect=resolve):
+        first8 = [call(s, "click_button", label="Next") for _ in range(8)]
+        err, text = call(s, "click_button", label="Submit application")
+    check("8 changing Next steps all succeed (old code refused the 6th)",
+          [e for e, _ in first8] == [False] * 8, str([e for e, _ in first8]))
+    check("every changing step was refunded from click_rounds",
+          s.click_rounds == 0 and s.refunds["click_progress"] == 9, f"{s.click_rounds} {s.refunds}")
+    check("the final Submit click succeeds and is recorded as a confirmed submission",
+          not err and b.step == 9 and s.submit_maybe and s.submit_confirmed,
+          f"{err} step={b.step} maybe={s.submit_maybe} confirmed={s.submit_confirmed}")
+
+    # 2. repeating the same click on an unchanged page charges each one; the 6th trips the limit
+    b2 = StepBrowser(advance=False)
+    s2 = _step_server(b2)
+    seen: list[str] = []
+
+    def unchanged(line, **kw):
+        seen.append(line)
+        return "CLICKED: x"
+
+    with patch.object(agent_driver, "_resolve_click", side_effect=unchanged):
+        res = [call(s2, "click_button", label="Next") for _ in range(agent_driver.MAX_CLICK_ROUNDS + 1)]
+    check(f"an unchanged page charges every click: {agent_driver.MAX_CLICK_ROUNDS} allowed, the next refused",
+          [e for e, _ in res] == [False] * agent_driver.MAX_CLICK_ROUNDS + [True],
+          str([e for e, _ in res]))
+    err, text = res[-1]
+    check("the refusal says a limit was reached, the job is stopped, no further actions, call finish",
+          err and all(w in text.lower() for w in ("limit", "stopped", "no further actions", "finish")), text)
+    check("the refused click never reached the click handler", len(seen) == agent_driver.MAX_CLICK_ROUNDS, str(len(seen)))
+    check("the server is halted and the state file records the halt",
+          bool(s2.halted) and state_of()["halted"] and state_of()["halt_reason"] == s2.halted,
+          f"{s2.halted} {state_of().get('halted')} {state_of().get('halt_reason')}")
+
+    # 3. once halted, every acting tool is refused with zero browser/handler/network activity
+    before = (b2.clicks, len(b2.typed), len(b2.keys), len(b2.nav), b2.screenshots, dict(s2.actions))
+    boom = AssertionError("must not run")
+    with patch.object(agent_driver, "_resolve_click", side_effect=boom), \
+            patch.object(agent_driver, "_resolve_field", side_effect=boom), \
+            patch.object(agent_driver, "_resolve_upload", side_effect=boom), \
+            patch.object(agent_driver, "_resolve_slider", side_effect=boom), \
+            patch.object(agent_driver, "_resolve_fields_listing", side_effect=boom), \
+            patch.object(agent_driver, "_resolve_password_reset", side_effect=boom), \
+            patch.object(otp_lookup, "wait_for_code", side_effect=boom):
+        blocked = {
+            "click": call(s2, "click", ref="e9"),
+            "click_button": call(s2, "click_button", label="Submit application"),
+            "press_key": call(s2, "press_key", key="Enter"),
+            "type_text newline": call(s2, "type_text", ref="e9", text="hi\nthere"),
+            "type_text": call(s2, "type_text", ref="e9", text="hi"),
+            "set_field": call(s2, "set_field", number=1, value="x"),
+            "upload_file": call(s2, "upload_file", kind="resume"),
+            "solve_slider": call(s2, "solve_slider"),
+            "fill_password": call(s2, "fill_password", ref="e9", purpose="sign_in"),
+            "open_reset_link": call(s2, "open_reset_link", domain="x.example"),
+            "open_url": call(s2, "open_url", url="https://x.example/next"),
+            "get_email_code": call(s2, "get_email_code", sender_domain="x.example"),
+            "list_fields": call(s2, "list_fields"),
+        }
+    for name, (err, text) in blocked.items():
+        check(f"after halt {name} is refused with the stop notice",
+              err and "request limit reached" in text.lower() and "this job is stopped" in text.lower()
+              and "call finish" in text.lower(), f"{name}: {text[:140]}")
+    after = (b2.clicks, len(b2.typed), len(b2.keys), len(b2.nav), b2.screenshots, dict(s2.actions))
+    check("none of the refused calls touched the browser or counted an action", after == before, f"{before} -> {after}")
+    err, text = call(s2, "view_page")
+    check("view_page still works after the halt", not err and "Step 0" in text, text[:120])
+    err, text = call(s2, "scroll", direction="down")
+    check("scroll still works after the halt", not err and b2.scrolled == ["down"], text[:120])
+    reply = rpc(s2, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+    check("screenshot still works after the halt",
+          not reply["isError"] and reply["content"][0]["type"] == "image" and b2.screenshots == 1, str(reply)[:120])
+    err, text = call(s2, "finish", status="submitted", detail="I submitted it")
+    saved = json.loads((TMP / "result.json").read_text())
+    check("finish(submitted) after a halt records stuck with a truthful not-sent detail",
+          not err and saved["status"] == "stuck" and "stopped at" in saved["detail"]
+          and "before submitting; not sent" in saved["detail"], json.dumps(saved))
+    check("... and no submit action was on record", not s2.submit_maybe and not s2.submit_confirmed, str(state_of()))
+
+
+def test_each_limit_halts_and_blocks_click():
+    print("\n[8h] every per-tool limit sets halted and blocks a later click")
+    boom = AssertionError("must not run")
+
+    def case(name, setup, invoke, **env):
+        b = StepBrowser(advance=False)
+        s = _step_server(b, **env)
+        setup(s)
+        with patch.object(agent_driver, "_resolve_click", side_effect=boom), \
+                patch.object(agent_driver, "_resolve_field", side_effect=boom), \
+                patch.object(agent_driver, "_resolve_upload", side_effect=boom), \
+                patch.object(agent_driver, "_resolve_slider", side_effect=boom), \
+                patch.object(agent_driver, "_resolve_fields_listing", side_effect=boom), \
+                patch.object(agent_driver, "_resolve_password_reset", side_effect=boom), \
+                patch.object(otp_lookup, "wait_for_code", side_effect=boom):
+            err, text = invoke(s)
+            hit = bool(s.halted) and state_of()["halted"]
+            err2, text2 = call(s, "click", ref="e9")
+        check(f"{name}: the limit refusal halts the job", err and hit, f"{err} {s.halted} {text[:120]}")
+        check(f"{name}: a later click is refused and clicks nothing",
+              err2 and "request limit reached" in text2.lower() and b.clicks == 0,
+              f"{text2[:120]} clicks={b.clicks}")
+
+    case("set_field", lambda s: setattr(s, "field_rounds", agent_driver.MAX_FIELD_ROUNDS),
+         lambda s: call(s, "set_field", number=1, value="x"))
+    case("upload_file", lambda s: setattr(s, "upload_rounds", agent_driver.MAX_UPLOAD_ROUNDS),
+         lambda s: call(s, "upload_file", kind="resume"))
+    case("list_fields", lambda s: s.counts.__setitem__("list_fields", agent_driver.MAX_FIELD_LIST_ROUNDS),
+         lambda s: call(s, "list_fields"))
+    case("solve_slider", lambda s: s.counts.__setitem__("solve_slider", agent_driver.MAX_SLIDER_ROUNDS),
+         lambda s: call(s, "solve_slider"))
+    case("get_email_code", lambda s: s.counts.__setitem__("get_email_code", agent_driver.MAX_OTP_ROUNDS),
+         lambda s: call(s, "get_email_code", sender_domain="x.example"))
+    case("open_reset_link", lambda s: s.counts.__setitem__("open_reset_link", agent_driver.MAX_PASSWORD_RESET_ROUNDS),
+         lambda s: call(s, "open_reset_link", domain="x.example"))
+    case("fill_password", lambda s: setattr(s, "password_fills", tool_server.MAX_PASSWORD_FILLS),
+         lambda s: call(s, "fill_password", ref="e9", purpose="sign_in"))
+    # the global tool-call cap: the first call runs, the next one halts
+    b = StepBrowser(advance=False)
+    s = _step_server(b, JOBO_TOOL_MAX_CALLS="1")
+    err1, _ = call(s, "view_page")
+    err2, text2 = call(s, "view_page")
+    err3, text3 = call(s, "click", ref="e9")
+    check("tool-call cap: past JOBO_TOOL_MAX_CALLS the call is refused and the job halts",
+          not err1 and err2 and s.halted and "tool-call limit" in s.halted and state_of()["halted"], f"{err1} {err2} {s.halted}")
+    check("tool-call cap: a later click is refused and clicks nothing",
+          err3 and "stopped" in text3.lower() and b.clicks == 0, f"{text3[:120]} clicks={b.clicks}")
+
+
+def test_submit_maybe_and_confirmation():
+    print("\n[8i] submit_maybe: a submit-like action before a halt may have been sent; confirmation keeps submitted")
+    # a delivered Submit click, then a no-progress loop to the limit
+    b = StepBrowser(advance=False)
+    s = _step_server(b)
+    with patch.object(agent_driver, "_resolve_click", return_value="CLICKED: x"):
+        call(s, "click_button", label="Submit application")
+        res = [call(s, "click_button", label="Next") for _ in range(agent_driver.MAX_CLICK_ROUNDS)]
+    st = state_of()
+    check("a delivered Submit click sets submit_maybe; no confirmation was seen",
+          st["submit_maybe"] and not st["submit_confirmed"],
+          str({k: st.get(k) for k in ("submit_maybe", "submit_confirmed")}))
+    check("the loop after it hits the click limit and halts", bool(s.halted) and res[-1][0], f"{s.halted} {res[-1][1][:100]}")
+    err, text = call(s, "finish", status="submitted", detail="done")
+    saved = json.loads((TMP / "result.json").read_text())
+    check("finish(submitted) after that stop records stuck and says it may already have been sent",
+          saved["status"] == "stuck" and "stopped at" in saved["detail"]
+          and "may already have been sent" in saved["detail"], json.dumps(saved))
+
+    # a refused Submit click (nothing sent) does not set submit_maybe
+    b_ref = StepBrowser(advance=False)
+    s_ref = _step_server(b_ref)
+    with patch.object(agent_driver, "_resolve_click",
+                      return_value="CLICK_FAILED: BLOCKED by jobo: Submit refused, resume not verified.\nNo click was sent."):
+        call(s_ref, "click_button", label="Submit application")
+    check("a Submit click the resume gate refused sent nothing and did not set submit_maybe",
+          not s_ref.submit_maybe, str(state_of().get("submit_maybe")))
+
+    # a real confirmation page sets submit_confirmed; a later halt keeps the submitted verdict
+    b3 = StepBrowser(steps=1)
+    s3 = _step_server(b3)
+
+    def resolve(line, **kw):
+        b3.click_button(line.split("NEED_CLICK:", 1)[-1].strip())
+        return "CLICKED: x"
+
+    with patch.object(agent_driver, "_resolve_click", side_effect=resolve):
+        call(s3, "click_button", label="Next")
+        call(s3, "click_button", label="Submit application")
+        b3.advance = False
+        res = [call(s3, "click_button", label="Next") for _ in range(agent_driver.MAX_CLICK_ROUNDS + 1)]
+    check("the confirmation page sets submit_confirmed", s3.submit_maybe and s3.submit_confirmed,
+          f"{s3.submit_maybe} {s3.submit_confirmed}")
+    check("... and a later no-progress loop still halts the server", bool(s3.halted) and res[-1][0], str(s3.halted))
+    call(s3, "finish", status="submitted", detail="Application submitted")
+    saved3 = json.loads((TMP / "result.json").read_text())
+    check("a genuinely confirmed submission survives the later halt as submitted",
+          saved3["status"] == "submitted", json.dumps(saved3))
+
+    # type_text with a newline is an action and a possible submit; plain typing is neither
+    b4 = StepBrowser(advance=False)
+    s4 = _step_server(b4)
+    with patch.object(tool_server.ToolServer, "_gate", return_value=None):
+        call(s4, "type_text", ref="e9", text="line one\nline two")
+    st4 = state_of()
+    check("type_text with a newline counts an action and sets submit_maybe",
+          st4["actions"].get("type_text") == 1 and st4["submit_maybe"], str(st4["actions"]))
+    b5 = StepBrowser(advance=False)
+    s5 = _step_server(b5)
+    with patch.object(tool_server.ToolServer, "_gate", return_value=None):
+        call(s5, "type_text", ref="e9", text="plain text")
+    check("type_text without a newline counts no action and no submit_maybe",
+          state_of()["action_total"] == 0 and not s5.submit_maybe, str(state_of()["actions"]))
+
+    # the generic click tool: a Submit-labelled click sets submit_maybe, a Next click does not
+    b6 = StepBrowser(steps=0)
+    s6 = _step_server(b6)
+    err, text = call(s6, "click", ref="e9")
+    check("a generic click on a Submit-labelled button sets submit_maybe and recognises the confirmation",
+          not err and s6.submit_maybe and s6.submit_confirmed, f"{err} {s6.submit_maybe} {s6.submit_confirmed} {text[:80]}")
+    b7 = StepBrowser(steps=8)
+    s7 = _step_server(b7)
+    err, text = call(s7, "click", ref="e9")
+    check("a generic click on Next is counted but is not a possible submit",
+          not err and state_of()["actions"].get("click") == 1 and not s7.submit_maybe, f"{state_of()['actions']}")
+
+
+def test_browser_click_limit_progress_and_halt():
+    print("\n[17] headless Chrome: an 8-step local form completes and posts once; a halted server refuses click")
+    Env.posts = 0
+    s = browser_server()
+    err, text = call(s, "open_url", url=Env.site + "/steps")
+    check("the local multi-step form opens", not err and "Application step 1" in text, text[:200])
+    errs = []
+    for _ in range(8):
+        err, text = call(s, "click_button", label="Next")
+        errs.append(err)
+    check("all 8 Next clicks succeed under the click limit (each changed the page)",
+          errs == [False] * 8 and not s.halted, f"{errs} {s.halted}")
+    err, text = call(s, "click_button", label="Submit application")
+    check("the final Submit click goes through and the local server received exactly one POST",
+          not err and Env.posts == 1 and "the page navigated" in text,
+          f"{err} posts={Env.posts} {text[:180]}")
+    check("every changing step was refunded and the confirmation was recognised",
+          s.click_rounds == 0 and s.refunds["click_progress"] >= 9 and s.submit_maybe and s.submit_confirmed,
+          f"rounds={s.click_rounds} refunds={s.refunds} maybe={s.submit_maybe} confirmed={s.submit_confirmed}")
+    err, text = call(s, "finish", status="submitted", detail="Application submitted")
+    saved = json.loads((TMP / "result.json").read_text())
+    check("finish records submitted for the genuine confirmation",
+          not err and saved["status"] == "submitted", json.dumps(saved)[:200])
+
+    # a halted server refuses the generic click, and doesn't touch the page
+    h = browser_server()
+    call(h, "open_url", url=Env.site + "/relabel")
+    for _ in range(agent_driver.MAX_CLICK_ROUNDS):
+        call(h, "click_button", label="Next")
+    err, text = call(h, "click_button", label="Next")
+    check("6 no-progress clicks of the same button trip the click limit and halt",
+          err and bool(h.halted) and "request limit reached" in text.lower(), text[:160])
+    before = h.browser._s().evaluate("window.clicked||0")
+    _, view = call(h, "view_page")
+    err, text = call(h, "click", ref=ref_of(view, "button", "Next"))
+    after = h.browser._s().evaluate("window.clicked||0")
+    check("the halted server refuses the generic click with the stop notice and clicks nothing",
+          err and "request limit reached" in text.lower() and before == after == 5,
+          f"{text[:140]} clicked {before}->{after}")
+
+
 def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
                test_action_counting, test_hardening, test_otp_handoff_rules, test_workday_gate_through_server,
-               test_view_page_filtering, test_startup):
+               test_view_page_filtering, test_startup, test_click_limit_progress_and_halt,
+               test_each_limit_halts_and_blocks_click, test_submit_maybe_and_confirmation):
         fn()
     global SKIP
     try:
         if not start_browser():
-            SKIP = 8
-            print("\n[9-16] SKIPPED: no Chrome/Chromium found (set JOBO_CHROME_BIN)")
+            SKIP = 9
+            print("\n[9-17] SKIPPED: no Chrome/Chromium found (set JOBO_CHROME_BIN)")
         else:
             for fn in (test_stale_refs, test_typing_guards, test_resume_gate, test_captcha_flag,
                        test_new_tab_and_screenshot, test_browser_action_counting, test_password_inputs_live,
-                       test_live_labels_tabs_and_reconnect):
+                       test_live_labels_tabs_and_reconnect, test_browser_click_limit_progress_and_halt):
                 fn()
     finally:
         stop_browser()
