@@ -124,10 +124,12 @@ def _has_cover_letter(job) -> bool:
 
 
 def _workers() -> int:
+    """Fit calls running at once: 2 by default (OpenKodo allows ~3 requests in flight for
+    the whole key); JOBO_TRIAGE_WORKERS overrides it."""
     raw = os.environ.get("JOBO_TRIAGE_WORKERS", "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    return 12
+    return 2
 
 
 def _prepare_batch(jobs) -> dict:

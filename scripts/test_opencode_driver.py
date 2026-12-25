@@ -490,9 +490,18 @@ def test_rate_limit_and_errors():
           spawner.models == [PRIMARY] and out.status == "submitted" and od.blocked_until(PRIMARY) is None,
           f"{spawner.models} {out.status} {out.detail[:80]}")
     spawner = Spawner({"lines": rl, "hang": True}, ok_run)
-    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
+    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1), \
+            patch("module4.opencode_driver.time.sleep"):
         out = run_job(spawner, job_id=88020)
-    check("a rate-limit retry is unavailable: the run is killed at once and the job re-runs on the backup",
+    check("a short 429 retry (retry-after 2 s): the run is stopped and the SAME model is retried, submitted, not blocked",
+          spawner.models == [PRIMARY, PRIMARY] and spawner.procs[0].killed and out.status == "submitted"
+          and out.model == PRIMARY and od.blocked_until(PRIMARY) is None, f"{spawner.models} {out.detail[:80]}")
+    unblock()
+    long_rl = [l.replace('"retryAfterMs":2000', '"retryAfterMs":300000') for l in rl]
+    spawner = Spawner({"lines": long_rl, "hang": True}, ok_run)
+    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
+        out = run_job(spawner, job_id=88023)
+    check("a long rate-limit retry (>60 s) is unavailable: killed and the job re-runs on the backup",
           spawner.models == [PRIMARY, FALLBACK] and spawner.procs[0].killed, str(spawner.models))
     check("... the backup's verdict is the job's and the primary is blocked",
           out.status == "submitted" and out.model == FALLBACK and od.blocked_until(PRIMARY) is not None, out.detail)
@@ -1937,13 +1946,19 @@ def test_fake_provider_events():
                 code, err = 403, {"error": {"message": "forbidden", "type": "permission_error"}}
             elif model == "payment":
                 code, err = 402, {"error": {"message": "payment required", "type": "insufficient_quota"}}
+            elif model == "ratelimit_long":
+                code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
+            elif model == "concurrency":
+                code, err = 429, {"error": {"message": "Concurrency limit reached for this API key",
+                                            "type": "rate_limit_error", "code": "concurrency_limit"}}
             elif model == "server":
                 code, err = 500, {"error": {"message": "server error", "type": "server_error"}}
             else:
                 code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
             self.send_response(code)
             self.send_header("content-type", "application/json")
-            self.send_header("retry-after", {"go": "2289", "free": "41"}.get(model, "2"))
+            self.send_header("retry-after", {"go": "2289", "free": "41", "ratelimit_long": "300",
+                                             "concurrency": "1"}.get(model, "2"))
             self.end_headers()
             self.wfile.write(json.dumps(err).encode())
 
@@ -1957,7 +1972,8 @@ def test_fake_provider_events():
                                         "reasoning": {"supported": True, "effort": ["high", "max"]}},
                        "variants": [{"id": "high", "settings": {"reasoningEffort": "high"}},
                                     {"id": "max", "settings": {"reasoningEffort": "max"}}]}
-                   for m in ("quota", "go", "free", "ratelimit", "auth", "forbidden", "payment", "server")}
+                   for m in ("quota", "go", "free", "ratelimit", "ratelimit_long", "concurrency", "auth",
+                             "forbidden", "payment", "server")}
     cfg = {"$schema": "https://opencode.ai/config.json",
            "providers": {"fake": {
                "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
@@ -1973,7 +1989,7 @@ def test_fake_provider_events():
                  ("fake/forbidden", "provider.auth", 40, None),
                  ("fake/payment", "provider.quota", 40, None),
                  ("fake/server", "provider.internal", 20, 2),
-                 ("fake/ratelimit", "provider.rate-limit", 20, 2))
+                 ("fake/ratelimit_long", "provider.rate-limit", 20, 300))
         for model, want, wait, reset_in in cases:
             report = od.RunReport(model=model)
             try:
@@ -1991,6 +2007,33 @@ def test_fake_provider_events():
                 left = (report.limit_until - datetime.now(timezone.utc)).total_seconds() if report.limit_until else -999
                 check(f"... and its reset time ({reset_in}s from the retry-after header) is read",
                       reset_in - 60 < left <= reset_in + 1, f"{report.limit_until} {left:.0f}")
+        # the short 429 (retry-after 2 s, or concurrency_limit): busy, not a usage limit
+        report = od.RunReport(model="fake/ratelimit")
+        try:
+            p = subprocess.run(od.build_command(binary, "fake/ratelimit", "hi"), cwd=cwd, env=env,
+                               capture_output=True, text=True, timeout=12)
+            out = p.stdout
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        for line in out.splitlines():
+            if line.strip().startswith("{"):
+                od.apply_event(report, json.loads(line))
+        check("real opencode: fake/ratelimit (short retry-after 2 s) arrives as rate_busy, not a usage limit",
+              report.rate_busy and not report.limit_hit and report.rate_busy_retry_after == 2.0,
+              f"busy={report.rate_busy} hit={report.limit_hit} after={report.rate_busy_retry_after}")
+        report = od.RunReport(model="fake/concurrency")
+        try:
+            p = subprocess.run(od.build_command(binary, "fake/concurrency", "hi"), cwd=cwd, env=env,
+                               capture_output=True, text=True, timeout=12)
+            out = p.stdout
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        for line in out.splitlines():
+            if line.strip().startswith("{"):
+                od.apply_event(report, json.loads(line))
+        check("real opencode: 429 code concurrency_limit (retry-after 1 s) arrives as rate_busy, not a usage limit",
+              report.rate_busy and not report.limit_hit and report.rate_busy_retry_after == 1.0,
+              f"busy={report.rate_busy} hit={report.limit_hit} after={report.rate_busy_retry_after}")
     finally:
         srv.shutdown()
 

@@ -153,6 +153,7 @@ def generate_structured(
     primary = model_limits.step_model(purpose)
     backup = model_limits.fallback_model(purpose)
     primary_setup = ""
+    primary_busy = ""
     if not model_limits.blocked_until(primary):
         try:
             value = opencode_triage.generate_structured(
@@ -163,6 +164,12 @@ def generate_structured(
             )
             _answered.model = primary
             return value
+        except opencode_triage.RateLimitBusy as e:
+            # Short 429 (concurrency_limit / short retry-after): the same call was already
+            # retried with growing waits; use the backup for THIS call only, never a block.
+            primary_busy = str(e)
+            logger.warning("%s is busy after retries (%s); using %s for this call (not blocked).",
+                           model_limits.short_name(primary), e, model_limits.short_name(backup))
         except opencode_triage.ModelUnavailable as e:
             until = model_limits.record_limit(primary, e.message, stage="triage", until=e.until)
             logger.warning(
@@ -180,6 +187,8 @@ def generate_structured(
             or model_limits.blocked_until(backup):
         if primary_setup:
             raise ModelSetupError(f"OpenCode cannot start for {primary}: {primary_setup}")
+        if primary_busy:
+            raise ModelsOutOfUsage(f"Both models are busy right now (short rate limit): {primary_busy}")
         raise ModelsOutOfUsage(_out_message(purpose))
     try:
         value = opencode_triage.generate_structured(
@@ -188,6 +197,11 @@ def generate_structured(
             response_model=response_model,
             model=backup,
         )
+    except opencode_triage.RateLimitBusy as e:
+        # Busy too, after its own retries: no usage block for either model; stop the stage.
+        raise ModelsOutOfUsage(
+            f"Both models are busy right now (short rate limit): {primary_busy or e}"
+        ) from e
     except opencode_triage.ModelUnavailable as e:
         model_limits.record_limit(backup, e.message, stage="triage", until=e.until)
         if primary_setup:
