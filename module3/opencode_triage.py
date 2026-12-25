@@ -217,8 +217,10 @@ def _run_stream(binary: str, model: str, prompt: str, env: dict[str, str],
     proc = start_process(cmd, env=env, cwd=cwd)
     out_q: queue.Queue = queue.Queue()
     err_buf: list[str] = []
-    threading.Thread(target=_pump, args=(proc.stdout, out_q), daemon=True).start()
-    threading.Thread(target=_pump_text, args=(proc.stderr, err_buf), daemon=True).start()
+    out_thread = threading.Thread(target=_pump, args=(proc.stdout, out_q), daemon=True)
+    err_thread = threading.Thread(target=_pump_text, args=(proc.stderr, err_buf), daemon=True)
+    out_thread.start()
+    err_thread.start()
     try:
         if proc.stdin is not None:
             try:
@@ -313,6 +315,13 @@ def _run_stream(binary: str, model: str, prompt: str, env: dict[str, str],
                 _kill_process(proc)
         except Exception:  # noqa: BLE001
             pass
+        # Let the stderr reader finish so a usage-limit notice on stderr is never missed
+        # (the test seam's generator, like a real pipe, can deliver after stdout ends).
+        for thread in (out_thread, err_thread):
+            try:
+                thread.join(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
         for stream in (proc.stdout, proc.stderr):
             try:
                 if stream is not None:
