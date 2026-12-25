@@ -234,7 +234,9 @@ def oc_error(etype: str, message: str = "unavailable", **extra) -> dict:
 
 
 def oc_retry(etype: str, message: str = "retry", **extra) -> dict:
-    return {"rc": 1, "events": [{"type": "retry", "error": {"type": etype, "message": message, **extra}}]}
+    """A persistent provider failure as OpenCode reports it: three retry events in a row."""
+    ev = {"type": "retry", "error": {"type": etype, "message": message, **extra}}
+    return {"rc": 1, "events": [dict(ev), dict(ev), dict(ev)]}
 
 
 # --- environment ---------------------------------------------------------------------------
@@ -434,6 +436,19 @@ def section_opencode(root: Path) -> None:
             ok = ok and getattr(err, "until", "missing") is None
         check(f"{label}: ModelUnavailable, one call, killed, not retried, reset read", ok,
               f"{repr(err)[:60]} calls={len(calls())} killed={procs()[0].killed if procs() else '?'}")
+
+    # one transient retry event is tolerated: OpenCode retries transient failures itself and
+    # the same call completes on the primary without blocking it.
+    script([{"resp": {"rc": 0, "events": [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "retry", "error": {"type": "provider.internal", "message": "one blip"}},
+        {"type": "text", "part": {"type": "text", "text": json.dumps(FIT)}},
+        {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}]}}])
+    res, err = raised(run_oc)
+    check("a single transient retry: same call succeeds on the primary, nothing blocked",
+          err is None and res is not None and res.fit_score == 4 and len(calls()) == 1
+          and not procs()[0].killed and block_file_until(PKEY) is None,
+          f"{repr(err)[:60]} calls={len(calls())}")
 
     script([{"resp": oc_error("provider.no-route", "no route")}])
     _, err = raised(run_oc)

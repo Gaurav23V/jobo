@@ -481,6 +481,14 @@ def test_rate_limit_and_errors():
     normal = fixture("normal")
     ok_run = {"lines": normal, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(normal)}
     unblock()
+    transient = [json.dumps({"type": "retry", "error": {"type": "provider.internal",
+                                                       "message": "one blip"}})] + normal
+    spawner = Spawner({"lines": transient, "result": FINISH_OK, "state": STATE_OK,
+                       "result_at": finish_index(transient)})
+    out = run_job(spawner, job_id=88019)
+    check("a single transient retry is tolerated: same model finishes, nothing blocked",
+          spawner.models == [PRIMARY] and out.status == "submitted" and od.blocked_until(PRIMARY) is None,
+          f"{spawner.models} {out.status} {out.detail[:80]}")
     spawner = Spawner({"lines": rl, "hang": True}, ok_run)
     with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
         out = run_job(spawner, job_id=88020)

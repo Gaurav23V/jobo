@@ -195,6 +195,7 @@ def _run_stream(binary: str, model: str, prompt: str, env: dict[str, str],
                 pass
         deadline = time.monotonic() + timeout
         text, last_error = "", None
+        retry_streak = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -220,6 +221,9 @@ def _run_stream(binary: str, model: str, prompt: str, env: dict[str, str],
                 part = str(((event.get("part") or {}).get("text")) or "")
                 if part.strip():
                     text = part.strip()
+                retry_streak = 0
+            elif kind in ("step_start", "step_finish", "tool_use"):
+                retry_streak = 0
             elif kind in ("error", "retry"):
                 err = event.get("error")
                 err = err if isinstance(err, dict) else {"type": "error", "message": str(err)}
@@ -229,11 +233,21 @@ def _run_stream(binary: str, model: str, prompt: str, env: dict[str, str],
                 if kind == "retry" and not unavailable:
                     unavailable = bool(model_limits.is_limit_notice(message)
                                        or model_limits.find_usage_limit(message))
-                if unavailable:
+                if kind == "retry":
+                    # OpenCode retries transient failures itself: only a short streak is an outage.
+                    if unavailable:
+                        retry_streak += 1
+                        if retry_streak >= 3:
+                            _kill_process(proc)
+                            raise ModelUnavailable(message[:300] or etype,
+                                                   model_limits.reset_from_error(err))
+                    else:
+                        retry_streak = 0
+                elif unavailable:
                     _kill_process(proc)
                     raise ModelUnavailable(message[:300] or etype,
                                            model_limits.reset_from_error(err))
-                if kind == "error":
+                else:
                     last_error = {"type": etype, "message": message}
         try:
             rc = proc.wait(timeout=max(0.2, min(2.0, deadline - time.monotonic())))

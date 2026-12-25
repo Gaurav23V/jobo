@@ -18,6 +18,7 @@ no key: the stored credential is the only place OpenCode reads it from.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
@@ -226,38 +227,54 @@ def sync_credential() -> str | None:
     cache_key = (str(env_file_path()), str(db))
     if _synced.get(cache_key) == key:
         return None
-    if not db.exists():
-        problem = _init_store(db)
-        if problem:
-            return problem
+    # One process at a time may create/migrate the store or write the row: concurrent first
+    # runs otherwise see an empty database OpenCode has not migrated yet.
     try:
-        con = sqlite3.connect(str(db), timeout=10)
-        try:
-            con.execute("PRAGMA busy_timeout = 10000")
-            with con:
-                row = con.execute(
-                    "SELECT id, value, active FROM `credential` WHERE integration_id = ? "
-                    "ORDER BY active DESC, time_updated DESC LIMIT 1",
-                    (PROVIDER_ID,),
-                ).fetchone()
-                now = _now_ms()
-                if row is None:
-                    con.execute(
-                        "INSERT INTO `credential` (id, integration_id, label, value, connector_id, "
-                        "method_id, active, time_created, time_updated) VALUES (?, ?, ?, ?, NULL, NULL, 1, ?, ?)",
-                        (f"cred_{secrets.token_urlsafe(16)}", PROVIDER_ID, "OpenKodo", _value_for(key), now, now),
-                    )
-                elif not (_same_key(row[1], key) and int(row[2] or 0) == 1):
-                    con.execute(
-                        "UPDATE `credential` SET value = ?, active = 1, label = ?, time_updated = ? "
-                        "WHERE id = ?",
-                        (_value_for(key), "OpenKodo", now, row[0]),
-                    )
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        return f"cannot update OpenCode's sign-in store at {db}: {e}"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = open(f"{db}.lock", "a+", encoding="utf-8")
     except OSError as e:
         return f"cannot create OpenCode's sign-in store at {db}: {e.strerror or e}"
-    _synced[cache_key] = key
-    return None
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        if _synced.get(cache_key) == key:
+            return None
+        if not db.exists():
+            problem = _init_store(db)
+            if problem:
+                return problem
+        try:
+            con = sqlite3.connect(str(db), timeout=10)
+            try:
+                con.execute("PRAGMA busy_timeout = 10000")
+                with con:
+                    row = con.execute(
+                        "SELECT id, value, active FROM `credential` WHERE integration_id = ? "
+                        "ORDER BY active DESC, time_updated DESC LIMIT 1",
+                        (PROVIDER_ID,),
+                    ).fetchone()
+                    now = _now_ms()
+                    if row is None:
+                        con.execute(
+                            "INSERT INTO `credential` (id, integration_id, label, value, connector_id, "
+                            "method_id, active, time_created, time_updated) VALUES (?, ?, ?, ?, NULL, NULL, 1, ?, ?)",
+                            (f"cred_{secrets.token_urlsafe(16)}", PROVIDER_ID, "OpenKodo", _value_for(key), now, now),
+                        )
+                    elif not (_same_key(row[1], key) and int(row[2] or 0) == 1):
+                        con.execute(
+                            "UPDATE `credential` SET value = ?, active = 1, label = ?, time_updated = ? "
+                            "WHERE id = ?",
+                            (_value_for(key), "OpenKodo", now, row[0]),
+                        )
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            return f"cannot update OpenCode's sign-in store at {db}: {e}"
+        except OSError as e:
+            return f"cannot create OpenCode's sign-in store at {db}: {e.strerror or e}"
+        _synced[cache_key] = key
+        return None
+    finally:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()

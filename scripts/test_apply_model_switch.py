@@ -108,15 +108,22 @@ def test_classification_and_reset() -> None:
         od.apply_event(report, json.loads(error_line(kind, "something broke")))
         check(f"a {kind} error is not a limit", not report.limit_hit)
     report = od.RunReport(model=PRIMARY)
-    od.apply_event(report, {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Rate limit reached",
-                                                      "retryAfterMs": 30000}})
-    check("a rate-limit retry is unavailable with its reset time (never waited out)",
+    ev = {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Rate limit reached",
+                                     "retryAfterMs": 30000}}
+    for _ in range(3):
+        od.apply_event(report, ev)
+    check("three rate-limit retries are unavailable with the reset time (never waited out)",
           report.limit_hit and report.limit_until is not None and report.error_type == "provider.rate-limit",
           report.error_type)
     report = od.RunReport(model=PRIMARY)
-    od.apply_event(report, {"type": "retry", "error": {"type": "provider.rate-limit",
-                                                      "message": "You've hit your weekly limit · resets 5pm"}})
-    check("a retry that says the account is out IS a limit (opencode would retry forever)",
+    od.apply_event(report, ev)
+    check("one transient rate-limit retry is not a limit", not report.limit_hit, report.error_type)
+    report = od.RunReport(model=PRIMARY)
+    ev2 = {"type": "retry", "error": {"type": "provider.rate-limit",
+                                      "message": "You've hit your weekly limit · resets 5pm"}}
+    for _ in range(3):
+        od.apply_event(report, ev2)
+    check("a persistent retry that says the account is out IS a limit (opencode would retry forever)",
           report.limit_hit and report.limit_until is not None, report.limit_reason)
 
     now = datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc)  # 11:30 in Asia/Kolkata
@@ -395,11 +402,11 @@ def test_unavailable_types_switch() -> None:
         ("403 auth", [error_line("provider.auth", "forbidden", status=403)]),
         ("402 quota", [error_line("provider.quota", "payment required", status=402)]),
         ("429 rate-limit", [json.dumps({"type": "retry", "error": {"type": "provider.rate-limit",
-                                                                   "message": "slow down", "retryAfterMs": 30000}})]),
+                                                                   "message": "slow down", "retryAfterMs": 30000}})] * 3),
         ("500 internal", [json.dumps({"type": "retry", "error": {"type": "provider.internal",
-                                                                 "message": "server error", "retryAfterMs": 10000}})]),
+                                                                 "message": "server error", "retryAfterMs": 10000}})] * 3),
         ("connection refused", [json.dumps({"type": "retry", "error": {"type": "provider.transport",
-                                                                       "message": "connection refused"}})]),
+                                                                      "message": "connection refused"}})] * 3),
     )
     for i, (label, lines) in enumerate(kinds):
         reset_files()

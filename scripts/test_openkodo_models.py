@@ -373,11 +373,19 @@ def section_events() -> None:
         check(f"apply_event: error {etype} is unavailable", report.limit_hit and report.error_type == etype)
     for etype in ("provider.rate-limit", "provider.internal", "provider.transport"):
         report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
-        od.apply_event(report, {"type": "retry", "error": {"type": etype, "message": "x", "retryAfterMs": 40000}})
-        check(f"apply_event: retry {etype} is unavailable with its reset time",
+        ev = {"type": "retry", "error": {"type": etype, "message": "x", "retryAfterMs": 40000}}
+        for _ in range(3):
+            od.apply_event(report, ev)
+        check(f"apply_event: three retry events ({etype}) are unavailable with the reset time",
               report.limit_hit and report.limit_until is not None
               and abs((report.limit_until - datetime.now(timezone.utc)).total_seconds() - 40) < 5,
               str(report.limit_until))
+    report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
+    od.apply_event(report, {"type": "retry", "error": {"type": "provider.internal", "message": "one blip"}})
+    check("apply_event: one transient retry is not a limit", not report.limit_hit, str(report.limit_reason))
+    od.apply_event(report, {"type": "text", "part": {"text": "still working"}})
+    od.apply_event(report, {"type": "retry", "error": {"type": "provider.internal", "message": "one blip"}})
+    check("apply_event: progress between retries resets the streak", not report.limit_hit)
     report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
     od.apply_event(report, {"type": "error", "error": {"type": "provider.no-route", "message": "no route"}})
     check("provider.no-route is not an unavailable limit", not report.limit_hit)
@@ -517,10 +525,10 @@ def section_triage_switch() -> None:
         ("401 auth", [{"type": "error", "error": {"type": "provider.auth", "status": 401, "message": "invalid key"}}]),
         ("403 auth", [{"type": "error", "error": {"type": "provider.auth", "status": 403, "message": "forbidden"}}]),
         ("429 rate-limit", [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow down",
-                                                       "retryAfterMs": 30000}}]),
+                                                       "retryAfterMs": 30000}}] * 3),
         ("500 internal", [{"type": "retry", "error": {"type": "provider.internal", "message": "server error",
-                                                     "retryAfterMs": 10000}}]),
-        ("transport", [{"type": "retry", "error": {"type": "provider.transport", "message": "connection refused"}}]),
+                                                     "retryAfterMs": 10000}}] * 3),
+        ("transport", [{"type": "retry", "error": {"type": "provider.transport", "message": "connection refused"}}] * 3),
     ]
     for i, (label, primary_events) in enumerate(cases):
         res, err, calls, procs, sleeps, state, db = run_switch(
@@ -550,7 +558,7 @@ def section_triage_switch() -> None:
     # backup also unavailable -> ModelsOutOfUsage, no retry
     res, err, calls, procs, sleeps, state, db = run_switch(
         "both", [{"type": "error", "error": {"type": "provider.quota", "message": "out"}}],
-        [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow", "retryAfterMs": 5000}}])
+        [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow", "retryAfterMs": 5000}}] * 3)
     models = [c[c.index("-m") + 1] for c in calls]
     check("both unavailable: ModelsOutOfUsage, one call each, never retried",
           isinstance(err, llm.ModelsOutOfUsage) and len(calls) == 2 and not sleeps
@@ -699,6 +707,33 @@ def section_real_thinking() -> int:
                       prob is None and fresh_db.exists() and {"session_v2", "credential"} <= tables
                       and rows == [("openkodo", 1)] and proc.returncode == 0,
                       f"prob={prob!r} tables={len(tables)} rows={rows} rc={proc.returncode}")
+                # 8 concurrent first runs on another fresh data dir: the file lock serialises
+                # store creation so nobody sees an unmigrated database.
+                import threading
+                xdg2 = TMP / "real_xdg_race"
+                xdg2.mkdir(parents=True, exist_ok=True)
+                probs: list[str | None] = []
+                with env(JOBO_OPENKODO_ENV_FILE=str(env_file), XDG_DATA_HOME=str(xdg2),
+                         JOBO_OPENCODE_BIN=binary):
+                    openkodo.reset_cache()
+
+                    def run_sync():
+                        probs.append(openkodo.sync_credential())
+
+                    threads = [threading.Thread(target=run_sync) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                race_db = xdg2 / "opencode" / "opencode.db"
+                nrows = 0
+                if race_db.exists():
+                    con = sqlite3.connect(race_db)
+                    nrows = con.execute("SELECT COUNT(*) FROM credential WHERE integration_id='openkodo'").fetchone()[0]
+                    con.close()
+                check("real opencode: 8 concurrent first runs create one store and one key row, no errors",
+                      len(probs) == 8 and all(p is None for p in probs) and nrows == 1,
+                      f"probs={[p for p in probs if p]} rows={nrows}")
             finally:
                 if saved_db is not None:
                     os.environ["JOBO_OPENCODE_DB_PATH"] = saved_db

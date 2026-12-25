@@ -585,6 +585,7 @@ class RunReport:
     limit_reason: str = ""  # the provider's words when the run ended on a usage limit
     limit_until: datetime | None = None  # ... and when the limit resets, if it said
     rate_limit_retries: int = 0
+    retry_streak: int = 0  # consecutive unavailable retry events with no progress between
     ended: str = ""  # finished | eof | deadline | step_budget
     result: dict | None = None
     state: dict = field(default_factory=dict)
@@ -637,7 +638,13 @@ def apply_event(report: RunReport, event: dict) -> None:
             report.error_message = message
             if etype == RATE_LIMIT_ERROR:
                 report.rate_limit_retries += 1
-            _note_limit(report, err, message or etype)
+            # OpenCode retries transient failures itself. One or two retry events are not an
+            # outage: wait for a short streak (or an `error` event) before stopping the run.
+            report.retry_streak += 1
+            if report.retry_streak >= RETRY_LIMIT_AFTER:
+                _note_limit(report, err, message or etype)
+    else:
+        report.retry_streak = 0
 
 
 def _note_limit(report: RunReport, error: dict, reason: str) -> None:
@@ -869,6 +876,9 @@ def _bitwarden_blocker(state: dict | None) -> tuple[str, str] | None:
 
     reason = clean(raw.get("reason"), 80) or bitwarden.NO_ANSWER
     return clean(raw.get("host"), 100) or "this site", reason
+
+
+RETRY_LIMIT_AFTER = 3  # consecutive OpenCode retry events before a transient error is an outage
 
 
 def _limit_description(report: RunReport) -> str:

@@ -352,6 +352,10 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     key_hint = (f"put OPENKODO_API_KEY=... in {openkodo.env_file_path()} "
                 "(JOBO_OPENKODO_ENV_FILE names another file)")
     runner = (cfg.get("JOBO_APPLY_RUNNER") or "").strip()
+    backend = (cfg.get("JOBO_LLM_BACKEND") or "").strip()
+    if backend and backend.lower() != "opencode":
+        add("triage backend", MISSING, f"JOBO_LLM_BACKEND={backend!r} is not supported",
+            "unset JOBO_LLM_BACKEND (or set it to opencode); every model step runs through OpenCode")
     oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
     if not oc:
         guess = probe.home() / ".opencode" / "bin" / "opencode"
