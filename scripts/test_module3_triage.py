@@ -1,24 +1,21 @@
 #!/usr/bin/env python
-"""Module 3 triage with direct Claude Code calls.
+"""Module 3 triage with OpenCode model calls.
 
-  * claude_client: the lean `claude -p` command and its JSON envelope parsing
   * build_fit_profile: fit calls see a one-line-per-project index
-  * runner: one fit call warms the cache before the rest run in parallel, the
+  * runner: one fit call runs first before the rest run in parallel, the
     dead-listing preflight runs before the cover letter, a picked job gets a
     cover letter and no resume is ever written (no model call, no LaTeX), and a
     failed cover letter is retried by the next run
 
 Runs against a temporary SQLite DB and a temporary artifacts dir. Never
-touches data/jobs.db and never makes a real model call (a fake `claude`
-binary and a fake llm function stand in). Run directly it also builds the
-cover letter PDFs with real pandoc.
+touches data/jobs.db and never makes a real model call (a fake llm function
+stands in). Run directly it also builds the cover letter PDFs with real pandoc.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import threading
@@ -35,7 +32,6 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from db.models import Base, JobModel  # noqa: E402
 from module3 import (  # noqa: E402
-    claude_client,
     context_loader,
     llm,
     prompts,
@@ -88,118 +84,6 @@ def test_fit_profile():
     dup = context_loader.get_project_bodies(full, ["RelayDelivery Service", "relay-service"])
     check("two names for one project send its body once", dup.count("## relay-service") == 1)
     check("no ## headings leak into the index", "\n## " not in compact[len(head):])
-
-
-# --------------------------------------------------------------------------
-# claude_client
-# --------------------------------------------------------------------------
-
-
-def _envelope(structured=None, *, result="", is_error=False, usage=None):
-    return json.dumps(
-        {
-            "type": "result",
-            "subtype": "error" if is_error else "success",
-            "is_error": is_error,
-            "result": result,
-            "structured_output": structured,
-            "usage": usage
-            or {
-                "input_tokens": 10,
-                "cache_read_input_tokens": 1000,
-                "cache_creation_input_tokens": 0,
-                "output_tokens": 50,
-            },
-        }
-    )
-
-
-def test_claude_parse():
-    print("\n[3] claude_client: command and envelope parsing")
-    cmd = claude_client.build_command(
-        system_prompt_file=Path("/tmp/x.md"),
-        schema=FitDecisionOutput.model_json_schema(),
-        model="sonnet",
-    )
-    joined = " ".join(cmd)
-    check("tools disabled", cmd[cmd.index("--tools") + 1] == "")
-    check("no settings/CLAUDE.md", cmd[cmd.index("--setting-sources") + 1] == "")
-    for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
-        check(f"{flag} set", flag in cmd)
-    check("--bare not used (needs an API key, not the subscription)", "--bare" not in cmd)
-    check("json output", "--output-format json" in joined)
-    schema_arg = json.loads(cmd[cmd.index("--json-schema") + 1])
-    check("schema passed", "fit_score" in schema_arg.get("properties", {}))
-    check("no --max-turns 1 (structured output needs 2 turns)", "--max-turns" not in cmd)
-
-    before = claude_client.usage_snapshot()
-    fit = claude_client.parse_response(
-        _envelope({"fit_score": 4, "reasoning": "ok", "highlighted_project_names": ["budget-bot"]}),
-        FitDecisionOutput,
-    )
-    check("structured_output parsed", fit.fit_score == 4 and fit.highlighted_project_names == ["budget-bot"])
-    after = claude_client.usage_snapshot()
-    check("usage recorded", after.calls == before.calls + 1
-          and after.cache_read_tokens == before.cache_read_tokens + 1000)
-
-    fit2 = claude_client.parse_response(
-        _envelope(None, result='```json\n{"fit_score": 2, "reasoning": "meh"}\n```'),
-        FitDecisionOutput,
-    )
-    check("falls back to JSON in result text", fit2.fit_score == 2)
-
-    try:
-        claude_client.parse_response(_envelope(None, result="rate limited", is_error=True), FitDecisionOutput)
-        check("is_error raises", False, "no error")
-    except RuntimeError:
-        check("is_error raises", True)
-
-    try:
-        claude_client.parse_response(_envelope({"fit_score": 9}), FitDecisionOutput)
-        check("out-of-range score rejected", False, "no error")
-    except Exception:
-        check("out-of-range score rejected", True)
-
-
-def test_claude_subprocess():
-    print("\n[4] claude_client: subprocess call, retry, stdin, system file, cwd")
-    # The isolated regression runner refuses every subprocess that is not a
-    # browser, so subprocess.run is faked here; the code around it is real.
-    calls = []
-
-    def fake_run(cmd, *, input, capture_output, text, timeout, cwd):
-        sysfile = cmd[cmd.index("--system-prompt-file") + 1]
-        calls.append({"args": cmd, "stdin": input, "cwd": cwd,
-                      "system": Path(sysfile).read_text(encoding="utf-8")})
-        if len(calls) == 1:
-            out = json.dumps({"is_error": True, "subtype": "error", "result": "overloaded"})
-        else:
-            out = json.dumps({"is_error": False, "subtype": "success", "result": "",
-                              "structured_output": {"fit_score": 3, "reasoning": "fine"},
-                              "usage": {"input_tokens": 5, "output_tokens": 7}})
-        return SimpleNamespace(returncode=0, stdout=out, stderr="")
-
-    saved = (claude_client.subprocess, claude_client._claude_bin, claude_client.time.sleep)
-    claude_client.subprocess = SimpleNamespace(run=fake_run, TimeoutExpired=subprocess.TimeoutExpired)
-    claude_client._claude_bin = lambda: "/usr/bin/claude"
-    claude_client.time.sleep = lambda _s: None
-    try:
-        out = claude_client.generate_structured(
-            system_instruction="SYSTEM TEXT",
-            user_text="USER TEXT",
-            response_model=FitDecisionOutput,
-            model="haiku",
-        )
-    finally:
-        claude_client.subprocess, claude_client._claude_bin, claude_client.time.sleep = saved
-    check("retried after an error envelope", len(calls) == 2, f"{len(calls)} calls")
-    check("result validated", out.fit_score == 3)
-    check("user text on stdin", calls[-1]["stdin"] == "USER TEXT")
-    check("system prompt via file", calls[-1]["system"] == "SYSTEM TEXT")
-    check("model passed through", calls[-1]["args"][calls[-1]["args"].index("--model") + 1] == "haiku")
-    check("runs outside the repo (no project CLAUDE.md)",
-          not str(calls[-1]["cwd"]).startswith(str(REPO)), str(calls[-1]["cwd"]))
-    check("scratch dir removed afterwards", not Path(calls[-1]["cwd"]).exists())
 
 
 # --------------------------------------------------------------------------
@@ -257,7 +141,7 @@ def test_runner(real_pdf: bool):
     lock = threading.Lock()
     fail_letter = {4}
 
-    def fake_llm(*, system_instruction, user_text, response_model, model=None):
+    def fake_llm(*, system_instruction, user_text, response_model, purpose="scoring"):
         start = time.monotonic()
         jid = int(user_text.split("Backend Engineer ", 1)[1].split()[0]) if "Backend Engineer " in user_text else -1
         fields = set(response_model.model_fields)
@@ -473,25 +357,35 @@ def test_queued_selection():
 
 
 def test_backend_switch():
-    print("\n[6] llm: claude is the only backend")
+    print("\n[6] llm: opencode is the only backend")
     old = os.environ.get("JOBO_LLM_BACKEND")
     try:
         os.environ.pop("JOBO_LLM_BACKEND", None)
-        check("claude is the default", llm.backend() == "claude")
+        check("opencode is the default", llm.backend() == "opencode")
         check("unset: no error, check_backend passes", llm.backend_error() is None and llm.check_backend() is None)
-        for fine in ("claude", "Claude", " CLAUDE ", ""):
+        for fine in ("opencode", "OpenCode", " OPENCODE ", ""):
             os.environ["JOBO_LLM_BACKEND"] = fine
-            check(f"JOBO_LLM_BACKEND={fine!r}: fine", llm.backend_error() is None and llm.backend() == "claude")
-        os.environ["JOBO_LLM_BACKEND"] = "Hermes"
-        msg = llm.backend_error()
-        check("JOBO_LLM_BACKEND=hermes: an error that names the removal and the last Hermes commit",
-              bool(msg) and "df19a5c" in msg and "Hermes" in msg, str(msg))
+            check(f"JOBO_LLM_BACKEND={fine!r}: fine", llm.backend_error() is None and llm.backend() == "opencode")
+        for bad in ("Hermes", "oldbackend"):
+            os.environ["JOBO_LLM_BACKEND"] = bad
+            msg = llm.backend_error()
+            check(f"JOBO_LLM_BACKEND={bad}: an error that names the removal and the fix",
+                  bool(msg) and "removed" in msg and bad in msg and "opencode" in msg, str(msg))
+            try:
+                llm.check_backend()
+                raised = ""
+            except RuntimeError as e:
+                raised = str(e)
+            check("check_backend raises it before any job is touched", raised == msg, raised)
+        os.environ.pop("JOBO_LLM_BACKEND", None)
+        os.environ["JOBO_SCORING_THINKING"] = "low"
         try:
             llm.check_backend()
             raised = ""
         except RuntimeError as e:
             raised = str(e)
-        check("check_backend raises it before any job is touched", raised == msg and "df19a5c" in raised, raised)
+        check("check_backend rejects an unknown thinking level", "thinking level" in raised and "low" in raised, raised)
+        os.environ.pop("JOBO_SCORING_THINKING", None)
     finally:
         if old is None:
             os.environ.pop("JOBO_LLM_BACKEND", None)
@@ -505,8 +399,6 @@ def main(real_pdf: bool = False) -> int:
     the file directly builds real cover letter PDFs (needs pandoc, pdflatex)."""
     print("module 3 triage regressions")
     test_fit_profile()
-    test_claude_parse()
-    test_claude_subprocess()
     test_runner(real_pdf)
     test_backend_switch()
     test_exclusions()

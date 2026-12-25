@@ -39,12 +39,25 @@ TMP = Path(tempfile.mkdtemp(prefix="jobo_oc_driver_"))
 os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 os.environ["JOBO_OPENCODE_STATE_DIR"] = str(TMP / "state")
 os.environ["JOBO_OPENCODE_EVENT_DIR"] = str(TMP / "events")
+os.environ["JOBO_OPENKODO_ENV_FILE"] = str(TMP / "hermes.env")
+(TMP / "hermes.env").write_text("OPENKODO_API_KEY=ok-driver-SENTINEL\n")
+os.environ["JOBO_OPENCODE_DB_PATH"] = str(TMP / "opencode.db")
+import sqlite3  # noqa: E402
+
+_con = sqlite3.connect(TMP / "opencode.db")
+_con.execute("CREATE TABLE credential (id text PRIMARY KEY, integration_id text, label text NOT NULL, "
+             "value text NOT NULL, connector_id text, method_id text, active integer, "
+             "time_created integer NOT NULL, time_updated integer NOT NULL)")
+_con.commit()
+_con.close()
 for _var in ("JOBO_APPLY_MODEL", "JOBO_APPLY_FALLBACK_MODEL", "JOBO_APPLY_RUNNER", "JOBO_APPLY_MAX_TURNS"):
     os.environ.pop(_var, None)
 
 import bw_test_support  # noqa: E402  (stub bw only; clears BW_SESSION; no real session file is read)
 from module4 import agent_driver, bitwarden, browser_session, needs_you, opencode_driver as od, prompts_tools, runner  # noqa: E402
-from policy import personal  # noqa: E402
+from policy import model_limits, openkodo, personal  # noqa: E402
+
+openkodo.reset_cache()
 
 bw_test_support.guard_environment()
 
@@ -57,7 +70,8 @@ def _never_launch_a_browser(*args, **kwargs):
 browser_session.ensure_browser_running = browser_session.ensure_healthy = _never_launch_a_browser
 
 FIXTURES = REPO / "scripts" / "fixtures" / "opencode_events"
-PRIMARY, FALLBACK = od.DEFAULT_MODEL, od.DEFAULT_FALLBACK_MODEL
+PRIMARY, FALLBACK = model_limits.primary_model(), model_limits.fallback_model("apply")
+PBASE, FBASE = model_limits.block_key(PRIMARY), model_limits.block_key(FALLBACK)
 # A sentinel stands in for a password the tool server fetched: it is in the scrub set (as
 # fill_password puts every fetched password there), so it must never appear anywhere we write.
 SENTINEL_PASSWORD = "Sntl-9fK2!pWq-driver-sentinel"
@@ -220,19 +234,27 @@ def test_config():
     blob = json.dumps(cfg)
     check("no account password anywhere in the config", not any(pw in blob for pw in PASSWORDS), blob[:200])
     check("the config names no secret-looking keys", not any(k in blob.lower() for k in ("secrets.json", "api_key", "apikey", "token")))
+    prov = cfg.get("providers", {}).get("openkodo", {})
+    check("the config has the v2 providers block with OpenKodo's model and high/max variants (no key)",
+          prov.get("settings", {}).get("baseURL") == "https://api.openkodo.ai/v1"
+          and [v.get("id") for v in prov.get("models", {}).get("deepseek-v4.1-flash-1214", {}).get("variants", [])] == ["high", "max"]
+          and "OPENKODO_API_KEY" not in blob)
 
     env = od.process_environment(cfg, Path("/tmp/emptycfg"))
-    with patch.dict(os.environ, {"OPENCODE_CONFIG": "/home/me/opencode.json", "OPENCODE_CONFIG_CONTENT": "{stale}"}):
+    with patch.dict(os.environ, {"OPENCODE_CONFIG": "/home/me/opencode.json", "OPENCODE_CONFIG_CONTENT": "{stale}",
+                                 "OPENKODO_API_KEY": "ok-key-must-be-stripped"}):
         env = od.process_environment(cfg, Path("/tmp/emptycfg"))
     check("OPENCODE_CONFIG_CONTENT is the per-job config", json.loads(env["OPENCODE_CONFIG_CONTENT"]) == cfg)
+    check("OPENKODO_API_KEY is stripped from the opencode process environment",
+          "OPENKODO_API_KEY" not in env and "ok-key-must-be-stripped" not in json.dumps(env))
     check("a user's OPENCODE_CONFIG is dropped", "OPENCODE_CONFIG" not in env)
-    check("isolation: empty config dir, Claude Code and project config disabled",
+    check("isolation: empty config dir, compatibility layer and project config disabled",
           env["OPENCODE_CONFIG_DIR"] == "/tmp/emptycfg" and env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
           and env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1")
-    cmd = od.build_command("/bin/opencode", "claude-agent/sonnet", "PROMPT")
+    cmd = od.build_command("/bin/opencode", PRIMARY, "PROMPT")
     check("the command is `run --standalone --auto --archived --format json -m <model> <prompt>`",
           cmd == ["/bin/opencode", "run", "--standalone", "--auto", "--archived", "--format", "json",
-                  "-m", "claude-agent/sonnet", "PROMPT"], str(cmd))
+                  "-m", PRIMARY, "PROMPT"], str(cmd))
 
     spawner = Spawner({"lines": fixture("normal"), "result": FINISH_OK, "state": STATE_OK,
                        "result_at": finish_index(fixture("normal"))})
@@ -453,20 +475,31 @@ def test_budgets():
 
 
 def test_rate_limit_and_errors():
-    print("\n[5] provider.rate-limit and other provider errors")
+    print("\n[5] provider.rate-limit, provider.auth and other provider errors")
     rl = fixture("ratelimit")
     check("the recorded rate-limit stream has retry events", sum('"retry"' in l for l in rl) >= 2)
-    spawner = Spawner({"lines": rl, "hang": True})
+    normal = fixture("normal")
+    ok_run = {"lines": normal, "result": FINISH_OK, "state": STATE_OK, "result_at": finish_index(normal)}
+    unblock()
+    spawner = Spawner({"lines": rl, "hang": True}, ok_run)
     with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
         out = run_job(spawner, job_id=88020)
-    check("rate-limit retries run to the deadline, then it is killed", spawner.procs[0].killed)
-    check("... outcome is an infrastructure failure, not charged and not a stage stop",
-          runner._is_infra_failure(out.detail) and not runner._is_usage_limit(out.detail)
-          and "provider.rate-limit" in out.detail, out.detail)
+    check("a rate-limit retry is unavailable: the run is killed at once and the job re-runs on the backup",
+          spawner.models == [PRIMARY, FALLBACK] and spawner.procs[0].killed, str(spawner.models))
+    check("... the backup's verdict is the job's and the primary is blocked",
+          out.status == "submitted" and out.model == FALLBACK and od.blocked_until(PRIMARY) is not None, out.detail)
+    unblock()
     err = [json.dumps({"type": "error", "error": {"type": "provider.auth", "message": "bad key"}})]
-    out = run_job(Spawner({"lines": err}), job_id=88021)
-    check("an auth error is infra: 'agent produced no verdict ... provider.auth'",
-          runner._is_infra_failure(out.detail) and "provider.auth" in out.detail, out.detail)
+    spawner = Spawner({"lines": err}, ok_run)
+    out = run_job(spawner, job_id=88021)
+    check("an auth error is unavailable too: switched to the backup, uncharged",
+          spawner.models == [PRIMARY, FALLBACK] and out.status == "submitted" and out.model == FALLBACK
+          and od.blocked_until(PRIMARY) is not None, out.detail)
+    unblock()
+    err = [json.dumps({"type": "error", "error": {"type": "provider.no-route", "message": "no route"}})]
+    out = run_job(Spawner({"lines": err}), job_id=88022)
+    check("a non-unavailable provider error is infra: 'agent produced no verdict ... provider.no-route'",
+          runner._is_infra_failure(out.detail) and "provider.no-route" in out.detail, out.detail)
     with patch.dict(os.environ, {"JOBO_OPENCODE_BIN": "/nonexistent/opencode"}):
         report = od.run_once(model=PRIMARY, prompt="x", cdp_url="http://127.0.0.1:1", job_id=1, resume_path="", cover_path=None,
                              guard_file="", source_url="", company="", work_dir=TMP / "w", step_limit=5,
@@ -488,9 +521,10 @@ def test_quota_and_fallback():
     check("the detail says which model ran and why", f"[model: {FALLBACK}; {PRIMARY} was out of usage" in out.detail, out.detail)
     check("a clean re-run is not parked", not out.may_have_been_sent)
     blocked = od.blocked_until()
-    check("claude_blocked_until was written, in the future", blocked is not None and blocked > datetime.now(timezone.utc))
+    check("model_blocked_until was written, in the future", blocked is not None and blocked > datetime.now(timezone.utc))
     data = json.loads((Path(os.environ["JOBO_OPENCODE_STATE_DIR"]) / od.BLOCKED_FILE).read_text())
-    entry = data["models"][PRIMARY]
+    entry = data["models"][PBASE]
+    check("... keyed by the base model id (no thinking variant)", list(data["models"]) == [PBASE], str(data))
     check("... keyed by model, with the reason", "quota" in entry["reason"].lower(), str(data))
     check("... and the fallback is not blocked", od.blocked_until(FALLBACK) is None)
 
@@ -571,8 +605,9 @@ def test_fallback_decision():
     od.block_model(FALLBACK, "test", seconds=3600)
     check("choose_model: both blocked -> the one that comes back first", od.choose_model() == PRIMARY)
     check("blocking a second model keeps the first", od.blocked_until(PRIMARY) is not None and od.blocked_until(FALLBACK) is not None)
-    with patch.dict(os.environ, {"JOBO_APPLY_MODEL": "claude-agent/opus"}):
-        check("JOBO_APPLY_MODEL picks the primary", od.primary_model() == "claude-agent/opus")
+    with patch.dict(os.environ, {"JOBO_APPLY_MODEL": "openkodo/other"}):
+        check("JOBO_APPLY_MODEL picks the primary and gets the default #high thinking",
+              od.primary_model() == "openkodo/other#high")
     unblock()
 
     # N2: a bad JOBO_MODEL_BLOCK_SEC never crashes the job that hit the quota error
@@ -631,6 +666,7 @@ def stub_opencode(bin_dir: Path) -> Path:
     script = bin_dir / "opencode"
     script.write_text(
         "#!/bin/sh\n"
+        '[ "$1" = "--standalone" ] && shift\n'
         'case "$1" in\n'
         '  auth) printf "%s" "$STUB_AUTH"; exit "${STUB_AUTH_RC:-0}" ;;\n'
         '  models) printf "%s" "$STUB_MODELS"; exit "${STUB_MODELS_RC:-0}" ;;\n'
@@ -665,7 +701,7 @@ def test_runner_switch():
     check("blank or whitespace: no error", setting("") is None and setting("   ") is None)
     check("opencode in any case: still accepted, so an existing .env keeps working",
           all(setting(v) is None for v in ("opencode", "OpenCode", " OPENCODE ")))
-    for bad in ("hermes", "Hermes", "claude"):
+    for bad in ("hermes", "Hermes", "other-runner"):
         msg = setting(bad)
         check(f"JOBO_APPLY_RUNNER={bad}: an error that names the last Hermes commit and the fix",
               bool(msg) and "df19a5c" in msg and bad in msg and "Unset JOBO_APPLY_RUNNER" in msg, str(msg))
@@ -779,6 +815,8 @@ def test_preflight():
     def fake_cli(binary, *args):
         """What the stub script would print, without starting a process: scripts/run_isolated_regressions.py
         refuses subprocesses it does not know. One check below runs the real script when that is allowed."""
+        if args[:1] == ("--standalone",):
+            args = args[1:]
         if args[:2] == ("auth", "list"):
             return int(os.environ.get("STUB_AUTH_RC", "0")), os.environ.get("STUB_AUTH", "")
         if args[:1] == ("models",):
@@ -787,8 +825,8 @@ def test_preflight():
 
     cli_patch = patch.object(od, "_cli", side_effect=fake_cli)
     cli_patch.start()
-    both_models = f"{PRIMARY}\n{FALLBACK}\nsomething/else\n"
-    good = {"JOBO_OPENCODE_BIN": str(stub), "STUB_AUTH": auth_json("claude-agent", "opencode"),
+    both_models = f"{PBASE}\n{FBASE}\nsomething/else\n"
+    good = {"JOBO_OPENCODE_BIN": str(stub), "STUB_AUTH": auth_json("openkodo", "opencode"),
             "STUB_MODELS": both_models, "STUB_AUTH_RC": "0", "STUB_MODELS_RC": "0"}
 
     def problem(**env):
@@ -820,20 +858,21 @@ def test_preflight():
     with patch.dict(os.environ, {**good, "STUB_AUTH": auth_json("opencode")}):
         got = od.auth_problem(str(stub))
         check("auth_problem: primary provider absent -> names the provider and the model, tells you to sign in",
-              bool(got) and "'claude-agent'" in got and PRIMARY in got and "opencode auth login" in got
+              bool(got) and "'openkodo'" in got and PRIMARY in got and "opencode auth login" in got
               and "signed in: opencode" in got, str(got))
-        check("... which stops the stage", problem(STUB_AUTH=auth_json("opencode")) == got)
+        check("... with a usable fallback the stage still starts on the backup",
+              problem(STUB_AUTH=auth_json("opencode")) is None)
     got = problem(STUB_AUTH="[]")
     check("auth_problem: nothing stored at all -> 'signed in: nothing'", bool(got) and "signed in: nothing" in got, str(got))
-    got = problem(STUB_AUTH=json.dumps([{"id": "claude-agent", "name": "Claude Agent", "connections": []}]))
-    check("auth_problem: a provider listed with no connection is not signed in", bool(got) and "'claude-agent'" in got, str(got))
+    got = problem(STUB_AUTH=json.dumps([{"id": "openkodo", "name": "OpenKodo", "connections": []}]))
+    check("auth_problem: a provider listed with no connection is not signed in", bool(got) and "'openkodo'" in got, str(got))
     got = problem(STUB_AUTH_RC="1", STUB_AUTH="boom")
     check("auth_problem: `opencode auth list` failing stops the stage with its exit code",
           bool(got) and "`opencode auth list` failed" in got and "exit 1" in got, str(got))
     cap = Capture()
     od.logger.addHandler(cap)
     try:
-        got = problem(STUB_AUTH="Claude Agent  stored\n(not json)")
+        got = problem(STUB_AUTH="OpenKodo  stored\n(not json)")
     finally:
         od.logger.removeHandler(cap)
     check("auth_problem: output that is not the JSON shape is a warning, never a stop",
@@ -841,27 +880,39 @@ def test_preflight():
     with patch.dict(os.environ, {**good, "JOBO_APPLY_MODEL": "opencode-go/deepseek-v4.1-flash"}):
         check("auth_problem: a model of opencode-go is served by the `opencode` login",
               od.auth_problem(str(stub)) is None)
-    with patch.dict(os.environ, {**good, "STUB_AUTH": auth_json("claude-agent")}):
+    with patch.dict(os.environ, {**good, "STUB_AUTH": auth_json("openkodo")}):
         check("... and is not signed in without it", "opencode-go" in (od.auth_problem(str(stub), FALLBACK) or ""))
 
     # model_problem: `opencode models`
     with patch.dict(os.environ, good):
         check("model_problem: primary listed -> None", od.model_problem(str(stub)) is None)
     got = problem(STUB_MODELS="opencode-go/other-model\nsomething/else\n")
-    check("model_problem: primary missing from `opencode models` -> stops, names the model and JOBO_APPLY_MODEL",
-          bool(got) and PRIMARY in got and "is not offered" in got and "JOBO_APPLY_MODEL" in got, str(got))
+    check("model_problem: primary missing from `opencode models` -> stops when the fallback is unusable too",
+          bool(got) and PBASE in got and "is not offered" in got and "JOBO_APPLY_MODEL" in got, str(got))
     check("model_problem: a JOBO_APPLY_MODEL that is listed passes",
           problem(JOBO_APPLY_MODEL="something/else", STUB_AUTH=auth_json("something", "opencode")) is None)
-    got = problem(JOBO_APPLY_MODEL="typo/model", STUB_AUTH=auth_json("typo", "opencode"))
-    check("model_problem: an unknown JOBO_APPLY_MODEL stops with the typo in the message", bool(got) and "typo/model" in got, str(got))
+    with patch.dict(os.environ, {**good, "JOBO_APPLY_MODEL": "typo/model"}):
+        got = od.model_problem(str(stub), "typo/model")
+    check("model_problem: an unknown model names the typo in the message", bool(got) and "typo/model" in got, str(got))
+    cap = Capture()
+    od.logger.addHandler(cap)
+    try:
+        got = problem(JOBO_APPLY_MODEL="typo/model", STUB_AUTH=auth_json("typo", "opencode"))
+    finally:
+        od.logger.removeHandler(cap)
+    check("preflight with an unusable primary but a usable fallback starts on the backup and warns",
+          got is None and any("Primary model" in line and "typo/model" in line for line in cap.lines), f"{got} {cap.lines}")
+    check("... and blocks the primary so the stage really starts on the backup",
+          model_limits.block_key(model_limits.choose_model()) == FBASE, model_limits.choose_model())
+    unblock()
     got = problem(STUB_MODELS_RC="3", STUB_MODELS="")
     check("model_problem: `opencode models` failing stops with its exit code",
           bool(got) and "`opencode models` failed" in got and "exit 3" in got, str(got))
     check("model_problem: an empty listing is not a reason to stop", problem(STUB_MODELS="") is None)
 
     # the fallback model is optional: a problem with it only warns
-    for label, env in (("not signed in", {"STUB_AUTH": auth_json("claude-agent")}),
-                       ("not listed", {"STUB_MODELS": f"{PRIMARY}\n"})):
+    for label, env in (("not signed in", {"STUB_AUTH": auth_json("openkodo")}),
+                       ("not listed", {"STUB_MODELS": f"{PBASE}\n"})):
         cap = Capture()
         od.logger.addHandler(cap)
         try:
@@ -869,10 +920,10 @@ def test_preflight():
         finally:
             od.logger.removeHandler(cap)
         check(f"fallback model {label}: preflight passes and only warns, naming the fallback",
-              got is None and any("Fallback model" in line and FALLBACK in line for line in cap.lines), f"{got} {cap.lines}")
+              got is None and any("Fallback model" in line and FBASE in line for line in cap.lines), f"{got} {cap.lines}")
 
     # through the runner: the stage must not start, and says why
-    for label, env, expect in (("no sign-in for the primary", {"STUB_AUTH": auth_json("opencode")}, "not signed in"),
+    for label, env, expect in (("no sign-in for the primary or fallback", {"STUB_AUTH": auth_json("none")}, "not signed in"),
                                ("unknown model", {"STUB_MODELS": "x/y\n"}, "not offered")):
         with patch.dict(os.environ, {"JOBO_APPLY_RUNNER": "", "JOBO_APPLY_MODEL": "", **good, **env}):
             res = runner.Module4Result()
@@ -887,11 +938,11 @@ def test_preflight():
     cli_patch.stop()
     if not os.environ.get("JOBO_HOST_HOME"):  # the real stub script, through the real _cli
         with patch.dict(os.environ, good):
-            code, out = od._cli(str(stub), "auth", "list", "--format", "json")
+            code, out = od._cli(str(stub), "--standalone", "auth", "list", "--format", "json")
             check("_cli runs the opencode binary and returns (exit code, stdout)",
-                  code == 0 and json.loads(out)[0]["id"] == "claude-agent", f"{code} {out[:80]}")
+                  code == 0 and json.loads(out)[0]["id"] == "openkodo", f"{code} {out[:80]}")
             check("_cli: a binary that cannot run is (-1, reason), never an exception",
-                  od._cli("/nonexistent/opencode", "models")[0] == -1)
+                  od._cli("/nonexistent/opencode", "--standalone", "models")[0] == -1)
 
 
 # --- [10] parking a job that may have been sent ----------------------------------------------
@@ -1051,9 +1102,9 @@ def test_sent_park():
             result = runner.run_module4(session)
         return result, asked
 
-    quota_detail = ("agent produced no verdict; model provider quota reached on claude-agent/sonnet after the agent "
-                    "had acted on the page (click_button x1), so the job was not re-run on the fallback model "
-                    "(it may already have been sent) [model: claude-agent/sonnet]")
+    quota_detail = (f"agent produced no verdict; model provider quota reached on {PRIMARY} after the agent "
+                    f"had acted on the page (click_button x1), so the job was not re-run on the fallback model "
+                    f"(it may already have been sent) [model: {PRIMARY}]")
     both_out = ("agent produced no verdict; the model provider says the account is out of quota (hit your usage "
                 "limit) on opencode-go/deepseek-v4.1-flash: usage limit reached [model: opencode-go/deepseek-v4.1-flash]")
 
@@ -1238,20 +1289,22 @@ def test_doctor():
             return {c.name: c for c in doctor.run_checks(root, offline=offline, probe=probe)}
 
     got = names()
-    check("no binary: 'opencode (apply agent)' is MISSING with an install hint",
-          got["opencode (apply agent)"].status == doctor.MISSING and "opencode" in got["opencode (apply agent)"].hint)
+    check("no binary: 'opencode CLI' is MISSING with an install hint",
+          got["opencode CLI"].status == doctor.MISSING and "opencode" in got["opencode CLI"].hint)
     check("no binary: there is no sign-in row to report on", "opencode sign-in" not in got)
     got = names(JOBO_OPENCODE_BIN=sys.executable)
-    check("JOBO_OPENCODE_BIN: OK", got["opencode (apply agent)"].status == doctor.OK)
-    check("offline: the sign-in row is NEEDS_LOGIN (not checked) and the probe was not asked",
-          got["opencode sign-in"].status == doctor.NEEDS_LOGIN and not seen_binaries)
+    check("JOBO_OPENCODE_BIN: OK", got["opencode CLI"].status == doctor.OK)
+    check("offline: key + sign-in rows are NEEDS_LOGIN (not checked) and the probe was not asked",
+          got["opencode sign-in"].status == doctor.NEEDS_LOGIN
+          and got["OpenKodo key"].status == doctor.NEEDS_LOGIN and not seen_binaries)
     got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
-    check("online, signed in: the sign-in row is OK and the probe got this binary",
-          got["opencode sign-in"].status == doctor.OK and seen_binaries == [sys.executable])
-    problem_holder["text"] = "opencode is not signed in for provider 'claude-agent'"
+    check("online, signed in: key + sign-in rows are OK and the probe got this binary",
+          got["opencode sign-in"].status == doctor.OK and got["OpenKodo key"].status == doctor.OK
+          and seen_binaries == [sys.executable])
+    problem_holder["text"] = "opencode is not signed in for provider 'openkodo'"
     got = names(offline=False, JOBO_OPENCODE_BIN=sys.executable)
     check("online, not signed in: the sign-in row is MISSING and carries the reason",
-          got["opencode sign-in"].status == doctor.MISSING and "claude-agent" in got["opencode sign-in"].detail)
+          got["opencode sign-in"].status == doctor.MISSING and "openkodo" in got["opencode sign-in"].detail)
     check("a usable fallback model: no fallback row", "opencode fallback model" not in got)
     problem_holder["text"] = None
     problem_holder["fallback"] = "model 'opencode-go/x' is not offered by this opencode (see `opencode models`)"
@@ -1266,23 +1319,25 @@ def test_doctor():
     check("offline: the fallback is not probed", not fallback_seen and "opencode fallback model" not in names(JOBO_OPENCODE_BIN=sys.executable))
     problem_holder["fallback"] = None
     # the real probe function: what `opencode models` / `auth list` say about the fallback model
-    out = {"auth": json.dumps([{"id": "claude-agent", "connections": [{"type": "credential"}]}]),
-           "models": f"{PRIMARY}\n{FALLBACK}\n"}
+    out = {"auth": json.dumps([{"id": "openkodo", "connections": [{"type": "credential"}]}]),
+           "models": f"{PBASE}\n{FBASE}\n"}
 
     def cli(binary, *args):
+        if args[:1] == ("--standalone",):
+            args = args[1:]
         return 0, out["auth"] if args[0] == "auth" else out["models"]
 
     with patch.object(od, "_cli", side_effect=cli), patch.dict(os.environ, {"JOBO_APPLY_MODEL": "", "JOBO_APPLY_FALLBACK_MODEL": ""}):
         got = doctor.read_opencode_fallback_problem("/x/opencode")
         check("real probe: the fallback provider has no sign-in -> the reason names it",
               got is not None and "opencode-go" in got, str(got))
-        out["auth"] = json.dumps([{"id": "claude-agent", "connections": [{"type": "credential"}]},
-                                  {"id": "opencode-go", "connections": [{"type": "credential"}]}])
+        out["auth"] = json.dumps([{"id": "openkodo", "connections": [{"type": "credential"}]},
+                                  {"id": "opencode", "connections": [{"type": "credential"}]}])
         check("real probe: signed in and listed -> no problem", doctor.read_opencode_fallback_problem("/x/opencode") is None)
-        out["models"] = f"{PRIMARY}\n"
+        out["models"] = f"{PBASE}\n"
         got = doctor.read_opencode_fallback_problem("/x/opencode")
         check("real probe: not listed by `opencode models` -> the reason names the model and the FALLBACK setting",
-              got is not None and FALLBACK in got and "JOBO_APPLY_FALLBACK_MODEL" in got and "fix JOBO_APPLY_MODEL" not in got, str(got))
+              got is not None and FBASE in got and "JOBO_APPLY_FALLBACK_MODEL" in got and "fix JOBO_APPLY_MODEL" not in got, str(got))
         check("the primary model's own problem still names JOBO_APPLY_MODEL",
               "fix JOBO_APPLY_MODEL" in (od.model_problem("/x/opencode", "nope/none") or ""))
         with patch.dict(os.environ, {"JOBO_APPLY_FALLBACK_MODEL": PRIMARY}):
@@ -1290,11 +1345,11 @@ def test_doctor():
     guess = home / ".opencode" / "bin"
     guess.mkdir(parents=True)
     (guess / "opencode").write_text("#!/bin/sh\n")
-    check("~/.opencode/bin/opencode is found: OK", names()["opencode (apply agent)"].status == doctor.OK)
+    check("~/.opencode/bin/opencode is found: OK", names()["opencode CLI"].status == doctor.OK)
     got = names(JOBO_APPLY_RUNNER="opencode")
-    check("JOBO_APPLY_RUNNER=opencode is still fine", got["opencode (apply agent)"].status == doctor.OK)
+    check("JOBO_APPLY_RUNNER=opencode is still fine", got["opencode CLI"].status == doctor.OK)
     got = names(JOBO_APPLY_RUNNER="hermes")
-    row = got["opencode (apply agent)"]
+    row = got["opencode CLI"]
     check("JOBO_APPLY_RUNNER=hermes: MISSING, and the fix names the last Hermes commit",
           row.status == doctor.MISSING and "hermes" in row.detail and "df19a5c" in row.hint, f"{row.detail} / {row.hint}")
     check("no row is about Hermes any more", not any("hermes" in n.lower() for n in names()))
@@ -1365,7 +1420,7 @@ def test_surrogates_and_reports():
 
     # 8: run-report files it as needing a person
     for detail in ("agent produced no verdict; quota reached after the agent had acted (click_button x1); upload timeout",
-                   "agent produced no verdict; model provider quota reached on claude-agent/sonnet after the agent had acted"):
+                   f"agent produced no verdict; model provider quota reached on {PRIMARY} after the agent had acted"):
         status = sent_park.status_for(detail)
         sig = run_report.signature_for(status, "Acme")
         check(f"run-report: {status[:50]}... -> signature parked:may_have_been_sent, bucket needs_g",
@@ -1402,6 +1457,7 @@ SECRET_ENV = {
     "JOBO_LINKEDIN_PASSWORD": "linkedin-sentinel-3", "JOBO_REVIEW_WEBHOOK_SECRET": "webhook-sentinel-4",
     "JOBO_FUTURE_API_TOKEN": "future-token-sentinel-5", "JOBO_SOMETHING_PASSWORD": "pw-sentinel-6",
     "JOBO_BW_SESSION_FILE": "/somewhere/bw_session",
+    "OPENKODO_API_KEY": "openkodo-key-sentinel-7",
 }
 KEEP_ENV = {  # what opencode needs, or non-secret settings
     "ANTHROPIC_API_KEY": "provider-key-keep", "OPENAI_API_KEY": "provider-key-keep2", "OPENCODE_API_KEY": "oc-keep",
@@ -1426,9 +1482,10 @@ class SessionSpawner(Spawner):
 
 def test_vault_isolation():
     print("\n[15] the model's process gets no vault access; the tool server gets the session as a 0600 file")
-    check("STRIPPED_ENV names the vault variables and the known secret variables",
+    check("STRIPPED_ENV names the vault variables, the OpenKodo key and the known secret variables",
           od.STRIPPED_ENV >= {"BW_SESSION", "BW_PASSWORD", "BW_CLIENTID", "BW_CLIENTSECRET", "JOBO_BW_SESSION_FILE",
-                              "JOBO_ACCOUNT_PASSWORD", "JOBO_LINKEDIN_PASSWORD", "JOBO_REVIEW_WEBHOOK_SECRET"}, str(od.STRIPPED_ENV))
+                              "JOBO_ACCOUNT_PASSWORD", "JOBO_LINKEDIN_PASSWORD", "JOBO_REVIEW_WEBHOOK_SECRET",
+                              "OPENKODO_API_KEY"}, str(od.STRIPPED_ENV))
     check("it strips no model-provider credential", not any(n.startswith(("ANTHROPIC_", "OPENAI_", "OPENCODE_"))
                                                             for n in od.STRIPPED_ENV))
     cfg = od.build_config(tool_env={"JOBO_TOOL_STATE": "/tmp/st.json"})
@@ -1784,25 +1841,36 @@ def test_fake_provider_events():
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"data": [{"id": "quota"}, {"id": "ratelimit"}]}).encode())
+            self.wfile.write(json.dumps({"data": [{"id": m} for m in
+                                                   ("quota", "go", "free", "ratelimit", "auth", "forbidden",
+                                                    "payment", "server")]}).encode())
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
-            if body.get("model") == "quota":
+            model = body.get("model")
+            if model == "quota":
                 code, err = 429, {"error": {"message": "You exceeded your current quota: usage limit reached",
                                             "type": "insufficient_quota", "code": "insufficient_quota"}}
-            elif body.get("model") == "go":
+            elif model == "go":
                 code, err = 429, {"type": "error", "status": 429, "code": "GoUsageLimitError",
                                   "message": "OpenCode Go usage limit reached (5-hour, resets in 39m).",
                                   "error": {"type": "GoUsageLimitError", "message": "usage limit reached"},
                                   "metadata": {"limitName": "5 hour"}}
-            elif body.get("model") == "free":
+            elif model == "free":
                 code, err = 429, {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage exceeded"}}
+            elif model == "auth":
+                code, err = 401, {"error": {"message": "invalid api key", "type": "authentication_error"}}
+            elif model == "forbidden":
+                code, err = 403, {"error": {"message": "forbidden", "type": "permission_error"}}
+            elif model == "payment":
+                code, err = 402, {"error": {"message": "payment required", "type": "insufficient_quota"}}
+            elif model == "server":
+                code, err = 500, {"error": {"message": "server error", "type": "server_error"}}
             else:
                 code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
             self.send_response(code)
             self.send_header("content-type", "application/json")
-            self.send_header("retry-after", {"go": "2289", "free": "41"}.get(body.get("model"), "2"))
+            self.send_header("retry-after", {"go": "2289", "free": "41"}.get(model, "2"))
             self.end_headers()
             self.wfile.write(json.dumps(err).encode())
 
@@ -1811,36 +1879,45 @@ def test_fake_provider_events():
     cfg_dir, cwd = TMP / "fake_cfg", TMP / "fake_cwd"
     cfg_dir.mkdir()
     cwd.mkdir()
+    fake_models = {m: {"name": m, "tool_call": True,
+                       "capabilities": {"tools": True, "input": ["text"], "output": ["text"],
+                                        "reasoning": {"supported": True, "effort": ["high", "max"]}},
+                       "variants": [{"id": "high", "settings": {"reasoningEffort": "high"}},
+                                    {"id": "max", "settings": {"reasoningEffort": "max"}}]}
+                   for m in ("quota", "go", "free", "ratelimit", "auth", "forbidden", "payment", "server")}
     cfg = {"$schema": "https://opencode.ai/config.json",
-           "provider": {"fake": {"npm": "@ai-sdk/openai-compatible", "name": "Fake",
-                                 "options": {"baseURL": f"http://127.0.0.1:{srv.server_port}/v1", "apiKey": "x"},
-                                 "models": {m: {"name": m} for m in ("quota", "go", "free", "ratelimit")}}},
+           "providers": {"fake": {
+               "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
+               "settings": {"baseURL": f"http://127.0.0.1:{srv.server_port}/v1", "apiKey": "x"},
+               "models": fake_models}},
            "permission": {"*": "deny"}}
     env = od.process_environment(cfg, cfg_dir)
     try:
-        for model, want, wait, reset_in in (("fake/quota", "provider.quota", 40, 2),
-                                             ("fake/go", "provider.go-limit", 40, 2289),
-                                             ("fake/free", "provider.free-limit", 40, 41),
-                                             ("fake/ratelimit", None, 10, 0)):
+        cases = (("fake/quota", "provider.quota", 40, 2),
+                 ("fake/go", "provider.go-limit", 40, 2289),
+                 ("fake/free", "provider.free-limit", 40, 41),
+                 ("fake/auth", "provider.auth", 40, None),
+                 ("fake/forbidden", "provider.auth", 40, None),
+                 ("fake/payment", "provider.quota", 40, None),
+                 ("fake/server", "provider.internal", 20, 2),
+                 ("fake/ratelimit", "provider.rate-limit", 20, 2))
+        for model, want, wait, reset_in in cases:
             report = od.RunReport(model=model)
             try:
                 p = subprocess.run(od.build_command(binary, model, "hi"), cwd=cwd, env=env, capture_output=True,
                                    text=True, timeout=wait)
                 out = p.stdout
-            except subprocess.TimeoutExpired as e:  # rate limits retry forever: the driver's deadline ends them
+            except subprocess.TimeoutExpired as e:  # retry events loop forever: the driver's deadline ends them
                 out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
             for line in out.splitlines():
                 if line.strip().startswith("{"):
                     od.apply_event(report, json.loads(line))
-            if want:
-                check(f"real opencode: the stub's answer arrives as {want}, a usage limit",
-                      report.limit_hit and report.error_type == want, f"{report.error_type!r}")
+            check(f"real opencode: {model} arrives as {want}, unavailable (a limit for the driver)",
+                  report.limit_hit and report.error_type == want, f"{report.error_type!r}")
+            if reset_in is not None:
                 left = (report.limit_until - datetime.now(timezone.utc)).total_seconds() if report.limit_until else -999
                 check(f"... and its reset time ({reset_in}s from the retry-after header) is read",
                       reset_in - 60 < left <= reset_in + 1, f"{report.limit_until} {left:.0f}")
-            else:
-                check("real opencode: a rate limit arrives as provider.rate-limit retries",
-                      report.rate_limit_retries >= 1 and not report.limit_hit, f"{report.rate_limit_retries}")
     finally:
         srv.shutdown()
 

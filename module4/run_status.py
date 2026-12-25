@@ -6,8 +6,8 @@ is sent anywhere any more. You ask, you get the answer.
 Strictly read-only and local:
   * the jobs database is opened read-only (SQLite `mode=ro`), is never created when
     missing, and no migration runs. `jobo run-report` upserts failure-ledger rows; this
-    module only uses its pure helpers (find_verdict, jobs_from_log, claude_auth_cause,
-    signature_for, suggested_bucket);
+    module only uses its pure helpers (find_verdict, jobs_from_log, signature_for,
+    suggested_bucket);
   * the only other inputs are data/logs/run_<STAMP>.log, data/logs/pipeline_verdicts.jsonl
     and, to learn the schedule, `crontab -l` (read-only, 5 second limit, replaceable in tests);
   * no network, no Gmail, no chat message, no webhook.
@@ -15,8 +15,8 @@ Strictly read-only and local:
 What it reuses instead of re-deriving: the verdict line scripts/daily_pipeline.sh writes
 per run (per-stage verdicts), the counter lines each stage prints into the log (collected,
 enriched, prefilter drops and reasons, triage and apply counts), the funnel's run window
-and should_apply count (module4/funnel.py compute_funnel), run-report's Claude-auth detection,
-the one "needs you" list (module4/needs_you.py list_needs: the same jobs `jobo needs` shows), the
+and should_apply count (module4/funnel.py compute_funnel), run-report's failure
+signatures, the one "needs you" list (module4/needs_you.py list_needs: the same jobs `jobo needs` shows), the
 cool-down and email-draft parks the apply stage writes into module4_last_status (counted as
 "waiting", never as needs-you), and the reply tables of module5.
 
@@ -44,7 +44,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from db.models import JobModel, JobReplyModel
-from module3.claude_auth import FIX_HINT
 from module4 import application_caps, email_apply, model_usage, needs_you
 from module4 import run_report as rr
 from module4.funnel import compute_funnel, run_window_from_log
@@ -88,7 +87,6 @@ OVERALL_WORDS = {
     "STOPPED_MODELS_OUT": "finished early: both models were out of usage, so some jobs are left queued",
     "SKIPPED_OVERLAP": "skipped: the previous run was still going",
     "FAILED_GMAIL_AUTH": "stopped: Gmail sign-in expired",
-    "FAILED_CLAUDE_AUTH": "stopped: Claude sign-in expired",
 }
 # One word for the compact --last line.
 SHORT_OVERALL = {
@@ -97,7 +95,6 @@ SHORT_OVERALL = {
     "SKIPPED_OVERLAP": "skipped",
     "STOPPED_MODELS_OUT": "models out",
     "FAILED_GMAIL_AUTH": "sign-in failed",
-    "FAILED_CLAUDE_AUTH": "sign-in failed",
 }
 # Prefilter drop reasons (policy/job_filters.py) in plain words; others: underscores -> spaces.
 REASON_WORDS = {
@@ -120,7 +117,6 @@ STAGE_NAMES = {
     "triage": "triage",
     "apply": "apply",
     "directsdk_patch": "apply-agent patch check",  # stage removed; kept so older run logs still read
-    "claude_auth": "Claude sign-in check",
 }
 QUIET_VERDICTS = {"OK", "DISABLED"}
 
@@ -140,8 +136,6 @@ NEEDS_G_WORDS = {
     "field:no_true_option": "a required answer is missing from the site's own list",
     "captcha:wall_parked": "a captcha wall that cannot be passed automatically",
 }
-# Where run-report says a Claude sign-in error was seen, in words.
-AUTH_WHERE = {"gate": "the sign-in check before the run", "pipeline": "the run"}
 NEEDS_G_FALLBACK = "only a person can clear this (the run log has the details)"
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -789,7 +783,7 @@ def build_status(
         name = STAGE_NAMES.get(str(stg.get("stage")), str(stg.get("stage")))
         if v in QUIET_VERDICTS:
             continue
-        if v in ("FAILED_CLAUDE_AUTH", "FAILED_GMAIL_AUTH") or (stg.get("stage") == "claude_auth" and v == "FAILED"):
+        if v == "FAILED_GMAIL_AUTH":
             continue  # reported once below with the fix
         if v == "MODELS_OUT":
             if str(stg.get("stage")) not in models_out:
@@ -812,11 +806,6 @@ def build_status(
         st.problems.append(OVERALL_WORDS[overall])
     if overall == "FAILED_GMAIL_AUTH" or facts.gmail_auth:
         st.problems.append("Gmail sign-in expired: run `uv run python auth_manual.py`")
-    cause = rr.claude_auth_cause(verdict, run.path)
-    if cause is not None:
-        where = ", ".join(STAGE_NAMES.get(x, AUTH_WHERE.get(x, x)) for x in cause.stages) or "the run"
-        lines = f"; {_plural(cause.count, 'error line')} in the log" if cause.count else ""
-        st.problems.append(f"Claude sign-in failed (found in: {where}{lines}): {FIX_HINT}")
     if state == "stuck":
         st.problems.append(
             f"run looks stuck: the log is not finished and has had no new lines for {_fmt_age(age_min)} "

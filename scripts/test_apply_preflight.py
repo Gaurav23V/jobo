@@ -48,8 +48,23 @@ from module4 import agent_driver, apply_queue, bitwarden, browser_session, openc
 bw_test_support.guard_environment()
 
 TMP = Path(tempfile.mkdtemp(prefix="jobo-apply-preflight-"))
+os.environ["JOBO_OPENKODO_ENV_FILE"] = str(TMP / "hermes.env")
+(TMP / "hermes.env").write_text("OPENKODO_API_KEY=ok-preflight-SENTINEL\n")
+os.environ["JOBO_OPENCODE_DB_PATH"] = str(TMP / "opencode.db")
+import sqlite3  # noqa: E402
+
+_con = sqlite3.connect(TMP / "opencode.db")
+_con.execute("CREATE TABLE credential (id text PRIMARY KEY, integration_id text, label text NOT NULL, "
+             "value text NOT NULL, connector_id text, method_id text, active integer, "
+             "time_created integer NOT NULL, time_updated integer NOT NULL)")
+_con.commit()
+_con.close()
+from policy import model_limits, openkodo  # noqa: E402
+
+openkodo.reset_cache()
 results: list[tuple[str, bool]] = []
 PRIMARY = od.DEFAULT_MODEL
+PBASE, FBASE = model_limits.block_key(od.DEFAULT_MODEL), model_limits.block_key(od.DEFAULT_FALLBACK_MODEL)
 
 
 def check(label: str, ok: bool, note: str = "") -> None:
@@ -98,11 +113,13 @@ def stub_binary() -> str:
 
 def healthy_cli(binary, *args):
     """What a signed-in opencode answers, without starting a process."""
+    if args[:1] == ("--standalone",):
+        args = args[1:]
     if args[:2] == ("auth", "list"):
-        return 0, '[{"id": "claude-agent", "name": "Claude Agent", "connections": [{"type": "credential"}]},' \
+        return 0, '[{"id": "openkodo", "name": "OpenKodo", "connections": [{"type": "credential"}]},' \
                   ' {"id": "opencode", "name": "OpenCode", "connections": [{"type": "oauth"}]}]'
     if args[:1] == ("models",):
-        return 0, f"{PRIMARY}\n{od.DEFAULT_FALLBACK_MODEL}\n"
+        return 0, f"{PBASE}\n{FBASE}\n"
     return 2, ""
 
 
@@ -332,9 +349,44 @@ def t6_dry_run_skips() -> None:
           not result.apply_unusable and any("browser startup failed" in d for d in result.details), str(result.details))
 
 
+def t8_missing_key_uses_fallback() -> None:
+    print("[8] missing OpenKodo key: preflight reports it and allows the usable fallback")
+    import logging
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+    openkodo.reset_cache()
+    cap = Capture()
+    od.logger.addHandler(cap)
+    try:
+        with env(JOBO_OPENCODE_BIN=stub_binary(), JOBO_OPENKODO_ENV_FILE=str(TMP / "missing.env")), \
+                patch.object(od, "_cli", side_effect=healthy_cli):
+            got = od.preflight_problem()
+    finally:
+        od.logger.removeHandler(cap)
+    check("missing key + usable fallback: no stop, warning names the key problem and the fallback",
+          got is None and any("OPENKODO_API_KEY" in x and "fallback" in x for x in cap.lines),
+          f"{got} {cap.lines}")
+    with env(JOBO_OPENCODE_BIN=stub_binary(), JOBO_OPENKODO_ENV_FILE=str(TMP / "missing.env")), \
+            patch.object(od, "_cli", side_effect=lambda b, *a: (0, "[]") if a[:3] == ("--standalone", "auth", "list") else (0, "")), \
+            patch.object(bitwarden, "check_vault", return_value=VAULT_OK):
+        r = runner.Module4Result()
+        ok = runner.apply_preflight(r)
+    check("missing key + unusable fallback: the stage does not start, reason names the key",
+          ok is False and "OPENKODO_API_KEY" in r.apply_unusable and "no job was charged" in r.apply_unusable,
+          r.apply_unusable)
+    openkodo.reset_cache()
+
+
 def main() -> int:
     for t in (t1_runner_refuses, t2_worker_stops_the_run, t3_parallel_refuses, t4_cli_refuses,
-              t5_healthy_passes, t6_dry_run_skips, t7_bitwarden_warns_only):
+              t5_healthy_passes, t6_dry_run_skips, t7_bitwarden_warns_only, t8_missing_key_uses_fallback):
         t()
     failed = [label for label, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")

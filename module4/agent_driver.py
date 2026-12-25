@@ -22,7 +22,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from module4 import captcha_walls, email_apply, submission_audit
+from module4 import captcha_walls, constants, email_apply, submission_audit
 from policy import made_up_values, personal
 
 logger = logging.getLogger(__name__)
@@ -47,41 +47,7 @@ AGENT_TIMEOUT_ESCALATED_SEC = 1800  # 30 min, for a budget-starved retry
 AGENT_STEPS_FIRST = 80
 AGENT_STEPS_RETRY = 50
 AGENT_STEPS_ESCALATED = 100
-VALID_STATUSES = {
-    "submitted",
-    "closed",
-    "captcha_failed",
-    "stuck",
-    "already_applied",
-    # The agent discovered mid-application that the apply flow routes through a
-    # blocklisted destination (e.g. an "Apply on company website" button that
-    # lands on internshala.com). This is a REFUSAL, not a failure: the job is
-    # dropped permanently and no attempt is charged.
-    "blocked_employer",
-    # The flow landed on a temporarily paused ATS (policy/paused_sites.py).
-    # Not a failure either: no attempt is charged and the job comes back once
-    # the site is un-paused.
-    "paused_site",
-    # A captcha the agent never passes: hCaptcha on the email/sign-in step of
-    # an Oracle Cloud or iCIMS site or anywhere on a Paycom / Lever site, or
-    # Cutshort's Cloudflare Turnstile (module4/captcha_walls.py). Only the captcha guard's notice asks for it; the
-    # job is parked, no attempt charged.
-    "captcha_wall",
-    # LinkedIn shows the shared apply browser as signed out. A PIPELINE
-    # problem: the runner stops the stage and charges no attempt
-    # (module4/linkedin_session.py). The agent never signs in itself.
-    "linkedin_signed_out",
-    # The posting has no web form, only "email your CV to ..." (a mailto
-    # link). The driver writes and sends that email (module4/email_apply.py);
-    # the agent only reports the link on an EMAIL_APPLY: line.
-    "email_apply",
-    # The live page or form says the role needs living in, being based in or work
-    # authorisation in another country/region (US-only remote, no visa sponsorship,
-    # clearance, a required "authorized to work in the US?" answer). A refusal, not a
-    # failure: the job is dropped permanently, no attempt is charged and it is never
-    # retried or claimed with a work authorisation/location the candidate does not have.
-    "not_eligible",
-}
+VALID_STATUSES = constants.FINISH_STATUSES  # defined there: the tool server needs it light
 STATUS_EMAIL_APPLY = email_apply.STATUS
 EMAIL_APPLY_RE = re.compile(r"^EMAIL_APPLY:\s*(\S.*?)\s*$", re.MULTILINE)
 

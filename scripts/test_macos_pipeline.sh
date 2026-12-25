@@ -32,7 +32,6 @@ cat > "$TMP/bin/uv" <<'EOF'
 #!/bin/bash
 # `uv run jobo <command> ...`: record the stage and what the shell gave it.
 shift 2
-[ "$1" = "auth-check" ] && { echo '{"decision":"OK"}'; exit 0; }
 echo "$1" >> "$OUT/stages"
 echo "$PATH" > "$OUT/path"
 echo "${DISPLAY:-unset} ${XAUTHORITY:-unset}" > "$OUT/display"

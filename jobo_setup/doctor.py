@@ -67,9 +67,11 @@ class Probe:
     which: Callable[[str], str | None] = shutil.which
     crontab: Callable[[], str | None] = None  # type: ignore[assignment]
     home: Callable[[], Path] = Path.home
-    # opencode binary -> why it cannot run the apply model (not signed in, model not
-    # offered), or None when it can.
+    # opencode binary -> why it cannot run the model steps of triage and apply (key/store,
+    # not signed in, model not offered), or None when it can.
     opencode_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
+    # () -> why the OpenKodo key is not usable (missing file/key, unreadable store), or None.
+    openkodo_problem: Callable[[], str | None] = None  # type: ignore[assignment]
     # opencode binary -> why the fallback model cannot be used (a warning: the fallback is optional).
     opencode_fallback_problem: Callable[[str], str | None] = None  # type: ignore[assignment]
     # () -> module4.bitwarden.VaultCheck: is Bitwarden usable (bw installed, unlocked, standard item present).
@@ -89,8 +91,10 @@ class Probe:
         real_probe = self.opencode_problem is None
         if real_probe:
             self.opencode_problem = read_opencode_problem
+        if self.openkodo_problem is None:
+            # A probe with its own opencode answer never runs the real CLI/key store check either.
+            self.openkodo_problem = read_openkodo_problem if real_probe else (lambda: None)
         if self.opencode_fallback_problem is None:
-            # A probe with its own opencode answer never runs the real CLI for the fallback either.
             self.opencode_fallback_problem = read_opencode_fallback_problem if real_probe else (lambda binary: None)
         if self.vault_check is None:
             # Like the opencode probe: a probe with its own answers never runs the real `bw`.
@@ -146,20 +150,50 @@ def bitwarden_hint(state: str) -> str:
     return BITWARDEN_FIXES.get(state, "see README 'Job-site passwords (Bitwarden)'")
 
 
-def read_opencode_problem(binary: str) -> str | None:
-    from module4 import opencode_driver
+def read_openkodo_problem() -> str | None:
+    """Sync the OpenKodo key into OpenCode's own sign-in store: why it failed, or None."""
+    from policy import openkodo
 
-    return opencode_driver.auth_problem(binary) or opencode_driver.model_problem(binary)
+    return openkodo.sync_credential()
+
+
+def read_opencode_problem(binary: str) -> str | None:
+    """Why the binary cannot run every triage/apply model step (the first problem), or None:
+    each step's model has to be listed by `opencode models` and its provider signed in
+    (OpenKodo's key in OpenCode's store; OpenCode Go's login for the backup)."""
+    from module4 import opencode_driver
+    from policy import model_limits
+
+    seen = set()
+    for step in model_limits.STEP_ENV:
+        try:
+            model = model_limits.step_model(step)
+        except ValueError as e:
+            return str(e)
+        base = model_limits.block_key(model)
+        if base in seen:
+            continue
+        seen.add(base)
+        problem = opencode_driver.auth_problem(binary, model) or opencode_driver.model_problem(binary, model)
+        if problem:
+            return problem
+    return None
 
 
 def read_opencode_fallback_problem(binary: str) -> str | None:
     """Why the fallback model cannot be used, None when it can or when it is the primary itself."""
     from module4 import opencode_driver
+    from policy import model_limits
 
-    fallback = opencode_driver.fallback_model()
-    if fallback == opencode_driver.primary_model():
+    try:
+        primary = opencode_driver.primary_model()
+        fallback = opencode_driver.fallback_model()
+    except ValueError as e:
+        return str(e)
+    if model_limits.block_key(fallback) == model_limits.block_key(primary):
         return None
-    return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
+    return opencode_driver.auth_problem(binary, fallback) or opencode_driver.model_problem(
+        binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
 
 
 # Hints for the tools jobo shells out to, per platform.
@@ -310,21 +344,13 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     else:
         add(".env", OK, "no .env (optional: no setting is required)")
 
-    backend = (cfg.get("JOBO_LLM_BACKEND") or "claude").strip().lower()
-    claude = probe.which("claude")
-    if backend != "claude":
-        add("triage LLM", MISSING, f"JOBO_LLM_BACKEND={backend} is not supported: triage runs on the claude CLI",
-            "unset JOBO_LLM_BACKEND")
-    elif not claude:
-        add("triage LLM", MISSING, "claude CLI not on PATH", "curl -fsSL https://claude.ai/install.sh | bash ; then: claude (sign in)")
-    else:
-        add("triage LLM", OK, f"backend claude: {claude}")
-    pandoc = probe.which("pandoc")
-    if pandoc:
-        add("pandoc (cover letters)", OK, pandoc)
-    else:
-        add("pandoc (cover letters)", WARN, "not on PATH: triage cannot write cover-letter PDFs",
-            pandoc_hint(probe))
+    # Every model step (triage scoring/letters and applying) runs through OpenCode with
+    # OpenKodo's model (its key stored in OpenCode's own sign-in store) and OpenCode Go as
+    # the backup. The key itself is never printed.
+    from policy import openkodo
+
+    key_hint = (f"put OPENKODO_API_KEY=... in {openkodo.env_file_path()} "
+                "(JOBO_OPENKODO_ENV_FILE names another file)")
     runner = (cfg.get("JOBO_APPLY_RUNNER") or "").strip()
     oc = cfg.get("JOBO_OPENCODE_BIN") or probe.which("opencode")
     if not oc:
@@ -333,25 +359,37 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
     if runner and runner.lower() != "opencode":
         from module4 import opencode_driver
 
-        add("opencode (apply agent)", MISSING, f"JOBO_APPLY_RUNNER={runner!r} is not supported",
+        add("opencode CLI", MISSING, f"JOBO_APPLY_RUNNER={runner!r} is not supported",
             f"{opencode_driver.RUNNER_REMOVED_NOTE}")
     elif oc and Path(oc).exists():
-        add("opencode (apply agent)", OK, oc)
+        add("opencode CLI", OK, oc)
         if offline:
+            add("OpenKodo key", NEEDS_LOGIN, "not checked offline", key_hint)
             add("opencode sign-in", NEEDS_LOGIN, "not checked offline", "opencode auth login")
         else:
+            key_problem = probe.openkodo_problem()
+            if key_problem:
+                add("OpenKodo key", MISSING, key_problem, key_hint)
+            else:
+                add("OpenKodo key", OK, f"stored in OpenCode's sign-in store (from {openkodo.env_file_path()})")
             problem = probe.opencode_problem(oc)
             if problem:
-                add("opencode sign-in", MISSING, problem, "opencode auth login (Claude Agent; OpenCode for the fallback model)")
+                add("opencode sign-in", MISSING, problem, f"opencode auth login; {key_hint}")
             else:
-                add("opencode sign-in", OK, "signed in, apply model offered")
+                add("opencode sign-in", OK, "signed in, triage and apply models offered")
             extra = probe.opencode_fallback_problem(oc)
             if extra:  # like the apply preflight: the fallback is optional, so only a warning
                 add("opencode fallback model", WARN, extra,
                     "opencode auth login (OpenCode), or set JOBO_APPLY_FALLBACK_MODEL to a model you can use")
     else:
-        add("opencode (apply agent)", MISSING, "opencode not found",
+        add("opencode CLI", MISSING, "opencode not found",
             "install OpenCode (https://opencode.ai), run `opencode auth login`, or set JOBO_OPENCODE_BIN")
+    pandoc = probe.which("pandoc")
+    if pandoc:
+        add("pandoc (cover letters)", OK, pandoc)
+    else:
+        add("pandoc (cover letters)", WARN, "not on PATH: triage cannot write cover-letter PDFs",
+            pandoc_hint(probe))
 
     chrome = probe.chrome(cfg.get("JOBO_CHROME_BIN") or "")
     if chrome:

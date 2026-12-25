@@ -96,10 +96,14 @@ def _when(iso: str, day: datetime) -> str:
 
 
 def _other(model: str) -> str:
-    """The name of the model jobo goes to when `model` is out."""
+    """The name of the model jobo goes to when `model` is out. A model that is not the
+    configured backup (the primary, or an old stored id such as claude-agent/sonnet) switches
+    to the backup; the backup switches back to the primary."""
     primary, fallback = model_limits.primary_model(), model_limits.fallback_model()
-    subscription = model_limits.short_name(model) == model_limits.short_name(primary)
-    return model_limits.short_name(fallback if subscription else primary)
+    key = model_limits.block_key(model)
+    if key == model_limits.block_key(fallback) and key != model_limits.block_key(primary):
+        return model_limits.short_name(primary)
+    return model_limits.short_name(fallback)
 
 
 def lines(data: dict | None, now: datetime | None = None) -> list[str]:

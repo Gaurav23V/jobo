@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in live end-to-end test of the OpenCode apply runner on LOCAL pages only.
 
-Runs the real model (claude-agent/sonnet or opencode-go/deepseek-v4.1-flash) through
+Runs the real model (openkodo/deepseek-v4.1-flash-1214 by default) through
 `opencode run --standalone` with jobo's tool server against a local listing page
 that opens the application form in a NEW TAB: resume upload, a custom radio that
 only trusts real clicks, a combobox, a calendar-only year box, a stale "autofilled"
@@ -13,7 +13,7 @@ Never touches a real site, Gmail, jobs.db, or the production CDP port 9333, and 
 runs on personal.example (fake candidate, fake password), whatever the environment
 says: the existing e2e scripts do not pin that and would send real personal data.
 
-  uv run python scripts/test_opencode_apply_e2e.py                       # claude-agent/sonnet
+  uv run python scripts/test_opencode_apply_e2e.py                       # openkodo/deepseek-v4.1-flash-1214
   uv run python scripts/test_opencode_apply_e2e.py --model opencode-go/deepseek-v4.1-flash
   uv run python scripts/test_opencode_apply_e2e.py --model opencode-go/deepseek-v4.1-flash --concurrent 6
 
@@ -256,7 +256,7 @@ def run_concurrent(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="claude-agent/sonnet")
+    ap.add_argument("--model", default="openkodo/deepseek-v4.1-flash-1214")
     ap.add_argument("--fallback", default="")
     ap.add_argument("--concurrent", type=int, default=0)
     ap.add_argument("--job-id", type=int, default=BASE_JOB_ID + 1)

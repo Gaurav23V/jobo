@@ -66,11 +66,39 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from module4 import (  # noqa: E402
-    agent_driver, bitwarden, cdp_browser, clicker, constants, form_filler, guards, password_reset, submission_audit,
-    uploader)
-from module4.guards import account_guard, captcha_guard, snapshot_filter, tab_keeper  # noqa: E402
-from policy import personal  # noqa: E402
+from module4 import constants  # noqa: E402  (light: os and pathlib only)
+
+# Startup must stay light. OpenCode waits only about 1.6 s for an MCP server before it sends the
+# first model request, without that server's tools. What a tool call needs imports too slowly to
+# rely on that (seconds on a cold, loaded machine), so the handshake is answered first
+# (LazyToolServer) and _load() imports the rest when the ToolServer is built.
+_HEAVY = frozenset({
+    "agent_driver", "bitwarden", "cdp_browser", "clicker", "form_filler", "guards", "password_reset",
+    "submission_audit", "uploader", "account_guard", "captcha_guard", "snapshot_filter", "tab_keeper",
+    "personal", "resume_guard"})
+
+
+def _load() -> None:
+    """Bind the heavy modules to this module's globals (once)."""
+    global agent_driver, bitwarden, cdp_browser, clicker, form_filler, guards, password_reset, submission_audit
+    global uploader, account_guard, captcha_guard, snapshot_filter, tab_keeper, personal, resume_guard
+    if "resume_guard" in globals():
+        return
+    from module4 import (
+        agent_driver, bitwarden, cdp_browser, clicker, form_filler, guards, password_reset, submission_audit,
+        uploader)
+    from module4.guards import account_guard, captcha_guard, snapshot_filter, tab_keeper
+    from policy import personal
+    resume_guard = guards.resume_guard  # the one module the driver-side gates (easy_apply) use too
+
+
+def __getattr__(name: str):
+    """`tool_server.agent_driver` and friends keep working for callers: imported on demand."""
+    if name in _HEAVY:
+        _load()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 logger = logging.getLogger("jobo.tool_server")
 
@@ -144,8 +172,6 @@ def _mask_password_values() -> None:
     masked._jobo_masked = True  # type: ignore[attr-defined]
     form_filler.list_fields = masked
 
-
-resume_guard = guards.resume_guard  # the one module the driver-side gates (easy_apply) use too
 
 # --- NEED_* wording -> tool wording --------------------------------------------
 
@@ -268,7 +294,7 @@ def tool_definitions(mail_tools: bool) -> list[dict]:
                         "specific sentence, fields_filled maps every form field label you filled to its value, "
                         "mailto the full mailto: link for status email_apply."),
         "inputSchema": _schema({
-            "status": {"type": "string", "enum": sorted(agent_driver.VALID_STATUSES)},
+            "status": {"type": "string", "enum": sorted(constants.FINISH_STATUSES)},
             "detail": _STR,
             "fields_filled": {"type": "object", "additionalProperties": True},
             "mailto": _STR}, ["status", "detail"])})
@@ -283,6 +309,7 @@ class ToolServer:
     """State and handlers of one job's tool server (one instance per process)."""
 
     def __init__(self, env: dict | None = None, browser=None, bw_client=None):
+        _load()
         env = dict(os.environ if env is None else env)
         self.env = env
         self.cdp_url = env.get("JOBO_TOOL_CDP_URL", "").strip()
@@ -1152,13 +1179,50 @@ class ToolServer:
 # --- stdio loop ---------------------------------------------------------------
 
 
+class LazyToolServer:
+    """What main() serves. server/discover, initialize, ping and tools/list are answered without
+    the heavy imports; the ToolServer is built right after the tools/list reply is out (or at a
+    tools/call that comes first), and from then on it handles everything."""
+
+    _rpc_result = staticmethod(ToolServer._rpc_result)
+    _rpc_error = staticmethod(ToolServer._rpc_error)
+
+    def __init__(self):
+        self.server: ToolServer | None = None
+        self.listed = False
+        mail = constants.mail_tools_enabled(os.environ.get("JOBO_MAIL_TOOLS", ""))
+        self.tools = {t["name"]: t for t in tool_definitions(mail)}
+
+    @property
+    def stopped(self) -> bool:
+        return self.server is not None and self.server.stopped
+
+    def build(self) -> ToolServer:
+        if self.server is None:
+            self.server = ToolServer()
+        return self.server
+
+    def handle(self, msg) -> dict | None:
+        method = msg.get("method") if isinstance(msg, dict) else None
+        if self.server is not None or method == "tools/call":
+            return self.build().handle(msg)
+        if method == "tools/list" and msg.get("id") is not None:
+            self.listed = True
+        return ToolServer.handle(self, msg)  # needs only .tools and the two _rpc helpers
+
+    def warm_up(self) -> None:
+        """serve() calls this after a reply is written, so nothing waits on the imports."""
+        if self.listed:
+            self.build()
+
+
 def _write_reply(outfile, reply: dict) -> None:
     # ensure_ascii: whatever a page held, only plain ASCII goes down the pipe.
     outfile.write(json.dumps(reply) + "\n")
     outfile.flush()
 
 
-def serve(server: ToolServer, infile, outfile) -> None:
+def serve(server: ToolServer | LazyToolServer, infile, outfile) -> None:
     """Read newline-delimited JSON-RPC from infile, answer on outfile, one at a time.
     A failure while handling one request is answered with an error and the loop goes on."""
     for line in infile:
@@ -1182,6 +1246,9 @@ def serve(server: ToolServer, infile, outfile) -> None:
             except (UnicodeError, ValueError, TypeError) as e:
                 logger.warning("reply could not be encoded: %s", e)
                 _write_reply(outfile, ToolServer._rpc_error(reply.get("id"), -32603, "Internal error: reply not encodable"))
+        warm_up = getattr(server, "warm_up", None)
+        if warm_up:
+            warm_up()
         if server.stopped:
             break
 
@@ -1191,7 +1258,7 @@ def main() -> int:
     sys.stdout = sys.stderr  # nothing a helper prints may reach the protocol stream
     try:
         logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
-        serve(ToolServer(), sys.stdin, proto_out)
+        serve(LazyToolServer(), sys.stdin, proto_out)
     finally:
         sys.stdout = proto_out
     return 0

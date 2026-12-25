@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -36,7 +37,8 @@ os.environ["JOBO_UPLOAD_COPY_DIR"] = str(TMP / "copies")
 
 import bw_test_support  # noqa: E402,F401  (stub bw only; must come before any module that could run bw)
 from module4 import (  # noqa: E402
-    agent_driver, browser_session, form_filler, otp_lookup, submission_audit, tool_server, uploader, upload_names)
+    agent_driver, browser_session, constants, form_filler, otp_lookup, submission_audit, tool_server, uploader,
+    upload_names)
 from module4.guards import account_guard, captcha_guard  # noqa: E402
 from policy import personal  # noqa: E402
 
@@ -527,6 +529,74 @@ def test_hardening():
           rc == 0 and len(lines) == 1 and json.loads(lines[0])["result"]["content"][0]["text"] == "clean reply"
           and "NOISE" not in fake_out.getvalue(), fake_out.getvalue())
     check("main() puts sys.stdout back", restored)
+
+
+# --- startup: the MCP handshake must not wait for the heavy imports ----------------
+
+PROBE = REPO / "scripts" / "mcp_startup_probe.py"
+SLOW_IMPORT_SEC = 3.0
+HANDSHAKE = ({"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+             {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+
+
+def test_startup():
+    print("\n[startup] the MCP handshake is answered before the heavy imports (opencode waits ~1.6 s)")
+    env = {k: v for k, v in os.environ.items() if k != "JOBO_TOOL_CDP_URL"}
+    got = json.loads(subprocess.run([sys.executable, str(PROBE), "imports"], env=env, cwd=TMP, capture_output=True,
+                                    text=True, timeout=60).stdout or "{}")
+    check("importing module4.tool_server loads no heavy module (sqlalchemy, agent_driver, ...)",
+          got.get("loaded") == [], str(got))
+    check("module4 still exports Module4Result and run_module4 (now on demand)", got.get("exports") is True, str(got))
+    check("the finish statuses are one set", agent_driver.VALID_STATUSES is constants.FINISH_STATUSES)
+
+    state = TMP / "startup.state.json"
+    env.update({"JOBO_TOOL_STATE": str(state), "JOBO_TOOL_JOB_ID": "77002", "JOBO_MAIL_TOOLS": "1"})
+    start = time.monotonic()
+    proc = subprocess.Popen([sys.executable, str(PROBE), "serve", str(SLOW_IMPORT_SEC), "--job-state", str(state)],
+                            env=env, cwd=TMP, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    lines: queue.Queue = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
+
+    def send(*msgs):
+        proc.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
+        proc.stdin.flush()
+
+    try:
+        send(*HANDSHAKE)
+        replies = [json.loads(lines.get(timeout=30)) for _ in range(3)]
+        took = time.monotonic() - start
+        check(f"discover, initialize and tools/list are answered in under 0.6 s from process start "
+              f"(imports slowed by {SLOW_IMPORT_SEC:.0f} s)", took < 0.6, f"{took:.2f}s")
+        full = new_server(JOBO_MAIL_TOOLS="1")
+        check("... with exactly the replies the built ToolServer gives",
+              replies == [full.handle(m) for m in HANDSHAKE if "id" in m], str(replies)[:200])
+        deadline = time.monotonic() + SLOW_IMPORT_SEC + 20
+        while not state.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        saved = json.loads(state.read_text()) if state.exists() else {}
+        check("the ToolServer is then built without waiting for a call: the state file names this pid",
+              saved.get("pid") == proc.pid and saved.get("calls") == 0, str(saved)[:200])
+        send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "view_page", "arguments": {}}})
+        reply = json.loads(lines.get(timeout=30))
+        text = reply.get("result", {}).get("content", [{}])[0].get("text", "")
+        check("a tool call is then handled by the ToolServer", reply.get("id") == 4 and "no browser is configured" in text,
+              str(reply)[:200])
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    check("the server exits cleanly when stdin closes", proc.returncode == 0, str(proc.returncode))
+
+    with patch.dict(os.environ, {"JOBO_MAIL_TOOLS": "0"}):
+        lazy = tool_server.LazyToolServer()
+    listed = rpc(lazy, "tools/list")
+    check("JOBO_MAIL_TOOLS=0 reaches the early tools/list too, before any ToolServer exists",
+          lazy.server is None and listed == rpc(new_server(JOBO_MAIL_TOOLS="0"), "tools/list"))
 
 
 # --- part 2: a real headless Chrome ---------------------------------------------------
@@ -1050,7 +1120,7 @@ def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
                test_action_counting, test_hardening, test_otp_handoff_rules, test_workday_gate_through_server,
-               test_view_page_filtering):
+               test_view_page_filtering, test_startup):
         fn()
     global SKIP
     try:

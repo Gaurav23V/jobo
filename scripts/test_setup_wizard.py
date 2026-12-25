@@ -53,7 +53,7 @@ class Fakes:
         bins = base / "bin"
         bins.mkdir()
         self.bins = {}
-        for name in ("uv", "claude", "opencode", "crontab", "chromium", "latexmk", "pdflatex"):
+        for name in ("uv", "opencode", "crontab", "chromium", "latexmk", "pdflatex"):
             p = bins / name
             p.write_text("#!/bin/sh\nexit 0\n")
             self.bins[name] = str(p)
@@ -319,13 +319,13 @@ def main() -> int:
             check("no opencode: no sign-in row, no subprocess, the wizard itself did not fail",
                   "opencode sign-in" not in st and fakes.calls == [] and "FAIL" not in st.values(), str(st))
             fakes.bins["opencode"] = gone_bin
-            fakes.opencode_problem = "opencode is not signed in for provider 'claude-agent'"
+            fakes.opencode_problem = "opencode is not signed in for provider 'openkodo'"
             code, wiz, out = run_wizard(root, fakes, ANSWERS)
             st = statuses(wiz)
             notes = {name: detail for name, _, detail in wiz.report}
             check("opencode present, not signed in: 'opencode' OK, 'opencode sign-in' TODO with the reason and the fix",
                   st.get("opencode") == "OK" and st.get("opencode sign-in") == "TODO"
-                  and "claude-agent" in notes["opencode sign-in"] and "opencode auth login" in notes["opencode sign-in"],
+                  and "openkodo" in notes["opencode sign-in"] and "opencode auth login" in notes["opencode sign-in"],
                   str(notes.get("opencode sign-in")))
             fakes.opencode_problem = None
             guess = fakes.home / ".opencode" / "bin"
