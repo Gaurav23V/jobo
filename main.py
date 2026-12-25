@@ -272,6 +272,11 @@ def triage(
         click.echo(f"  Phase 2 skipped: {result.phase2_skipped}")
         if result.closed_total:
             click.echo(f"  Closed (dead listing): {result.closed_total}")
+        if result.phase1_not_remote or result.phase2_not_remote:
+            click.echo(
+                "  Rejected (LinkedIn work mode On-site/Hybrid): "
+                f"{result.phase1_not_remote + result.phase2_not_remote}"
+            )
         click.echo(f"  Failed: {result.failed}")
         if result.model_counts:
             click.echo("  Scored by: " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items())))

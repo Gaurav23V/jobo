@@ -21,7 +21,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from policy import job_filters
+from policy import job_filters, work_mode
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,14 @@ def run_prefilter(session: Session, *, dry_run: bool = False) -> PrefilterResult
             continue
         job.prefilter_reason = reason
         job.should_apply = False
-        job.module3_fit_reasoning = f"{NOTE_PREFIX}{reason}"
+        if reason == job_filters.REASON_NOT_REMOTE:
+            # Name the label LinkedIn's page showed, so the reason is self-contained.
+            label = work_mode.label_from_metadata(job.metadata_json)
+            job.module3_fit_reasoning = (
+                f"{NOTE_PREFIX}{reason}: {work_mode.reject_reason(label)}"
+            )
+        else:
+            job.module3_fit_reasoning = f"{NOTE_PREFIX}{reason}"
         pending += 1
         if pending >= COMMIT_EVERY:
             session.commit()

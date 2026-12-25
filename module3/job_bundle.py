@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from db.models import JobModel
+from policy import work_mode
 
 
 def _employer_page_lines(emp: dict) -> list[str]:
@@ -56,6 +57,7 @@ def build_job_bundle_text(job: JobModel) -> str:
         if not isinstance(employer, dict):
             employer = None
     meta_str = json.dumps(meta, indent=2, ensure_ascii=False)
+    label = work_mode.label_from_metadata(meta)
 
     lines = [
         f"job_id: {job.id}",
@@ -65,6 +67,19 @@ def build_job_bundle_text(job: JobModel) -> str:
         '  (job-board label only; a bare country such as "USA" is NOT a stated requirement)',
         f"job_url: {job.job_url}",
         f"source_platform: {job.source_platform or ''}",
+    ]
+    if label:
+        if label == work_mode.REMOTE:
+            lines.append(
+                "linkedin_work_mode_label: Remote (from LinkedIn's signed-in job page; "
+                "the posting itself says Remote — stated fact)"
+            )
+        else:
+            lines.append(
+                f"linkedin_work_mode_label: {label} (from LinkedIn's signed-in job page; "
+                f"the posting itself says {label})"
+            )
+    lines += [
         "",
         "metadata_json (job-board summary; a board may rewrite the employer's text; where it differs from employer_page below, employer_page wins):",
         meta_str,

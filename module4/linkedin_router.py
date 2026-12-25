@@ -34,12 +34,16 @@ import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from policy import work_mode
+
 logger = logging.getLogger(__name__)
 
 EASY_APPLY = "easy_apply"
 EXTERNAL = "external"
 CLOSED = "closed"
 UNKNOWN = "unknown"
+# LinkedIn's own work-mode label says On-site/Hybrid: rejected in code, no Apply click.
+NOT_REMOTE = "not_remote"
 
 _LINKEDIN_HOSTS = ("linkedin.com", "licdn.com", "lnkd.in")
 
@@ -71,9 +75,21 @@ _CLASSIFY_JS = r"""
                href: ext.tagName === 'A' ? ext.href : ''};
   }
   out.authwall = /\/(authwall|login|checkpoint|signup)/.test(location.pathname);
+  out.work_mode = __WORK_MODE__;
   return JSON.stringify(out);
 })()
-""".replace("__CLOSED__", _CLOSED_PATTERN)
+""".replace("__CLOSED__", _CLOSED_PATTERN).replace("__WORK_MODE__", work_mode.WORK_MODE_JS)
+
+# Read-only variant for the single-worker path: the same shared top-card label
+# extractor, plus only what is needed to refuse a signed-out / login page.
+_READ_WORK_MODE_JS = r"""
+(() => {
+  const out = {href: location.href, ready: document.readyState, authwall: false, work_mode: ''};
+  out.authwall = /\/(authwall|login|checkpoint|signup|uas\/login)/.test(location.pathname);
+  out.work_mode = __WORK_MODE__;
+  return JSON.stringify(out);
+})()
+""".replace("__WORK_MODE__", work_mode.WORK_MODE_JS)
 
 # A safety-reminder / share-profile interstitial some external jobs show
 # before the employer's tab opens.
@@ -94,11 +110,32 @@ class Route:
     kind: str
     apply_url: str = ""
     reason: str = ""
+    # LinkedIn's own work-mode label read from the job's top card (Remote/Hybrid/On-site),
+    # or "" when the page showed none (signed out, unreadable, unknown layout).
+    work_mode: str = ""
 
 
 def is_linkedin_host(url: str) -> bool:
     host = (urlsplit(url or "").hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in _LINKEDIN_HOSTS)
+
+
+def _label(info: dict | None) -> str:
+    return work_mode.normalize_label((info or {}).get("work_mode"))
+
+
+def _local_cdp_url(cdp_url: str) -> bool:
+    """Only talk to a local CDP endpoint on a normal (>=1024) port.
+
+    Stubbed test URLs (``http://cdp``, ``http://127.0.0.1:1``) are not probed.
+    """
+    try:
+        parsed = urlsplit(cdp_url or "")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or 0
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1") and port >= 1024
 
 
 def _usable_external(url: str) -> bool:
@@ -284,24 +321,32 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
             info = page.eval_json(_CLASSIFY_JS)
             if not info:
                 continue
+            wm = _label(info)
             if info.get("authwall"):
-                return Route(UNKNOWN, reason=f"LinkedIn showed a sign-in page ({info.get('href', '')[:80]})")
+                return Route(UNKNOWN, reason=f"LinkedIn showed a sign-in page ({info.get('href', '')[:80]})",
+                             work_mode="")
             if info.get("closed"):
-                return Route(CLOSED, reason=f'LinkedIn says "{info["closed"]}"')
+                return Route(CLOSED, reason=f'LinkedIn says "{info["closed"]}"', work_mode=wm)
+            if work_mode.is_rejected_label(wm):
+                # The job's own top card says On-site/Hybrid: refused in code, no Apply click.
+                return Route(NOT_REMOTE, reason=work_mode.reject_reason(wm), work_mode=wm)
             if info.get("easy"):
-                return Route(EASY_APPLY, reason="Easy Apply button")
+                return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
             if info.get("ext") and info.get("ready") == "complete":
                 break
+        wm = _label(info)
+        if work_mode.is_rejected_label(wm):
+            return Route(NOT_REMOTE, reason=work_mode.reject_reason(wm), work_mode=wm)
         if not info or not info.get("ext"):
-            return Route(UNKNOWN, reason="no Apply button found on the listing")
+            return Route(UNKNOWN, reason="no Apply button found on the listing", work_mode=wm)
         ext = info["ext"]
         if ext.get("href") and _usable_external(ext["href"]) and not _any_host:
-            return Route(EXTERNAL, ext["href"], f"Apply link ({ext.get('label', '')[:60]})")
+            return Route(EXTERNAL, ext["href"], f"Apply link ({ext.get('label', '')[:60]})", work_mode=wm)
         page.click(ext["x"], ext["y"])
         url, opened = _await_external(cdp_url, before, tab_id, page, open_timeout, listing_url)
         if url:
-            return Route(EXTERNAL, url, f"Apply opened {urlsplit(url).hostname}")
-        return Route(UNKNOWN, reason="Apply click opened no employer page")
+            return Route(EXTERNAL, url, f"Apply opened {urlsplit(url).hostname}", work_mode=wm)
+        return Route(UNKNOWN, reason="Apply click opened no employer page", work_mode=wm)
     except Exception as e:  # routing must never break the run
         logger.warning("linkedin_router: could not route %s: %s", listing_url, e)
         return Route(UNKNOWN, reason=f"routing error: {str(e)[:120]}")
@@ -318,3 +363,55 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
             for target_id in closing:
                 _close_target(cdp_url, target_id)
             _wait_gone(cdp_url, closing)
+
+
+def read_work_mode(cdp_url: str, listing_url: str, *, load_timeout: float = 10.0,
+                   _any_host: bool = False) -> str:
+    """Cheap read-only re-read of the job's own work-mode label. Never raises.
+
+    Opens the listing in the signed-in browser's existing first tab, reads the
+    shared top-card extractor and leaves the tab on about:blank. A signed-out /
+    login page, a page with no label, a missing browser or any error all give ""
+    (no label) - never a rejection.
+    """
+    try:
+        if not _any_host and not is_linkedin_host(listing_url):
+            return ""
+        if not _local_cdp_url(cdp_url):
+            return ""
+        pages = _pages(cdp_url)
+        if not pages:
+            return ""
+        page = _Page(pages[0]["webSocketDebuggerUrl"])
+        try:
+            page.call("Page.enable")
+            page.call("Page.navigate", {"url": listing_url})
+            deadline = time.monotonic() + load_timeout
+            info: dict | None = None
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                info = page.eval_json(_READ_WORK_MODE_JS)
+                if not info:
+                    continue
+                if info.get("authwall"):
+                    return ""
+                label = work_mode.normalize_label(info.get("work_mode"))
+                if label:
+                    return label
+                if info.get("ready") == "complete":
+                    # One settle read for lazy-loaded title-area content, then stop.
+                    time.sleep(0.7)
+                    info = page.eval_json(_READ_WORK_MODE_JS) or info
+                    if info.get("authwall"):
+                        return ""
+                    return work_mode.normalize_label(info.get("work_mode"))
+            return work_mode.normalize_label((info or {}).get("work_mode"))
+        finally:
+            try:
+                page.call("Page.navigate", {"url": "about:blank"}, timeout=5)
+            except Exception:
+                pass
+            page.close()
+    except Exception as e:
+        logger.debug("linkedin_router: could not read work mode for %s: %s", listing_url, e)
+        return ""
