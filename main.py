@@ -15,7 +15,6 @@ import click
 from db.database import get_session, init_db
 from module1.runner import run as run_collector
 from module2.runner import run_enrich
-from module3 import claude_auth
 from module3.runner import MODELS_OUT_EXIT, run_module3, triage_health
 from module4.funnel import compute_funnel, run_window_from_log
 from module4.runner import health_verdict, run_module4
@@ -235,7 +234,7 @@ def triage(
     job_id: int | None,
     queued: bool,
 ):
-    """Module 3: triage enriched jobs (Claude Code fit score + cover letter)."""
+    """Module 3: triage enriched jobs (OpenCode: fit score + cover letter)."""
     from policy import personal
     personal.require_real("triage")
 
@@ -274,18 +273,13 @@ def triage(
         if result.closed_total:
             click.echo(f"  Closed (dead listing): {result.closed_total}")
         click.echo(f"  Failed: {result.failed}")
-        if result.auth_failures or result.auth_skipped:
-            click.echo(
-                f"  Claude auth failures: {result.auth_failures}; left for the next run: "
-                f"{result.auth_skipped}"
-            )
         if result.model_counts:
             click.echo("  Scored by: " + ", ".join(f"{m} x{n}" for m, n in sorted(result.model_counts.items())))
         if result.models_out:
             click.echo(f"  MODELS OUT OF USAGE: {result.models_out}; {result.limit_skipped} job(s) left unscored "
                        "for the next run")
-        if result.llm_usage:
-            click.echo(f"  LLM usage: {result.llm_usage}")
+        if result.setup_error:
+            click.echo(f"  MODEL SETUP PROBLEM: {result.setup_error}; {result.limit_skipped} job(s) left unscored")
         if result.errors:
             click.echo(f"  Error lines: {len(result.errors)}")
             for e in result.errors[:20]:
@@ -297,9 +291,8 @@ def triage(
         click.echo(f"Error: {e}", err=True)
         raise click.Abort()
 
-    # Honest exit status, like apply's (GHO-77): 154 of 154 fit calls failed on
-    # an expired Claude login and the pipeline still printed "triage OK".
-    # 4 = FAILED; claude_auth.AUTH_EXIT tells daily_pipeline.sh to stop the run.
+    # Honest exit status, like apply's: a stage where every model call failed must not
+    # print "triage OK". 4 = FAILED; 6 = both models out of usage (jobs stay queued).
     health = triage_health(result)
     click.echo(f"\n  HEALTH: {health.label}")
     for r in health.reasons:
@@ -982,30 +975,6 @@ def passwords_import(ctx: click.Context, yes: bool):
     from module4 import passwords_import as importer
 
     ctx.exit(importer.run(yes=yes, echo=click.echo))
-
-
-@cli.command("auth-check")
-@click.option(
-    "--stage",
-    required=True,
-    help="Which gate this is, for the log/verdict (e.g. pipeline, triage)",
-)
-def auth_check(stage: str):
-    """Can Claude authenticate? The sign-in gate for scripts/daily_pipeline.sh.
-
-    Exit 0 = proceed (also when the check itself could not tell), exit 77 = the Claude login
-    expired and cannot be refreshed (GHO-77): every Claude stage would fail, so stop the run.
-    There is no usage gate: a model that runs out of usage is handled where it happens (the
-    apply and triage stages switch to the fallback model). stdout is one JSON object for the
-    verdict line; stderr is one human log line.
-    """
-    auth = claude_auth.check_auth()
-    auth_msg = claude_auth.gate_message(auth, stage)
-    if auth_msg:
-        click.echo(auth_msg, err=True)
-    decision = "FAILED_CLAUDE_AUTH" if auth.failed else "OK"
-    click.echo(json.dumps({"gate": stage, "decision": decision, "claude_auth": auth.record()}))
-    sys.exit(claude_auth.AUTH_EXIT if auth.failed else 0)
 
 
 @cli.command("email-apply")

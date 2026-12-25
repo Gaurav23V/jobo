@@ -25,9 +25,9 @@ jobfound.org ─sources/──┘   (+ collection-time        (cross-source dedu
                                                                 │
           module2 enrich (bare links only; pre-enriched rows are skipped)
                                                                 │
-          jobo prefilter (policy/job_filters.py, every source, no Claude)
+          jobo prefilter (policy/job_filters.py, every source, no model)
                                                                 │
-          module3 triage (Claude; skips prefiltered rows) ──> module4 apply
+          module3 triage (OpenCode; skips prefiltered rows) ──> module4 apply
 ```
 
 The seam has four parts:
@@ -86,7 +86,7 @@ The same rules run in two places:
 - **After enrich, before triage** (`jobo prefilter`, every source): a failing
   row gets `prefilter_reason=<reason>`, `should_apply=0` and a
   `prefilter: <reason>` note in `module3_fit_reasoning`. Triage never selects
-  it, so it costs no Claude, and it is never queued for apply. Only rows that
+  it, so it costs no model call, and it is never queued for apply. Only rows that
   have not been scored, queued, applied or closed are ever touched.
   `jobo triage --force --job-id N` is the one way to triage a prefiltered row
   anyway; its score then decides and `prefilter_reason` is cleared. A plain
@@ -186,7 +186,7 @@ does not stop the run. The Gmail-auth abort still applies only to the email
 collector. `jobo prefilter` runs between enrich and triage.
 
 `scripts/collect_sources.sh` is a collector-only run (no enrich, triage or
-apply, and no Claude). Between the 10:00 and 22:00 pipeline runs it keeps the
+apply, and no model call). Between the 10:00 and 22:00 pipeline runs it keeps the
 cursor fresh, so fewer pages need fetching. It has its own lock
 (`/tmp/jobo_collect_sources.lock`), never takes the pipeline's lock, and is
 safe to run while the pipeline holds the database. The database waits up to

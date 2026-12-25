@@ -103,22 +103,43 @@ class Fake:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def provider_block(self):
-        return {"fake": {"npm": "@ai-sdk/openai-compatible", "name": "Fake",
-                         "options": {"baseURL": f"http://127.0.0.1:{self.port}/v1", "apiKey": "x"},
-                         "models": {m: {"name": m, "tool_call": True} for m in self.scenarios}}}
+        """The v2 top-level `providers` block for the fake models. Every model carries the
+        `high` / `max` thinking variants so `-m fake/primary#high` resolves; the request body
+        keeps the base model id, so scenarios still key on `primary` / `fallback`."""
+        models = {}
+        for m in self.scenarios:
+            models[m] = {
+                "name": m,
+                "tool_call": True,
+                "capabilities": {"tools": True, "input": ["text"], "output": ["text"],
+                                 "reasoning": {"supported": True, "effort": ["high", "max"]}},
+                "variants": [
+                    {"id": "high", "settings": {"reasoningEffort": "high"}},
+                    {"id": "max", "settings": {"reasoningEffort": "max"}},
+                ],
+            }
+        return {"providers": {"fake": {
+            "name": "Fake",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://127.0.0.1:{self.port}/v1", "apiKey": "x"},
+            "models": models,
+        }}}
 
     def close(self):
         self.server.shutdown(); self.server.server_close()
 
 
 def patch_config(fake):
-    """Wrap the REAL opencode_driver.build_config, adding only the fake provider block."""
+    """Wrap the REAL opencode_driver.build_config, merging only the fake provider into the
+    existing `providers` block (the OpenKodo provider stays)."""
     from module4 import opencode_driver as od
     real = od.build_config
 
     def build(**kw):
         cfg = real(**kw)
-        cfg["provider"] = fake.provider_block()
+        providers = dict(cfg.get("providers") or {})
+        providers.update(fake.provider_block()["providers"])
+        cfg["providers"] = providers
         return cfg
     od.build_config = build
     return real

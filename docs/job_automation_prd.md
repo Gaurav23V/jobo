@@ -5,7 +5,7 @@
 **Status:** Draft (original design document)
 
 > This is the original design document from before modules 3 and 4 were built.
-> Some plans here changed (for example, triage uses the `claude` CLI rather than
+> Some plans here changed (for example, triage runs through OpenCode rather than
 > Gemini, and module 1 parses emails without an LLM). The
 > [README](../README.md) describes how jobo works today.
 

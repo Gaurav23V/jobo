@@ -4,8 +4,8 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-# Full-suite runs also drive the real daily_pipeline.sh sign-in and model-limit gates (offline:
-# stubbed stages and sign-in check, temp repo/logs/lock). It spawns processes,
+# Full-suite runs also drive the real daily_pipeline.sh model-limit gate (offline:
+# stubbed stages, temp repo/logs/lock). It spawns processes,
 # which the isolated Python harness below refuses, so it runs here.
 # The merge gate's test (GHO-45) builds throwaway git repos the same way.
 if [[ $# -eq 0 ]]; then

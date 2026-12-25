@@ -30,7 +30,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import bw_test_support  # noqa: E402,F401  (stub bw only: the apply preflight asks Bitwarden for its status)
 from db.models import Base, JobModel  # noqa: E402
-from module3 import claude_client  # noqa: E402
+from module3 import llm  # noqa: E402
 from module4 import agent_driver, blockers, email_apply, prompts_tools, query, runner  # noqa: E402
 from policy import personal  # noqa: E402
 
@@ -258,7 +258,7 @@ def _run(s, outcome, svc, how):
     with ExitStack() as st:
         st.enter_context(patch.dict(os.environ, {"JOBO_EMAIL_APPLY": how}))
         st.enter_context(patch.object(email_apply, "_service", return_value=svc))
-        st.enter_context(patch.object(claude_client, "generate_structured", side_effect=lambda **k: _good_body()))
+        st.enter_context(patch.object(llm, "generate_structured", side_effect=lambda **k: _good_body()))
         st.enter_context(patch.object(runner.browser_session, "ensure_browser_running", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "ensure_healthy", return_value="http://127.0.0.1:1"))
         st.enter_context(patch.object(runner.browser_session, "close_extra_tabs"))

@@ -4,16 +4,11 @@
 # schedule yet); the Mac is kept awake while it runs. All state lives in
 # data/jobs.db; every stage is idempotent so reruns never duplicate work.
 #
-# No usage gate. Nothing here looks at how much of the Claude allowance is used: a stage runs
-# on the subscription model until that model says it is out, then switches to DeepSeek
+# No usage gate. Nothing here looks at how much of a model's allowance is used: a stage runs
+# on its model until that model says it is out or unavailable, then switches to the backup
 # (OpenCode Go) and goes back once the limit's reset time has passed. Only when BOTH are out
 # does a stage stop: triage and apply exit 6, the verdict says MODELS_OUT, the jobs they did
 # not reach stay queued and uncharged for the next slot.
-#
-# Claude login gate (GHO-77): the gates (`jobo auth-check`) check Claude can
-# authenticate at all. If the host's login expired and can't be refreshed, the
-# run stops there (verdict FAILED_CLAUDE_AUTH, exit 2) instead of spending
-# triage on calls that all fail. The fix is `claude /login` on the host.
 
 set -u
 if [ "$#" -gt 0 ]; then
@@ -63,8 +58,6 @@ STAGE_VERDICTS=()
 VERDICT_LOG="$LOG_DIR/pipeline_verdicts.jsonl"
 write_verdict() {
   local overall="$1"
-  # The latest sign-in gate result (JSON object), recorded as "auth".
-  local auth="${2:-${AUTH_JSON:-}}"
   local stages_json="["
   local first=1
   for entry in "${STAGE_VERDICTS[@]+"${STAGE_VERDICTS[@]}"}"; do
@@ -74,11 +67,9 @@ write_verdict() {
     stages_json+="{\"stage\":\"$stage_name\",\"verdict\":\"$stage_verdict\"}"
   done
   stages_json+="]"
-  local auth_json=""
-  if [ -n "$auth" ]; then auth_json=",\"auth\":$auth"; fi
   VERDICT_TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-  printf '{"ts":"%s","overall":"%s","stages":%s%s,"log":"%s"}\n' \
-    "$VERDICT_TS" "$overall" "$stages_json" "$auth_json" "$LOG" >> "$VERDICT_LOG"
+  printf '{"ts":"%s","overall":"%s","stages":%s,"log":"%s"}\n' \
+    "$VERDICT_TS" "$overall" "$stages_json" "$LOG" >> "$VERDICT_LOG"
 }
 
 # After every run that ran a stage, a signed POST opens the post-run review
@@ -160,9 +151,6 @@ run_stage() {
       log "!!! $name STOPPED: both models are out of usage - jobs left queued for the next run !!!"
       STAGE_VERDICTS+=("$name:MODELS_OUT")
       MODELS_OUT=1
-    elif [ "$rc" -eq 77 ]; then
-      log "!!! $name FAILED: Claude can't authenticate (claude_auth) - see the HEALTH lines above !!!"
-      STAGE_VERDICTS+=("$name:FAILED_CLAUDE_AUTH")
     else
       log "!!! $name FAILED (exit $rc) !!!"
       STAGE_VERDICTS+=("$name:FAILED")
@@ -170,45 +158,6 @@ run_stage() {
     return 1
   fi
 }
-
-# Claude sign-in gate (`jobo auth-check`, module3/claude_auth.py). Returns 1 when Claude can't
-# authenticate (GATE_RC 77); leaves the gate's JSON in AUTH_JSON, which write_verdict records.
-# The gate command itself breaking proceeds - but says so loudly in the log.
-AUTH_JSON=""
-GATE_RC=0
-auth_gate() {
-  local stage="$1" err rc line
-  err=$(mktemp)
-  AUTH_JSON=$(uv run jobo auth-check --stage "$stage" 2>"$err")
-  rc=$?
-  GATE_RC=$rc
-  while IFS= read -r line; do log "$line"; done < "$err"
-  rm -f "$err"
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
-    log "AUTH GATE ($stage): the gate command itself failed (exit $rc); sign-in unknown - proceeding."
-    AUTH_JSON=""
-  fi
-  # Only ever embed a single JSON object in the verdict line.
-  case "$AUTH_JSON" in
-    "{"*"}") ;;
-    *) AUTH_JSON="{\"gate\":\"$stage\",\"decision\":\"GATE_ERROR\",\"exit\":$rc}" ;;
-  esac
-  [ "$rc" -ne 77 ]
-}
-
-# Claude can't authenticate (GHO-77): stop with a claude_auth verdict. The
-# skipped stages lose nothing: unscored and unapplied rows wait for the next run.
-stop_claude_auth() {
-  STAGE_VERDICTS+=("$@")
-  log "=== run stopped: Claude can't authenticate (claude_auth). Log in again on the host: claude /login ==="
-  write_verdict "FAILED_CLAUDE_AUTH"
-  notify_review "FAILED_CLAUDE_AUTH"
-  exit 2
-}
-
-if ! auth_gate "pipeline"; then
-  stop_claude_auth "claude_auth:FAILED"
-fi
 
 FAILED=0
 
@@ -267,22 +216,14 @@ if ! run_stage "enrich" enrich; then FAILED=1; fi
 
 # Stage 2b: rule filters (policy/job_filters.py) on enriched, unscored rows of
 # every source. Dropped rows get prefilter_reason and are never triaged, so
-# they cost no Claude. No Claude here, so it runs before the triage gate.
+# they cost no model call.
 if ! run_stage "prefilter" prefilter --quiet; then FAILED=1; fi
-
-# Re-check the Claude sign-in before triage: collector/enrich can take a while, and triage is
-# the first stage that spends Claude (`claude -p`).
-if ! auth_gate "triage"; then
-  stop_claude_auth "claude_auth:FAILED" "triage:SKIPPED_CLAUDE_AUTH" "apply:SKIPPED_CLAUDE_AUTH"
-fi
 
 # Stage 3: triage rows with module2_enriched_at set that lack fit scores.
 # Phase-1 skip rule makes this a no-op for already-scored jobs.
 if ! run_stage "triage" triage --quiet; then
   # Exit 6 (both models out of usage) is not a failure: the unscored jobs wait for the next run.
   [ "$STAGE_RC" -ne 6 ] && FAILED=1
-  # The login died after the gate: apply's agents need it too.
-  [ "$STAGE_RC" -eq 77 ] && stop_claude_auth "apply:SKIPPED_CLAUDE_AUTH"
 fi
 
 # Stage 4: apply to should_apply jobs not yet applied. Pacing ~30-45s between

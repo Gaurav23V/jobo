@@ -237,6 +237,13 @@ def checks_and_setup(base: Path) -> None:
     check("macOS with an existing crontab line says so",
           rows(base, probe(base, "darwin", {}, crontab=line))["cron"].status == doctor.OK)
     check("Linux without a schedule still warns", linux["cron"].status == doctor.WARN and "schedule" not in linux)
+    with env(JOBO_CHROME_BIN=None, JOBO_OPENCODE_BIN=None, JOBO_BROWSER_PROFILE=None, JOBO_DATA_REPO=None,
+             JOBO_APPLY_RUNNER=None, JOBO_LLM_BACKEND="old-backend"):
+        bad_backend = {c.name: c for c in doctor.run_checks(base / "root", offline=True, probe=probe(base, "darwin", {}))}
+    row = bad_backend.get("triage backend")
+    check("doctor names an unsupported JOBO_LLM_BACKEND (stops triage)",
+          row is not None and row.status == doctor.MISSING and "not supported" in row.detail
+          and "JOBO_LLM_BACKEND" in row.hint, str(row))
 
     print("5. ./setup.sh on macOS")
     calls: list = []

@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
-from module3.llm import ModelsOutOfUsage
+from module3.llm import ModelSetupError, ModelsOutOfUsage
 from module4 import (
     address_wall,
     agent_driver,
@@ -586,6 +586,12 @@ def _apply_by_email(session, job, outcome, result: "Module4Result", pace_url: st
         result.attempted -= 1
         result.details.append(f"job_id={jid}: SKIPPED (model out of usage, attempt not counted): {e.reason}")
         logger.warning("[%s] No model to write the application email (%s); job left queued.", jid, e.reason)
+        return
+    except ModelSetupError as e:  # OpenCode setup problem: nothing sent, nothing charged
+        result.attempted -= 1
+        result.details.append(f"job_id={jid}: SKIPPED (OpenCode setup problem, attempt not counted): {e.reason}")
+        logger.warning("[%s] OpenCode cannot start for the application email (%s); job left queued.",
+                       jid, e.reason)
         return
     except Exception as e:  # noqa: BLE001 - any failure is an ordinary failed attempt
         logger.warning("[%s] Email application failed: %s", jid, e)

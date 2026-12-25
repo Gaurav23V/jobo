@@ -59,7 +59,7 @@ def apply_phase1_fit(
 ) -> None:
     job.module3_fit_score = fit_score
     if model:
-        # Which model wrote this score ("claude/sonnet", "opencode-go/deepseek-v4.1-flash"):
+        # Which model wrote this score (full id incl. thinking variant, e.g. "openkodo/deepseek-v4.1-flash-1214#high"):
         # same commit as the score, so a score never exists without its model.
         job.module3_model = model
     job.module3_fit_reasoning = reasoning

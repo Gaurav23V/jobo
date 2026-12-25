@@ -23,7 +23,7 @@ data/jobs.db  (SQLite, one row per job link)
       │  module2  read     (page JSON-LD and Playwright text, in code; no model)
       ▼
 structured job fields (title, company, location, description, ...)
-      │  module3  sort     (claude CLI)
+      │  module3  sort     (OpenCode)
       ▼
 should_apply + cover letter PDF
       │  module4  apply    (OpenCode agent with jobo's browser tools, in jobo's own Chromium)
@@ -92,8 +92,12 @@ email, Google Forms) uploads the same final file, `personal/resume.pdf` (or the
 one `JOBO_DEFAULT_RESUME_PDF` names), as it is at the moment of applying.
 `triage` and `apply` stop before doing anything if that file is missing.
 
-The LLM is the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`,
-default model `sonnet`, `JOBO_CLAUDE_MODEL`). Before the cover letter call, the
+Every model call runs through [OpenCode](https://opencode.ai) (`opencode run --standalone`):
+OpenKodo's `deepseek-v4.1-flash-1214` (`JOBO_SCORING_MODEL`, `JOBO_LETTER_MODEL`; thinking
+`high` for scoring, `max` for cover letters and their fact-check) with
+`opencode-go/deepseek-v4.1-flash` as the backup. The OpenKodo key lives in `~/.hermes/.env`
+as `OPENKODO_API_KEY`; jobo stores it in OpenCode's own sign-in store before a run and never
+prints or passes it on a command line. Before the cover letter call, the
 posting is checked again (a saved expired `validThrough`, then the listing's
 own page); a listing that has closed is marked closed and gets no cover letter.
 Closed jobs show in `jobo status` and the run report as closed. Applying checks
@@ -122,20 +126,21 @@ the only apply runner; the earlier Hermes runner was removed after commit
   The step budget is counted from OpenCode's `step_finish` events, with a time
   limit; either one kills the process group, and the tool server is stopped by
   its pid and a stop file (it is not in that group).
-- Models: `JOBO_APPLY_MODEL` (default `claude-agent/sonnet`) and
-  `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). jobo
+- Models: `JOBO_APPLY_MODEL` (default `openkodo/deepseek-v4.1-flash-1214`, thinking
+  `high`) and `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`). jobo
   has no usage limits of its own: see "When a model runs out of usage" below.
   Each job records which model ran it (`jobs.module4_model`, the audit record
   and the outcome detail).
 - **Install and sign in first**: the `opencode` binary on `PATH` (or
-  `JOBO_OPENCODE_BIN`), then `opencode auth login` for the Claude Agent provider
-  (the apply model) and, for the fallback model, the OpenCode login. Before the
-  apply stage starts, jobo checks (no model call) that the binary exists, that
-  `opencode auth list` shows a sign-in for the model's provider and that
-  `opencode models` offers the model. If not, the stage does not start and no job
-  is charged. `jobo doctor` runs the same checks, and `./setup.sh` reports them.
-  `JOBO_APPLY_RUNNER` is gone: unset or `opencode` is accepted, anything else
-  (including `hermes`) is an error.
+  `JOBO_OPENCODE_BIN`), the OpenKodo key in `~/.hermes/.env` (`OPENKODO_API_KEY`), and
+  `opencode auth login` for the OpenCode login that serves the backup model. Before the
+  apply stage starts, jobo checks (no model call) that the binary exists, that the key is
+  stored in OpenCode's sign-in store, that `opencode auth list` shows a sign-in for the
+  model's provider and that `opencode models` offers the model. When the primary cannot be
+  used but the fallback can, the stage starts on the fallback with a warning; when neither
+  can, it does not start and no job is charged. `jobo doctor` runs the same checks, and
+  `./setup.sh` reports them. `JOBO_APPLY_RUNNER` is gone: unset or `opencode` is accepted,
+  anything else (including `hermes`) is an error.
 - The model never sees a job-site password. The ordinary typing tools refuse
   every password input (checked on the live page), and the `fill_password` tool
   takes only the field and its purpose (`sign_in`, `create_account`, `reset`);
@@ -147,7 +152,7 @@ the only apply runner; the earlier Hermes runner was removed after commit
   fresh time window; the model only receives the code, or the page the reset
   link opens (never the link). `JOBO_MAIL_TOOLS=0` turns both tools off.
 - Per-job logs (the event stream and the tool server's call log) go to `data/logs/opencode/` (`JOBO_OPENCODE_EVENT_DIR`).
-  `JOBO_OPENCODE_STATE_DIR` moves `claude_blocked_until` and `model_events.jsonl`; `JOBO_TOOL_MAX_CALLS`
+  `JOBO_OPENCODE_STATE_DIR` moves `model_blocked_until` and `model_events.jsonl`; `JOBO_TOOL_MAX_CALLS`
   caps the tool calls of one job.
 - Offline tests: `uv run python scripts/test_opencode_tool_server.py`,
   `scripts/test_opencode_driver.py`, `scripts/test_apply_preflight.py` and
@@ -269,11 +274,12 @@ replies: applied 40 -> heard back 12 -> interviews 3 -> offers 0 (confirmed 25, 
 - **Chrome or Chromium** (`sudo apt install chromium`, or `uv run playwright
   install chromium`; macOS: `brew install --cask google-chrome`). Brave is never
   picked. `JOBO_CHROME_BIN` names another browser binary.
-- **Claude Code** (`claude` CLI), signed in, for triage (jobo expects a Claude
-  subscription rather than API billing; see "When a model runs out of usage").
 - **OpenCode** (`opencode`, https://opencode.ai), signed in with `opencode auth login`
-  (Claude Agent for the apply model, OpenCode for the fallback model), for the apply
-  agent.
+  (the OpenCode login serves the backup model), for every model step (triage scoring,
+  cover letters and applying).
+- **An OpenKodo API key** (`OPENKODO_API_KEY=...` in `~/.hermes/.env`, or the file
+  `JOBO_OPENKODO_ENV_FILE` names). jobo copies it into OpenCode's own sign-in store before
+  a run; it is never printed or put on a command line.
 - The **Bitwarden CLI** (`bw`) and a Bitwarden account, for the passwords of
   job-site accounts (see "Job-site passwords (Bitwarden)"). Jobs that never meet a
   password field run without it.
@@ -348,8 +354,8 @@ and it asks before replacing a file.
 
 1. **`.env`**: copies `.env.example` to `.env` if there is none (optional: every
    setting has a default).
-2. **Software**: checks uv, Chromium, the `claude` CLI, OpenCode (binary and
-   sign-in; `opencode auth login`) and LaTeX.
+2. **Software**: checks uv, Chromium, OpenCode (binary, OpenKodo key and sign-in;
+   `opencode auth login`) and LaTeX.
 3. **About you**: name, contact details, links, school, city, education,
    current job and work history, pay, notice period, work authorization, job
    preferences, skills and projects. Written to `personal/`.
@@ -452,13 +458,12 @@ Options:
 Commands:
   all          Run collector then enrich, each with its default options.
   apply        Module 4: submit applications for should_apply jobs...
-  auth-check   Can Claude authenticate?
   collector    Collect LinkedIn job-alert emails from Gmail and...
   doctor       Check this machine is ready to run jobo: one line per...
   enrich       Enrich job rows by reading their job pages...
   funnel       The apply-rate funnel: of should_apply=1 jobs still open,...
   status       A short plain-language summary of the latest pipeline run.
-  triage       Module 3: triage enriched jobs (Claude Code fit +...
+  triage       Module 3: triage enriched jobs (OpenCode: fit score +...)
 ```
 
 `uv run jobo <command> --help` lists each command's options. The ones you will
@@ -469,7 +474,7 @@ use most:
 | `jobo collector [--hours N] [--dry-run]` | read LinkedIn job alerts from the last N hours (default 168) into `data/jobs.db` and mark them read; `--dry-run` only lists them |
 | `jobo collect-jobfound [--dry-run] [--quiet]` | read new jobs from jobfound.org, filter and dedup them, and store them already enriched (see `docs/sources.md`) |
 | `jobo enrich [--job-id ID] [--force] [--dry-run]` | read the pages of jobs not read yet |
-| `jobo prefilter [--dry-run] [--quiet]` | drop enriched, unscored jobs that fail the rule filters (`policy/job_filters.py`) before triage; no Claude |
+| `jobo prefilter [--dry-run] [--quiet]` | drop enriched, unscored jobs that fail the rule filters (`policy/job_filters.py`) before triage; no model call |
 | `jobo triage [--job-id ID] [--min-score N] [--queued] [--force] [--dry-run]` | score fit and write cover letters; `--queued` redoes only the jobs waiting to be applied to (after you change your resume or profile) |
 | `jobo apply [--limit N] [--job-id ID] [--form-workers N]` | **submit real applications** |
 | `jobo apply --plan [--job-id ID] [--limit N]` | print how each queued job would be routed (ATS kind, blocklist, paused site, LinkedIn preflight, which worker); opens nothing, writes nothing |
@@ -480,7 +485,6 @@ use most:
 | `jobo funnel [--since DATE] [--until DATE] [--run-log FILE]` | share of `should_apply` jobs actually submitted, plus the replies line |
 | `jobo replies [--days N] [--no-reply-weeks N] [--llm] [--max-messages N] [--dump FILE] [--own-address A] [--rebuild] [--print-queries] [--quiet]` | read employer replies (Gmail, read-only), match them to applied jobs, record outcomes; `--max-messages` caps new mail read per run, `--own-address` (with `--dump`) skips your own mail, `--rebuild` re-reads every saved mail and re-classifies it |
 | `jobo status [--run ID] [--last N] [--json]` | one short summary of the latest pipeline run (or `--run <stamp>`; `--last N` gives one line per run): what was collected, filtered, scored and applied, new employer replies, the jobs that need you (with links) and any problems, including a missed scheduled run. Read-only and local: nothing is sent anywhere |
-| `jobo auth-check --stage NAME` | check that Claude can log in (the pipeline does this itself; exit 77 = run `claude /login`) |
 | `jobo passwords import [--yes]` | move the old passwords from `personal/secrets.json` into Bitwarden. Without `--yes` it is a dry run that prints only host names and what it would do, never a password |
 | `jobo doctor [--offline] [--json]` | check the machine |
 
@@ -517,17 +521,16 @@ run the agent on a listed job, on purpose.
 
 ### The daily pipeline
 
-`scripts/daily_pipeline.sh` runs the stages in order: Claude sign-in check,
+`scripts/daily_pipeline.sh` runs the stages in order:
 `collector --hours 168`, `collect-jobfound` (`JOBO_JOBFOUND_ENABLED=0` turns it
 off; a failure there does not stop the run), `replies` (`JOBO_REPLIES_ENABLED=0`
 turns it off), `needs check --limit 25` (`JOBO_NEEDS_CHECK_ENABLED=0` turns it off; it closes
 listed jobs whose LinkedIn posting is gone, sends nothing, and a failure never fails the run),
-`enrich`, `prefilter`, sign-in
-check, `triage`, `apply
+`enrich`, `prefilter`, `triage`, `apply
 --form-workers 3` (`JOBO_APPLY_FORM_WORKERS`). It writes a log per run to
 `data/logs/run_<YYYYMMDD_HHMM>.log` and one JSON verdict line per run to
 `data/logs/pipeline_verdicts.jsonl` (`OK`, `FAILED`, `STOPPED_MODELS_OUT`,
-`FAILED_GMAIL_AUTH`, `FAILED_CLAUDE_AUTH`, `SKIPPED_OVERLAP`). A lock
+`FAILED_GMAIL_AUTH`, `SKIPPED_OVERLAP`). A lock
 (`/tmp/jobo_pipeline.lock`, via `flock`) makes sure only one run happens at a
 time; a run that finds the lock taken skips its slot.
 
@@ -562,7 +565,7 @@ aside) / failed / may have been sent), how many jobs each model ran and when
 jobo switched models, new employer replies since the previous run,
 **Needs you now** (jobs parked for a person, each with its reason and link) and
 **Problems**: failed or degraded stages, both models out of usage, expired Gmail
-or Claude sign-in, skipped runs, a run whose log has not moved for 240 minutes (`JOBO_STATUS_STUCK_MINUTES`),
+sign-in, skipped runs, a run whose log has not moved for 240 minutes (`JOBO_STATUS_STUCK_MINUTES`),
 and **missed scheduled runs**: a slot in the last 48 hours with no run started
 near it. When a run was skipped because the previous one was still going, it also
 names that unfinished run and says if it is stuck. Empty sections are left out.
@@ -776,8 +779,12 @@ runs without the file. The main keys:
 
 | Key | Default | What |
 | --- | ------- | ---- |
-| `JOBO_LLM_BACKEND` | `claude` | triage always runs on the `claude` CLI; any other value is an error |
-| `JOBO_CLAUDE_MODEL`, `JOBO_CLAUDE_FIT_MODEL` | `sonnet`, same | triage models (the fit call can use a cheaper one) |
+| `JOBO_LLM_BACKEND` | `opencode` | every model step runs through OpenCode; any other value is an error |
+| `JOBO_SCORING_MODEL`, `JOBO_SCORING_THINKING` | `openkodo/deepseek-v4.1-flash-1214`, `high` | fit scoring (also the email and reply-tracking calls) |
+| `JOBO_LETTER_MODEL`, `JOBO_LETTER_THINKING` | same model, `max` | cover letter writing and its fact-check |
+| `JOBO_APPLY_MODEL`, `JOBO_APPLY_THINKING` | same model, `high` | the apply agent |
+| `JOBO_APPLY_FALLBACK_MODEL`, `JOBO_APPLY_FALLBACK_THINKING` | `opencode-go/deepseek-v4.1-flash`, the step's thinking | backup for every step |
+| `JOBO_OPENKODO_ENV_FILE` | `~/.hermes/.env` | file holding `OPENKODO_API_KEY` (stored in OpenCode's sign-in store by jobo) |
 | `JOBO_TRIAGE_WORKERS` | | parallel fit calls |
 | `JOBO_MIN_FIT_SCORE` | `3` | fit score needed for `should_apply` |
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where cover letters go |
@@ -791,7 +798,6 @@ runs without the file. The main keys:
 | `JOBO_APPLY_DELAY_SEC`, `JOBO_APPLY_JITTER_SEC` | `30`, `15` | wait after each submission |
 | `JOBO_APPLY_MAX_TURNS` | | agent step budget per job |
 | `JOBO_APPLY_RUNNER` | unset | OpenCode is the only runner: unset or `opencode`; anything else is an error |
-| `JOBO_APPLY_MODEL`, `JOBO_APPLY_FALLBACK_MODEL` | `claude-agent/sonnet`, `opencode-go/deepseek-v4.1-flash` | models of the apply agent |
 | `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that is out of usage is skipped when it named no reset time |
 | `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
 | `JOBO_MAIL_TOOLS` | on | `0` stops offering the emailed-code tool to the apply agent |
@@ -807,14 +813,18 @@ Gmail credentials are files, not `.env` keys: `credentials/client_secret.json`
 ## When a model runs out of usage
 
 jobo has no usage limits, thresholds or pauses of its own. Triage and the apply
-agent run on your Claude subscription (Sonnet) until Sonnet itself says it is out
-of usage, then carry on with DeepSeek V4.1 Flash on your OpenCode Go plan.
+agent run on OpenKodo's DeepSeek V4.1 Flash 1214 (thinking high for scoring and applying,
+max for cover letters) until that model says it is out of usage or otherwise unavailable
+(refused credentials, rate limit, provider or transport error, missing key), then carry on
+with DeepSeek V4.1 Flash on your OpenCode Go plan.
 
-- **Switching.** The model that hit its limit is blocked until the reset time it
-  named; if it named none, for `JOBO_MODEL_BLOCK_SEC` seconds (default an hour).
-  Until then new jobs start on the other model; after it, on Sonnet again. Triage
-  and apply share this (`data/claude_blocked_until`). The same works the other
-  way round when DeepSeek is out and Sonnet is back.
+- **Switching.** The model that hit its limit is blocked (keyed by its base id, so all
+  thinking levels of that model) until the reset time it named; if it named none, for
+  `JOBO_MODEL_BLOCK_SEC` seconds (default an hour). Until then new jobs start on the other
+  model; after it, on the primary again. Triage and apply share this
+  (`data/model_blocked_until`; the old `claude_blocked_until` is still read when the new
+  file is absent). The same works the other way round when the backup is unavailable and
+  the primary is back.
 - **The job that hit the limit.** Triage repeats the call on the other model.
   Apply re-runs the job on the other model only if the agent had done nothing that
   could have sent the application: no click, key press, slider, upload, or key
@@ -827,20 +837,19 @@ of usage, then carry on with DeepSeek V4.1 Flash on your OpenCode Go plan.
 - **Seeing what happened.** `jobo status` and `jobo run-report` show how many
   jobs each model ran and when jobo switched (`data/model_events.jsonl`).
 
-The pipeline's only pre-run check is that Claude can log in
-(`jobo auth-check`). If the access token in `~/.claude/.credentials.json` has
-expired (or there is no such file), it makes one tiny `claude -p` call, which
-renews the login when it can. If that call fails to authenticate, the check exits
-77 and the run stops (`FAILED_CLAUDE_AUTH`, exit 2) instead of running triage on
-calls that would all fail. Fix it with `claude /login` on the host. Triage also
-stops after 3 authentication failures and exits 77, and `jobo run-report` shows
-the cause as `stage:claude_auth @ pipeline`.
+The pipeline has no pre-run sign-in gate and no usage gate: a stage that cannot use a
+model switches to its backup, and a stage that cannot use either stops with exit 6
+(`MODELS_OUT`), leaving the jobs it did not reach queued for the next run. A missing or
+refused OpenKodo key is treated as that model being unavailable (the backup answers); fix
+it by putting `OPENKODO_API_KEY=...` in `~/.hermes/.env` (or the file
+`JOBO_OPENKODO_ENV_FILE` names) and re-running. `jobo doctor` reports the key and
+OpenCode's sign-in state.
 
 ## Tests
 
 ```bash
 bash scripts/run_regression_tests.sh                 # full suite
-bash scripts/run_regression_tests.sh test_setup_wizard test_claude_auth   # some tests
+bash scripts/run_regression_tests.sh test_setup_wizard test_openkodo_models   # some tests
 bash scripts/run_regression_tests.sh --list          # list tests and how each is isolated
 ```
 
@@ -895,9 +904,9 @@ counts and file names, never the matched value.
 - **Sites change.** LinkedIn, ATS systems and job-alert emails change their
   pages without notice, which can break the collector, the enrich step or the
   apply agent until the code is updated.
-- **OpenCode and Claude Code change.** A new OpenCode or Claude Code release can
-  break the apply stage; the apply preflight (`jobo doctor`) catches a missing binary,
-  sign-in or model, not a changed event format.
+- **OpenCode changes.** A new OpenCode release can break the apply or triage stage;
+  the preflight (`jobo doctor`) catches a missing binary, key, sign-in or model, not a
+  changed event format.
 - **Your accounts.** jobo reads one-time codes and reset links from your Gmail
   and types job-site passwords out of your Bitwarden vault. The new-account
   password is one password for many sites: use one you use nowhere else.
