@@ -1,15 +1,23 @@
-"""The LLM behind Module 3: Claude Code (`claude -p`), and DeepSeek when the subscription is out.
+"""The LLM behind Module 3: OpenCode, with OpenKodo primary and OpenCode Go as the backup.
 
-JOBO_LLM_BACKEND may be unset or `claude`; any other value is an error (the Hermes backend
-was removed after commit df19a5c and can be recovered from git history).
+`JOBO_LLM_BACKEND` may be unset or `opencode`; any other value is an error (the old Hermes
+and CLI backends were removed and can be recovered from git history).
 
-jobo has no usage thresholds. Triage runs on the Sonnet subscription until `claude -p` says it
-is out of usage; that limit is written to the shared block file (policy/model_limits.py, the same
-key the apply stage reads), and the call, and every call until the reset time, goes to the
-fallback model (JOBO_APPLY_FALLBACK_MODEL, default opencode-go/deepseek-v4.1-flash, through
-`opencode run`: module3/opencode_triage.py). When that is out of usage too, ModelsOutOfUsage
-stops the stage; the jobs stay unscored for the next run. Only the subscription limit switches
-models: any other Claude failure is still a failure.
+Every model step goes through `opencode run` (module3/opencode_triage.py). The step's model
+and thinking level come from policy/model_limits.py:
+
+  scoring  JOBO_SCORING_MODEL / JOBO_SCORING_THINKING  default openkodo/deepseek-v4.1-flash-1214#high
+  letters  JOBO_LETTER_MODEL  / JOBO_LETTER_THINKING   default openkodo/deepseek-v4.1-flash-1214#max
+  apply    JOBO_APPLY_MODEL   / JOBO_APPLY_THINKING    default openkodo/deepseek-v4.1-flash-1214#high
+  backup   JOBO_APPLY_FALLBACK_MODEL (default opencode-go/deepseek-v4.1-flash), with the
+           step's thinking level unless JOBO_APPLY_FALLBACK_THINKING or a `#variant` is set
+
+jobo has no usage thresholds. A call runs on the step's primary model until that model says it
+is unavailable (out of usage, refused credentials, rate limited, provider or transport error,
+missing OpenKodo key); the base model id is blocked in the shared block file
+(policy/model_limits.py, the same file the apply stage reads) and the call is answered by the
+backup model. When both are blocked / unavailable the stage stops (ModelsOutOfUsage, exit 6)
+and the jobs stay unscored for the next run.
 """
 
 from __future__ import annotations
@@ -21,45 +29,49 @@ from typing import NamedTuple, TypeVar
 
 from pydantic import BaseModel
 
-from module3 import claude_client, opencode_triage
+from module3 import opencode_triage
 from policy import model_limits
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
+PURPOSES = ("scoring", "letters")
+
 REMOVED_BACKEND_NOTE = (
-    "Triage always runs on the claude CLI; the Hermes backend was removed after commit df19a5c "
-    "(recover it from git history). Unset JOBO_LLM_BACKEND, or set it to claude"
+    "Triage runs through OpenCode; the older backends were removed (recover one from git "
+    "history if you must). Unset JOBO_LLM_BACKEND, or set it to opencode"
 )
 
 
 def backend() -> str:
-    return os.environ.get("JOBO_LLM_BACKEND", "").strip().lower() or "claude"
+    return "opencode"
 
 
 def backend_error() -> str | None:
-    """A message when JOBO_LLM_BACKEND names anything but `claude`."""
+    """A message when JOBO_LLM_BACKEND names anything but `opencode`."""
     raw = os.environ.get("JOBO_LLM_BACKEND", "").strip()
-    if raw and raw.lower() != "claude":
+    if raw and raw.lower() != "opencode":
         return f"JOBO_LLM_BACKEND={raw!r} is not supported. {REMOVED_BACKEND_NOTE}."
     return None
 
 
 def check_backend() -> None:
-    """Raise at triage start, before any job is touched, when the setting is not usable."""
+    """Raise at triage start, before any job is touched, when the setting or a model setting
+    is not usable (an unknown thinking level, say)."""
     problem = backend_error()
     if problem:
         raise RuntimeError(problem)
-
-
-def fit_model() -> str | None:
-    """Model for the fit call; defaults to JOBO_CLAUDE_MODEL / sonnet."""
-    return os.environ.get("JOBO_CLAUDE_FIT_MODEL", "").strip() or None
+    for purpose in PURPOSES:
+        try:
+            model_limits.step_model(purpose)
+            model_limits.fallback_model(purpose)
+        except ValueError as e:
+            raise RuntimeError(str(e)) from e
 
 
 class ModelsOutOfUsage(RuntimeError):
-    """Neither the Sonnet subscription nor the fallback model can answer right now.
+    """Neither the step's primary model nor the backup can answer right now.
 
     `reason` names who is blocked until when (no job counts); the stage stops early."""
 
@@ -70,12 +82,7 @@ class ModelsOutOfUsage(RuntimeError):
 
 class StructuredResult(NamedTuple):
     value: BaseModel
-    model: str  # the model that wrote it: "claude/sonnet", "opencode-go/deepseek-v4.1-flash"
-
-
-def claude_model_name(model: str | None = None) -> str:
-    """How a `claude -p` answer is recorded: the resolved model alias with a `claude/` prefix."""
-    return f"claude/{model or claude_client.default_model()}"
+    model: str  # the full model id (with thinking variant) that wrote it
 
 
 # The model that answered the calling thread's last generate_structured(). A thread-local so the
@@ -85,8 +92,8 @@ _answered = threading.local()
 
 
 def last_model() -> str | None:
-    """Who answered this thread's last generate_structured(): "claude/sonnet",
-    "opencode-go/deepseek-v4.1-flash"; None when it raised or none ran yet."""
+    """The full model id (with #variant) that answered this thread's last
+    generate_structured(); None when it raised or none ran yet."""
     return getattr(_answered, "model", None)
 
 
@@ -95,7 +102,7 @@ def structured_call(
     system_instruction: str,
     user_text: str,
     response_model: type[T],
-    model: str | None = None,
+    purpose: str = "scoring",
 ) -> StructuredResult:
     """generate_structured() plus the name of the model that answered."""
     _answered.model = None
@@ -103,7 +110,7 @@ def structured_call(
         system_instruction=system_instruction,
         user_text=user_text,
         response_model=response_model,
-        model=model,
+        purpose=purpose,
     )
     return StructuredResult(value, last_model())
 
@@ -113,63 +120,76 @@ def generate_structured(
     system_instruction: str,
     user_text: str,
     response_model: type[T],
-    model: str | None = None,
+    purpose: str = "scoring",
 ) -> T:
-    """The one entry point for a structured model call: Sonnet, else the fallback model.
+    """The one entry point for a structured model call: the step's primary model, else its backup.
 
-    Sonnet is skipped when the shared block file says the subscription is out of usage. A
-    subscription limit hit here is written to that file (so the apply stage starts on the
-    fallback too) and the same call is answered by the fallback model. A limit of the fallback
-    model is recorded as well and raises ModelsOutOfUsage, as does a call with both blocked
-    already (nothing is run then). The answering model is available as last_model() (or use
+    `purpose` is `scoring` (fit scoring, and other callers: module4/email_apply.py,
+    module5/tracker.py) or `letters` (cover letter writing and its fact-check). The primary
+    is skipped when the shared block file says it is unavailable for now.
+
+    An unavailable answer from the primary (out of usage, auth / rate-limit / internal /
+    transport, or no usable OpenKodo key) blocks that model in the shared file and the same
+    call is answered by the backup. An unavailable backup is recorded too and raises
+    ModelsOutOfUsage, as does a call with both already blocked (nothing is run then). Only
+    invalid output, a timeout and ordinary failures retry within opencode_triage; an
+    unavailable answer is never retried. The answering model is last_model() (or use
     structured_call())."""
     check_backend()
     _answered.model = None
-    subscription, fallback = model_limits.subscription_model(), model_limits.fallback_model()
-    subscription_out = bool(model_limits.blocked_until(subscription))
-    if not subscription_out:
+    if purpose not in PURPOSES:
+        raise ValueError(f"unknown purpose {purpose!r}; expected one of {', '.join(PURPOSES)}")
+    primary = model_limits.step_model(purpose)
+    backup = model_limits.fallback_model(purpose)
+    if not model_limits.blocked_until(primary):
         try:
-            value = claude_client.generate_structured(
+            value = opencode_triage.generate_structured(
                 system_instruction=system_instruction,
                 user_text=user_text,
                 response_model=response_model,
-                model=model,
+                model=primary,
             )
-            _answered.model = claude_model_name(model)
+            _answered.model = primary
             return value
-        except claude_client.ClaudeLimitError as e:
-            until = model_limits.record_limit(subscription, e.message, stage="triage", until=e.until)
+        except opencode_triage.ModelUnavailable as e:
+            until = model_limits.record_limit(primary, e.message, stage="triage", until=e.until)
             logger.warning(
-                "%s is out of usage (%s); triage continues on %s until %s.",
-                model_limits.short_name(subscription), e.message,
-                model_limits.short_name(fallback), until.astimezone().strftime("%H:%M"),
+                "%s is unavailable (%s); triage continues on %s until %s.",
+                model_limits.short_name(primary), e.message,
+                model_limits.short_name(backup), until.astimezone().strftime("%H:%M"),
             )
-    if fallback == subscription or model_limits.blocked_until(fallback):
-        raise ModelsOutOfUsage(_out_message())
+        except opencode_triage.OpenCodeUnavailable as e:
+            model_limits.record_limit(primary, str(e), stage="triage", until=None)
+            logger.warning("%s cannot run (%s); triage continues on %s.", primary, e,
+                           model_limits.short_name(backup))
+    if model_limits.block_key(backup) == model_limits.block_key(primary) \
+            or model_limits.blocked_until(backup):
+        raise ModelsOutOfUsage(_out_message(purpose))
     try:
         value = opencode_triage.generate_structured(
             system_instruction=system_instruction,
             user_text=user_text,
             response_model=response_model,
-            model=fallback,
+            model=backup,
         )
-    except opencode_triage.DeepSeekLimitError as e:
-        model_limits.record_limit(fallback, e.message, stage="triage", until=e.until)
-        raise ModelsOutOfUsage(_out_message()) from e
-    except opencode_triage.DeepSeekUnavailable as e:
+    except opencode_triage.ModelUnavailable as e:
+        model_limits.record_limit(backup, e.message, stage="triage", until=e.until)
+        raise ModelsOutOfUsage(_out_message(purpose)) from e
+    except opencode_triage.OpenCodeUnavailable as e:
+        model_limits.record_limit(backup, str(e), stage="triage", until=None)
         raise ModelsOutOfUsage(
-            f"{model_limits.short_name(subscription)} is out of usage and {model_limits.short_name(fallback)} "
+            f"{model_limits.short_name(primary)} is unavailable and {model_limits.short_name(backup)} "
             f"cannot run ({e})"
         ) from e
-    _answered.model = fallback
+    _answered.model = backup
     return value
 
 
-def _out_message() -> str:
-    """E.g. "Both models are out of usage (Sonnet until 14:20, DeepSeek until 13:05)". Built from the
-    triage's own pair (subscription_model, fallback_model), which is what this module blocks."""
+def _out_message(purpose: str = "scoring") -> str:
+    """E.g. "Both models are out of usage (OpenKodo until 14:20, DeepSeek until 13:05)". Built from
+    the step's own pair (step_model, fallback_model), which is what this module blocks."""
     parts = []
-    for name in dict.fromkeys((model_limits.subscription_model(), model_limits.fallback_model())):
+    for name in dict.fromkeys((model_limits.step_model(purpose), model_limits.fallback_model(purpose))):
         until = model_limits.blocked_until(name)
         if until:
             parts.append(f"{model_limits.short_name(name)} until {until.astimezone().strftime('%H:%M')}")

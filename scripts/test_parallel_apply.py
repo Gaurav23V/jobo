@@ -343,7 +343,7 @@ def t8_models_out_stop() -> None:
             calls["n"] += 1
             out = calls["n"] == 8
         if not out:
-            return agent_driver.ApplyOutcome(status="submitted", detail="ok", model="claude-agent/sonnet")
+            return agent_driver.ApplyOutcome(status="submitted", detail="ok", model=model_limits.primary_model())
         model_limits.block_model(model_limits.primary_model(), "session limit")
         model_limits.block_model(model_limits.fallback_model(), "go limit")
         return agent_driver.ApplyOutcome(
@@ -371,7 +371,7 @@ def t8_models_out_stop() -> None:
     total = parallel._merge({k: parallel.result_to_json(v) for k, v in results.items()})
     check("merged: the message once, the counts per model, no infrastructure failure",
           total.models_out.startswith("Both models are out of usage") and total.infra_failures == 0
-          and total.model_counts == {"claude-agent/sonnet": total.submitted}, f"{total.models_out} {total.model_counts}")
+          and total.model_counts == {model_limits.primary_model(): total.submitted}, f"{total.models_out} {total.model_counts}")
 
 
 def t9_reroute() -> None:

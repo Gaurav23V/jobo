@@ -3,7 +3,7 @@
 # 10:00/22:00 pipeline runs, so no job falls out of jobfound's feed window
 # before it is collected. See docs/sources.md for the schedule and cron line.
 #
-# Collect only: no enrich, triage or apply, and no Claude usage. jobfound rows
+# Collect only: no enrich, triage or apply, and no model call. jobfound rows
 # arrive already enriched, filtered and deduplicated; the next daily_pipeline.sh
 # run prefilters, triages and applies them.
 #

@@ -412,21 +412,24 @@ class Wizard:
         else:
             self.note("chromium", "TODO", "sudo apt install chromium")
 
-        claude = which("claude")
-        self.note("claude CLI", "OK" if claude else "TODO",
-                  claude or "install: curl -fsSL https://claude.ai/install.sh | bash ; then run `claude` once to sign in")
         oc = env_value(self.env_path, "JOBO_OPENCODE_BIN") or which("opencode")
         if not oc:
             guess = self.probe.home() / ".opencode" / "bin" / "opencode"
             oc = str(guess) if guess.exists() else None
         if not oc:
-            self.note("opencode", "TODO", "install OpenCode (https://opencode.ai), run `opencode auth login` "
-                      "(Claude Agent for the apply model, OpenCode for the fallback), then re-run ./setup.sh")
+            self.note("opencode", "TODO", "install OpenCode (https://opencode.ai), put OPENKODO_API_KEY "
+                      "in ~/.hermes/.env, run `opencode auth login` (OpenCode for the backup model), "
+                      "then re-run ./setup.sh")
         else:
             self.note("opencode", "OK", oc)
+            problem = self.probe.openkodo_problem()
+            self.note("OpenKodo key", "TODO" if problem else "OK",
+                      f"{problem}; put OPENKODO_API_KEY=... in the env file" if problem
+                      else "stored in OpenCode's sign-in store")
             problem = self.probe.opencode_problem(oc)
             self.note("opencode sign-in", "TODO" if problem else "OK",
-                      f"{problem}; run: opencode auth login" if problem else "signed in, apply model offered")
+                      f"{problem}; run: opencode auth login" if problem
+                      else "signed in, triage and apply models offered")
         # pdflatex makes the cover letter PDFs (through pandoc); latexmk builds resume.pdf.
         tex = [t for t in ("latexmk", "pdflatex") if which(t)]
         self.note("latex", "OK" if "pdflatex" in tex else "TODO", ", ".join(tex) if "pdflatex" in tex

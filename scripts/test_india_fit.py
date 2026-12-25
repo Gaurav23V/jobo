@@ -7,7 +7,7 @@ company names); all HTTP is injected. The ten historical cases are mirrored as
 anonymised rows in a temp SQLite DB (ids 186/187/177/178/188/193/185/169/175/119
 matching the 2026-12-23 first-run table) next to opposite-mistake cases.
 
-Offline: a fake model function stands in for claude -p, PDFs are faked, no network
+Offline: a fake model function stands in for OpenCode, PDFs are faked, no network
 and no browser.
 """
 from __future__ import annotations
@@ -792,7 +792,7 @@ def test_runner_ten_cases() -> None:
         207: (4, False, ""),
     }
 
-    def fake_llm(*, system_instruction, user_text, response_model, model=None):
+    def fake_llm(*, system_instruction, user_text, response_model, purpose="scoring"):
         m = re.search(r"job_id:\s*(\d+)", user_text)
         jid = int(m.group(1)) if m else -1
         if response_model is FitDecisionOutput:
@@ -1250,7 +1250,7 @@ Backend Engineer at Example Corp.
         "Backend Engineer role at RetryCo. I built backend systems."
     )
 
-    def fake_llm_letters(*, system_instruction, user_text, response_model, model=None):
+    def fake_llm_letters(*, system_instruction, user_text, response_model, purpose="scoring"):
         m = re.search(r"job_id:\s*(\d+)", user_text or "")
         jid = int(m.group(1)) if m else -1
         calls.append((response_model.__name__, jid, system_instruction, user_text))

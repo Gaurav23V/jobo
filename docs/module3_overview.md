@@ -3,10 +3,12 @@
 **Status:** Product overview **and** technical implementation spec (implementer-facing)  
 **Last updated:** March 25, 2026 (paths, backend and layout updated since)
 
-> The triage LLM is the Claude Code CLI (`claude -p`, `module3/claude_client.py`),
-> reached through `module3/llm.py`. The sections that describe Gemini (**Why Gemini**,
-> **External references**, **Gemini call pattern**) are the original plan and
-> are kept for history. The [README](../README.md) describes how jobo works today.
+> Every triage model call goes through OpenCode (`opencode run --standalone`,
+> `module3/opencode_triage.py`), reached through `module3/llm.py`: OpenKodo's
+> `deepseek-v4.1-flash-1214` with a thinking variant (high for scoring, max for cover
+> letters) and `opencode-go/deepseek-v4.1-flash` as the backup. The sections that describe
+> Gemini (**Why Gemini**, **External references**, **Gemini call pattern**) are the original
+> plan and are kept for history. The [README](../README.md) describes how jobo works today.
 
 ---
 
@@ -164,17 +166,17 @@ The fit prompt has a **location eligibility hard exclusion** (`policy/location_r
 
 Before this call, `module4/preflight.py` checks the posting again (a saved expired JSON-LD `validThrough`, then the listing page); a provably closed job is marked closed and gets no cover letter.
 
-**LLM backend:** `module3/llm.py` sends both calls to Claude Code (`claude -p` with tools, MCP, settings and slash commands off, `--json-schema` for the reply). `JOBO_LLM_BACKEND` may be unset or `claude`; the old Hermes backend was removed after commit `df19a5c` and any other value is an error. The fit phase runs one call first so the shared system prompt is cached before the parallel calls start.
+**LLM backend:** `module3/llm.py` sends every call through `module3/opencode_triage.py` (`opencode run --standalone --format json -m provider/model#variant`). The step's model and thinking come from `policy/model_limits.py`: `JOBO_SCORING_MODEL` / `JOBO_SCORING_THINKING` (default `openkodo/deepseek-v4.1-flash-1214`, `high`; also used by the email and reply-tracking callers) and `JOBO_LETTER_MODEL` / `JOBO_LETTER_THINKING` (same model, `max`) for the cover letter and its fact-check; the backup is `JOBO_APPLY_FALLBACK_MODEL` (default `opencode-go/deepseek-v4.1-flash`, same thinking level unless `JOBO_APPLY_FALLBACK_THINKING` or a `#variant` is set). `JOBO_LLM_BACKEND` may be unset or `opencode`; the old backends were removed and any other value is an error. The OpenKodo key (`OPENKODO_API_KEY` in `~/.hermes/.env`, or `JOBO_OPENKODO_ENV_FILE`) is copied into OpenCode's own sign-in store (`~/.local/share/opencode/opencode.db`) before a run and never appears in config, argv, logs or the process environment. The fit phase runs one call first so the shared prompt is warm before the parallel calls start.
 
-**When the Sonnet subscription runs out:** triage never pauses or counts usage ahead of time. It runs on `claude -p` until the CLI itself says the subscription is out of usage (`You've hit your session / weekly / usage limit`, `usage limit reached`, `out of extra usage`; `claude_client.detect_limit` scans the JSON `result`, stdout and stderr, whatever the exit code; the exact wording of `claude -p` is not verified, so the scan is deliberately wide, and an answer that merely quotes those words is never read as a limit). That call is not retried. Instead:
+**When the primary model is unavailable:** triage never pauses or counts usage ahead of time. It runs on the primary OpenKodo model until OpenCode emits an unavailable event: `error` of type `provider.quota`, `provider.go-limit`, `provider.free-limit` or `provider.auth`, or `retry` of type `provider.rate-limit`, `provider.internal` or `provider.transport` (OpenCode would retry those forever; the stream is read while the process runs and the first such event kills it). A missing OpenKodo key or store is treated as unavailable without starting OpenCode. That call is not retried. Instead:
 
-1. The subscription is blocked in the shared block file `<state dir>/claude_blocked_until` (`policy/model_limits.py`) until the reset time the message names (`resets 3:20am (Asia/Kolkata)`), else for the cool-down (`JOBO_MODEL_BLOCK_SEC`, default 3600 s), and the event is logged to `model_events.jsonl`. The apply stage reads the same key, so it starts on the fallback too (and the other way round: a limit the apply stage hit makes triage go straight to the fallback).
-2. The same call, and every following call until the block expires, goes to the fallback model through `opencode run --standalone --format json -m <model>` (`module3/opencode_triage.py`): the system text is put in front of the user message, the prompt asks for ONLY a JSON object matching the schema, the last `text` event is parsed and validated against the same Pydantic model, and an invalid answer is retried (3 attempts). The process runs with an empty OpenCode config dir, Claude Code and project config off, every tool permission denied, an empty working directory, secrets scrubbed from its environment and a timeout. After the reset, triage uses Sonnet again by itself.
-3. Only the subscription limit switches models; any other `claude -p` failure stays a failure (retried, then the job is counted failed).
+1. The base model id (no `#variant`, so every thinking level of it) is blocked in the shared block file `<state dir>/model_blocked_until` (`policy/model_limits.py`; the old `claude_blocked_until` is read when the new file is absent) until the reset time the event names (`retry-after`, `retryAfterMs`, `resets in 39m`, `resets 3:20am (Asia/Kolkata)`), else for the cool-down (`JOBO_MODEL_BLOCK_SEC`, default 3600 s), and the event is logged to `model_events.jsonl`. The apply stage reads the same file, so it starts on the backup too (and the other way round: a limit the apply stage hit makes triage go straight to the backup).
+2. The same call, and every following call until the block expires, goes to the backup model through the same `opencode run --standalone --format json -m <model>#<thinking>` call: the system text is put in front of the user message, the prompt asks for ONLY a JSON object matching the schema, the last `text` event is parsed and validated against the same Pydantic model, and invalid output, a timeout or an ordinary failure is retried (3 attempts; unavailable answers never are). The process runs with an empty OpenCode config dir, Claude Code compatibility and project config off, every tool permission denied, an empty working directory, secrets (including `OPENKODO_API_KEY`) scrubbed from its environment and a timeout. After the reset, triage uses the primary model again by itself.
+3. Unavailable answers (including auth, rate-limit, internal and transport failures) switch models; only `provider.no-route` and other ordinary failures stay failures (retried, then the job is counted failed).
 
-**What is recorded:** each job's fit score is written together with `module3_model` (`jobs.module3_model`): `claude/<model>` (for example `claude/sonnet`) or the fallback model id (`opencode-go/deepseek-v4.1-flash`). The cover letter call (phase 2) uses the same switch; `module3_model` keeps naming the model that wrote the fit score, and the log line for the job names the model that wrote the cover letter. `Module3Result.model_counts` counts the jobs scored per model in the run.
+**What is recorded:** each job's fit score is written together with `module3_model` (`jobs.module3_model`): the full model id including its thinking variant (e.g. `openkodo/deepseek-v4.1-flash-1214#high`) or the backup model id (`opencode-go/deepseek-v4.1-flash#high`). The cover letter call (phase 2) uses the same switch; `module3_model` keeps naming the model that wrote the fit score, and the log line for the job names the model that wrote the cover letter. `Module3Result.model_counts` counts the jobs scored per model in the run. Old stored ids (`claude/sonnet`, `claude-agent/sonnet`) still display as `Sonnet` in status and run reports.
 
-**When both models are out of usage:** a limit of the fallback model (OpenCode `provider.go-limit`, `provider.free-limit` or `provider.quota`, with its `retry-after` / `retryAfterMs` reset time) is written to the same block file. When both are blocked the stage stops at once (no `claude` or `opencode` process is started), does not grind through the remaining jobs, rolls back the current job and leaves the rest unscored (or without a cover letter) for the next run. It logs one line (`Triage stopped early: Both models are out of usage (Sonnet until 14:20, DeepSeek until 13:05); N job(s) left unscored for the next run.`), sets `Module3Result.models_out` and `limit_skipped`, and `triage_health` returns the verdict `STOPPED (models out of usage)` with exit status 6 (`MODELS_OUT_EXIT`). A stage in which some jobs were scored on the fallback model is still `OK`. A missing `opencode` binary while Sonnet is out counts as both being out.
+**When both models are unavailable:** an unavailable answer of the backup model (its `retry-after` / `retryAfterMs` reset time included) is written to the same block file. When both are blocked the stage stops at once (no OpenCode process is started), does not grind through the remaining jobs, rolls back the current job and leaves the rest unscored (or without a cover letter) for the next run. It logs one line (`Triage stopped early: Both models are out of usage (OpenKodo until 14:20, DeepSeek until 13:05); N job(s) left unscored for the next run.`), sets `Module3Result.models_out` and `limit_skipped`, and `triage_health` returns the verdict `STOPPED (models out of usage)` with exit status 6 (`MODELS_OUT_EXIT`). A stage in which some jobs were scored on the backup model is still `OK`. A missing `opencode` binary while the primary is out counts as both being unavailable.
 
 ---
 
@@ -255,14 +257,15 @@ Update `[tool.setuptools.packages.find]` `include` to add `"module3"`.
 
 | Variable | Required | Purpose |
 | -------- | -------- | ------- |
-| `JOBO_LLM_BACKEND` | No | `claude` (the default and only backend, `claude -p`); any other value is an error. |
-| `JOBO_CLAUDE_MODEL` | No | Model for triage calls (default `sonnet`). |
-| `JOBO_CLAUDE_FIT_MODEL` | No | Optional cheaper model for the fit call only. |
-| `JOBO_CLAUDE_BIN` | No | Path of the `claude` executable (default: `claude` on `PATH`); tests point it at a fake. |
-| `JOBO_APPLY_FALLBACK_MODEL` | No | Model used when the Sonnet subscription is out of usage, as an OpenCode id (default `opencode-go/deepseek-v4.1-flash`). Shared with the apply stage. |
-| `JOBO_OPENCODE_BIN` | No | Path of the `opencode` executable used for that fallback (default: `opencode` on `PATH`). |
-| `JOBO_OPENCODE_TRIAGE_TIMEOUT_SEC` | No | Timeout of one fallback call (default 300). |
-| `JOBO_OPENCODE_TRIAGE_WORKERS` | No | Fallback calls running at once (default 4). |
+| `JOBO_LLM_BACKEND` | No | `opencode` (the default and only backend); any other value is an error. |
+| `JOBO_SCORING_MODEL`, `JOBO_SCORING_THINKING` | No | Fit-scoring model and thinking (default `openkodo/deepseek-v4.1-flash-1214`, `high`; also the email and reply-tracking calls). |
+| `JOBO_LETTER_MODEL`, `JOBO_LETTER_THINKING` | No | Cover letter and fact-check model and thinking (default the same model, `max`). |
+| `JOBO_APPLY_FALLBACK_MODEL`, `JOBO_APPLY_FALLBACK_THINKING` | No | Backup model for every step (default `opencode-go/deepseek-v4.1-flash`, same thinking level; a `#variant` in the value or the thinking setting overrides it). |
+| `JOBO_OPENKODO_ENV_FILE` | No | File holding `OPENKODO_API_KEY` (default `~/.hermes/.env`). |
+| `JOBO_OPENCODE_DB_PATH` | No | Override of OpenCode's sign-in store path (default `$XDG_DATA_HOME/opencode/opencode.db` or `~/.local/share/opencode/opencode.db`). |
+| `JOBO_OPENCODE_BIN` | No | Path of the `opencode` executable (default: `opencode` on `PATH`). |
+| `JOBO_OPENCODE_TRIAGE_TIMEOUT_SEC` | No | Timeout of one triage call (default 300). |
+| `JOBO_OPENCODE_TRIAGE_WORKERS` | No | Triage calls running at once (default 4). |
 | `JOBO_MODEL_BLOCK_SEC` | No | How long a model stays blocked after a limit whose message names no reset time (default 3600). |
 | `JOBO_OPENCODE_STATE_DIR` | No | Where the shared block file and event log live (default `data/`). |
 | `JOBO_TRIAGE_WORKERS` | No | Parallel fit calls. |
@@ -304,9 +307,9 @@ module3/
   constants.py          # FIT_SCORE_MIN_APPLY = 3, default paths, model default
   schema.py             # Pydantic models for Gemini structured outputs + internal DTOs
   context_loader.py     # Read profile.md; extract project blocks by heading rules
-  llm.py                # the LLM entry point: claude_client, else the fallback (checks JOBO_LLM_BACKEND)
-  claude_client.py      # `claude -p` with a JSON schema for the reply; detects the subscription limit
-  opencode_triage.py    # the fallback: `opencode run` (DeepSeek) with a JSON answer
+  llm.py                # the LLM entry point: OpenCode primary, else the backup (checks JOBO_LLM_BACKEND)
+  opencode_triage.py    # one structured call through `opencode run` (OpenKodo / backup, thinking variant)
+  json_utils.py         # extract_json / repair_json helpers
   prompts.py            # SYSTEM / USER templates for call 1 and call 2 (strings or functions)
   job_bundle.py         # Build text blob from JobModel + json.dumps(metadata, ensure_ascii=False)
   exclusions.py         # hard exclusions applied whatever the fit score
@@ -321,7 +324,7 @@ personal/               # gitignored, written by ./setup.sh (see policy/personal
   resume.pdf            # the resume every application uploads
 ```
 
-(The table below is the original plan; `gemini_client.py` became `claude_client.py` behind `llm.py`.)
+(The table below is the original plan; `gemini_client.py` became `opencode_triage.py` behind `llm.py`.)
 
 **Purpose summary**
 
@@ -458,3 +461,4 @@ Use stdlib `logging`. Log at INFO: job id, URL, `should_apply`, score. Log at WA
 | 2026-10 | Profile and base resume moved to the gitignored `personal/` directory (`policy/personal.py`, `./setup.sh`). |
 | 2026-12-22 | Sonnet subscription limit: `claude -p` out of usage switches triage to the fallback model (`opencode run`, DeepSeek) until the reset; `jobs.module3_model` records who scored; both out stops the stage (exit 6). Tests: `scripts/test_triage_fallback.py`. |
 | 2026-12-23 | Per-job resume tailoring removed: no resume model call, LaTeX splice, check or compile. Every application uploads the one final resume; `module3_resume_pdf_path` is legacy and unused. |
+| 2026-12-25 | Every model step through OpenCode: OpenKodo primary with thinking variants (`#high` scoring, `#max` letters), OpenCode Go backup, key stored in OpenCode's sign-in store, block file `model_blocked_until`, unavailable events (auth/rate-limit/internal/transport) switch models, old CLI backend removed. Tests: `scripts/test_openkodo_models.py`, `scripts/test_triage_fallback.py`. |

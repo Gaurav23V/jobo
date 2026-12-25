@@ -11,6 +11,45 @@ import os
 from pathlib import Path
 
 
+# The verdicts `finish` accepts (agent_driver.VALID_STATUSES is this set). It lives here because
+# the tool server lists its tools before it imports anything heavy.
+FINISH_STATUSES = {
+    "submitted",
+    "closed",
+    "captcha_failed",
+    "stuck",
+    "already_applied",
+    # The agent discovered mid-application that the apply flow routes through a
+    # blocklisted destination (e.g. an "Apply on company website" button that
+    # lands on internshala.com). This is a REFUSAL, not a failure: the job is
+    # dropped permanently and no attempt is charged.
+    "blocked_employer",
+    # The flow landed on a temporarily paused ATS (policy/paused_sites.py).
+    # Not a failure either: no attempt is charged and the job comes back once
+    # the site is un-paused.
+    "paused_site",
+    # A captcha the agent never passes: hCaptcha on the email/sign-in step of
+    # an Oracle Cloud or iCIMS site or anywhere on a Paycom / Lever site, or
+    # Cutshort's Cloudflare Turnstile (module4/captcha_walls.py). Only the captcha guard's notice asks for it; the
+    # job is parked, no attempt charged.
+    "captcha_wall",
+    # LinkedIn shows the shared apply browser as signed out. A PIPELINE
+    # problem: the runner stops the stage and charges no attempt
+    # (module4/linkedin_session.py). The agent never signs in itself.
+    "linkedin_signed_out",
+    # The posting has no web form, only "email your CV to ..." (a mailto
+    # link). The driver writes and sends that email (module4/email_apply.py);
+    # the agent only reports the link on an EMAIL_APPLY: line.
+    "email_apply",
+    # The live page or form says the role needs living in, being based in or work
+    # authorisation in another country/region (US-only remote, no visa sponsorship,
+    # clearance, a required "authorized to work in the US?" answer). A refusal, not a
+    # failure: the job is dropped permanently, no attempt is charged and it is never
+    # retried or claimed with a work authorisation/location the candidate does not have.
+    "not_eligible",
+}
+
+
 def browser_profile_dir() -> Path:
     """LinkedIn-signed-in Chromium profile used by the apply browser.
 

@@ -5,7 +5,7 @@ Offline and synthetic: a temp SQLite database with invented companies in every
 interesting status, temp run logs shaped like scripts/daily_pipeline.sh's, a temp
 pipeline_verdicts.jsonl and fake crontab text. Covers the summary content, --run,
 --last, the reply window, the needs-you list, the problem lines (failed stage, Gmail
-and Claude sign-in, stuck run, missed scheduled run), graceful empty states, and that
+sign-in, stuck run, missed scheduled run), graceful empty states, and that
 the command writes nothing to the database and touches no network.
 
 Also checks the old Telegram watchdog is gone and nothing in the repo sends it.
@@ -452,31 +452,6 @@ def section_problems() -> None:
         "stages": [{"stage": "collector", "verdict": "FAILED"}]}) + "\n")
     p = run(ld, root / "none.db").runs[0].problems
     check("Gmail sign-in failure with the fix", any("Gmail sign-in expired" in x and "auth_manual.py" in x for x in p), str(p))
-
-    # model (Claude) sign-in: verdict plus error lines in the log
-    lg.write_text(f"{ts(datetime(2026, 12, 21, 10, 0, 1))} === triage starting ===\n"
-                  "job_id=7: Failed to authenticate. API Error: 401 authentication_error\n"
-                  "job_id=8: Failed to authenticate. API Error: 401 authentication_error\n"
-                  f"{ts(datetime(2026, 12, 21, 10, 9, 0))} === run stopped: Claude can't authenticate (claude_auth). ===\n")
-    (ld / "pipeline_verdicts.jsonl").write_text(json.dumps({
-        "ts": "2026-12-21T05:00:00Z", "overall": "FAILED_CLAUDE_AUTH", "log": str(lg),
-        "stages": [{"stage": "claude_auth", "verdict": "FAILED"}, {"stage": "triage", "verdict": "FAILED_CLAUDE_AUTH"}]}) + "\n")
-    st = run(ld, root / "none.db").runs[0]
-    auth = [x for x in st.problems if "Claude sign-in failed" in x]
-    check("Claude sign-in failure: one line, error count, where, fix", len(auth) == 1 and "2 error lines in the log" in auth[0]
-          and "triage" in auth[0] and "claude /login" in auth[0], str(st.problems))
-    check("...in plain words: no 'gate', no '(s)'", "gate" not in auth[0] and "(s)" not in auth[0], auth[0])
-    # verdict-only (the sign-in check before the run failed, no error line in the log): no '0 error lines'
-    lg.write_text(f"{ts(datetime(2026, 12, 21, 10, 0, 1))} === claude_auth starting ===\n")
-    (ld / "pipeline_verdicts.jsonl").write_text(json.dumps({
-        "ts": "2026-12-21T05:00:00Z", "overall": "FAILED_CLAUDE_AUTH", "log": str(lg),
-        "stages": [{"stage": "claude_auth", "verdict": "FAILED"}]}) + "\n")
-    auth0 = [x for x in run(ld, root / "none.db").runs[0].problems if "Claude sign-in failed" in x]
-    check("sign-in check failure without log lines: says where in words, no '0 error lines', no 'gate'",
-          len(auth0) == 1 and "the sign-in check before the run" in auth0[0] and "error line" not in auth0[0]
-          and "gate" not in auth0[0], str(auth0))
-    check("its stage verdicts are not repeated as separate problems", len(st.problems) == 1, str(st.problems))
-    check("overall FAILED_CLAUDE_AUTH explained in words", "Claude sign-in expired" in st.overall_text)
 
     # stuck vs still running
     (ld / "pipeline_verdicts.jsonl").unlink()
@@ -1089,17 +1064,17 @@ def section_models() -> None:
     check("when jobo switched, and until when (one line per stretch)",
           "Sonnet ran out of usage at 10:02 (triage): switched to DeepSeek until 15:00" in out
           and out.count("Sonnet ran out of usage") == 1 and "at 06:00" not in out, out)
-    check("DeepSeek running out while Sonnet is still out does not claim a switch back to Sonnet",
-          "DeepSeek ran out of usage at 10:18 (apply), until 11:30; Sonnet was out too, so no model was left" in out
-          and "switched to Sonnet" not in out, out)
+    check("DeepSeek running out while the primary is still out does not claim a switch back",
+          "DeepSeek ran out of usage at 10:18 (apply), until 11:30; OpenKodo was out too, so no model was left" in out
+          and "switched to OpenKodo" not in out, out)
     only = {"jobs": {}, "out": {}, "started": datetime(2026, 12, 21, 10, 0).astimezone().isoformat(), "switches": [
         {"model": "opencode-go/deepseek-v4.1-flash", "stage": "apply",
          "at": datetime(2026, 12, 21, 10, 18).astimezone().isoformat(),
          "until": datetime(2026, 12, 21, 11, 30).astimezone().isoformat()}]}
     from module4 import model_usage
     said = model_usage.lines(only, now=datetime(2026, 12, 21, 10, 30))
-    check("... and with Sonnet available, DeepSeek's limit switches to Sonnet, then back",
-          said == ["DeepSeek ran out of usage at 10:18 (apply): switched to Sonnet until 11:30, then back to DeepSeek"],
+    check("... and with the primary available, DeepSeek's limit switches to OpenKodo, then back",
+          said == ["DeepSeek ran out of usage at 10:18 (apply): switched to OpenKodo until 11:30, then back to DeepSeek"],
           str(said))
     both = [p for p in st.problems if "Both models are out of usage (Sonnet until 15:00, DeepSeek until 11:30)" in p]
     check("both out is one problem line that says the jobs stay queued",

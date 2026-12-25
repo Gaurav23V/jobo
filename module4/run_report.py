@@ -22,12 +22,11 @@ Failures are clustered by (signature, ATS host):
     so the same failure gets the same signature in every run. An unmatched
     reason falls back to "other:<status prefix>".
 
-A run-wide cause (GHO-77: the host's Claude login had expired, so triage and
-every apply failed on it) is reported above the clusters and kept in the
-ledger as a stage:<name> signature on host "pipeline" (older runs also have a
-stage:directsdk_patch row, a stage that has since been removed): it is found
-from the run's verdict line and from authentication errors anywhere in the
-log, so older logs show it too.
+A run-wide cause (GHO-77: the host's login had expired, so triage and every apply
+failed on it) was reported above the clusters and kept in the ledger as a
+stage:<name> signature on host "pipeline" (older runs also have a
+stage:directsdk_patch row, a stage that has since been removed). The old
+sign-in gate is gone with its backend; older ledger rows still show as before.
 
 The failure ledger (db.models.FailureLedgerModel) is the one thing this writes:
 per-run rows in failure_ledger_runs are replaced, not added to, so reporting
@@ -45,7 +44,6 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from db.models import FailureLedgerModel, FailureLedgerRunModel, JobModel
-from module3.claude_auth import AUTH_ERROR_RE, FIX_HINT
 from module4 import model_usage
 from module4.apply_queue import company_key, family_for_url
 from module4.funnel import compute_funnel, run_window_from_log
@@ -171,10 +169,7 @@ _KEEP_WORDS = frozenset({
     "workday", "greenhouse", "lever", "ashby", "avature", "successfactors",
 })
 _RULE_BUCKET = {key: bucket for key, bucket, _ in SIGNATURE_RULES}
-# Run-wide causes (host "pipeline"). The host's Claude login is G's to fix.
-CLAUDE_AUTH_SIGNATURE = "stage:claude_auth"
 PIPELINE_HOST = "pipeline"
-_RULE_BUCKET[CLAUDE_AUTH_SIGNATURE] = "needs_g"
 
 _URL = re.compile(r"(?:https?|mailto|ftp):\S*")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -257,67 +252,6 @@ _ROUTED = re.compile(r"\[(\d+)\] Routed: \w+(?: (https?://\S+))?")
 
 
 _STAGE_START = re.compile(r"=== (\w+) starting ===")
-_AUTH_GATE = re.compile(r"CLAUDE AUTH GATE \(\w+\)")
-
-
-@dataclass
-class AuthFailures:
-    lines: int = 0
-    stages: list[str] = field(default_factory=list)
-    job_ids: set[int] = field(default_factory=set)
-    sample: str = ""
-
-
-def auth_failures_from_log(log_path: Path) -> AuthFailures:
-    """Claude authentication errors anywhere in the run log, by stage."""
-    out = AuthFailures()
-    stage = "pipeline"
-    with log_path.open(errors="replace") as f:
-        for line in f:
-            m = _STAGE_START.search(line)
-            if m:
-                stage = m.group(1)
-                continue
-            m = AUTH_ERROR_RE.search(line)
-            if not m:
-                continue
-            out.lines += 1
-            where = "gate" if _AUTH_GATE.search(line) else stage
-            if where not in out.stages:
-                out.stages.append(where)
-            out.job_ids.update(int(j) for j in _JOB_ID.findall(line))
-            if not out.sample:
-                out.sample = line[m.start():].strip()[:300]
-    return out
-
-
-def claude_auth_cause(verdict: dict | None, log_path: Path) -> Cluster | None:
-    """The run-wide claude_auth cause, or None if this run had none."""
-    found = auth_failures_from_log(log_path)
-    v = verdict or {}
-    # claude_auth:FAILED (a gate) or triage:FAILED_CLAUDE_AUTH; not the stages
-    # skipped because of it.
-    flagged = [
-        "gate" if s.get("stage") == "claude_auth" else str(s.get("stage"))
-        for s in v.get("stages") or []
-        if str(s.get("verdict")) == "FAILED_CLAUDE_AUTH"
-        or (s.get("stage") == "claude_auth" and str(s.get("verdict")) == "FAILED")
-    ]
-    if not found.lines and not flagged and v.get("overall") != "FAILED_CLAUDE_AUTH":
-        return None
-    stages = list(found.stages)
-    for name in flagged:
-        if name not in stages:
-            stages.append(name)
-    return Cluster(
-        signature=CLAUDE_AUTH_SIGNATURE,
-        ats_host=PIPELINE_HOST,
-        job_ids=sorted(found.job_ids),
-        count=found.lines,
-        sample_reason=found.sample or "the run's verdict says Claude can't authenticate",
-        suggested_bucket=suggested_bucket(CLAUDE_AUTH_SIGNATURE),
-        stages=stages,
-    )
 
 
 @dataclass
@@ -508,8 +442,7 @@ def build_report(
         for (sig, host), members in groups.items()
     ]
     clusters.sort(key=lambda c: (-c.count, c.signature, c.ats_host))
-    auth = claude_auth_cause(verdict, run_log)
-    causes = [auth] if auth else []
+    causes: list[Cluster] = []
 
     if update_ledger:
         upsert_run(session, log_key, run_ts, causes + clusters)
@@ -717,17 +650,6 @@ def render_text(report: RunReport, cap: int = TEXT_CLUSTER_CAP) -> str:
         lines.append(f"  {line}")
     for stage, why in (report.models or {}).get("out", {}).items():
         lines.append(f"  {stage} stopped: {why}; jobs left queued, nothing charged")
-    for c in report.causes:
-        led = c.ledger or {}
-        ledger = f"ledger {led.get('status')}" + (f" {led['issue']}" if led.get("issue") else "") if led else "ledger -"
-        repeat = f"; repeat x{c.repeat_runs} earlier run{'s' if c.repeat_runs != 1 else ''}" if c.repeat else ""
-        lines.append(
-            f"  CAUSE: Claude can't authenticate ({c.signature} @ {c.ats_host}) in "
-            f"{', '.join(c.stages) or 'the run'}: {c.count} auth error line(s), "
-            f"{len(c.job_ids)} job(s) hit  [suggest {c.suggested_bucket}{repeat}]  {ledger}"
-        )
-        lines.append(f"    sample: {c.sample_reason[:200]}")
-        lines.append(f"    fix: {FIX_HINT}")
     f = report.funnel
     rate = "undefined" if f["apply_rate"] is None else f"{f['apply_rate']:.1%}"
     triage_closed = f.get("closed_at_triage", 0)

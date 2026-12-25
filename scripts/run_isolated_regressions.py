@@ -91,7 +91,7 @@ SUITES = (
     'test_external_resume_gate',
     'test_email_apply',
     'test_workday_stuck_save',
-    'test_claude_auth',
+    'test_openkodo_models',
     'test_greenhouse_embed',
     'test_upload_panels_postback',
     'test_otp_account_budget',
@@ -422,6 +422,11 @@ class Guards:
             return
         # The stub Bitwarden CLI and friends (see bitwarden_stub_command_ok); the real `bw` is never allowed.
         if bitwarden_stub_command_ok(executable, argv, REPO, sys.executable, self.root):
+            return
+        # The tool server's startup test: this interpreter running the one fixed probe script,
+        # which runs jobo's own tool server or imports it (no agent, model or browser).
+        if (exe == Path(sys.executable).resolve() and len(argv) > 2
+                and Path(argv[1]).resolve() == REPO / 'scripts' / 'mcp_startup_probe.py'):
             return
         browser = exe == self.launcher.resolve() or exe.name in {
             'chromium', 'chromium-browser', 'chrome', 'chrome-headless-shell',

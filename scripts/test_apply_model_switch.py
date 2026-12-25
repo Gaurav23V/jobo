@@ -7,7 +7,7 @@ of test_opencode_driver.py): no model, browser, network or opencode process.
 
   1. what counts as a usage limit, and when it resets
   2. a limit before the agent did anything: the job re-runs on the other model; later jobs
-     start there; after the reset they start on Sonnet again. The same in reverse
+     start there; after the reset they start on OpenKodo again. The same in reverse
   3. a limit after the agent acted: never re-run, parked; the stage goes on
   4. both models out: no more jobs started, nothing charged, `jobo apply` exits 6
   5. the application email, the resume repair call, the columns and the block file
@@ -66,7 +66,7 @@ def go_limit(seconds: int = 2289) -> list[str]:
                        response={"body": json.dumps(body)})]
 
 
-def sonnet_limit(reset: str = "") -> list[str]:
+def quota_limit(reset: str = "") -> list[str]:
     return [error_line("provider.quota", "You've hit your session limit" + (f" · resets {reset}" if reset else ""),
                        status=429)]
 
@@ -80,7 +80,7 @@ def time_passes(model: str) -> None:
     """The block's reset time is now in the past (as if it had been waited out)."""
     path = STATE / ml.BLOCKED_FILE
     data = json.loads(path.read_text())
-    data["models"][model]["until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    data["models"][ml.block_key(model)]["until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     path.write_text(json.dumps(data))
 
 
@@ -98,16 +98,25 @@ def test_classification_and_reset() -> None:
         report = od.RunReport(model=PRIMARY)
         od.apply_event(report, json.loads(error_line(kind, "refused")))  # by its type, whatever it says
         check(f"{kind} is a usage limit", report.limit_hit, report.error_type)
-    for kind in ("provider.auth", "provider.unknown", "provider.rate-limit"):
+    for kind in ("provider.quota", "provider.go-limit", "provider.free-limit", "provider.auth",
+                 "provider.rate-limit", "provider.internal", "provider.transport"):
+        report = od.RunReport(model=PRIMARY)
+        od.apply_event(report, json.loads(error_line(kind, "refused")))
+        check(f"{kind} error is unavailable (a limit for the driver)", report.limit_hit, report.error_type)
+    for kind in ("provider.unknown", "provider.no-route"):
         report = od.RunReport(model=PRIMARY)
         od.apply_event(report, json.loads(error_line(kind, "something broke")))
-        check(f"a {kind} error is not", not report.limit_hit)
+        check(f"a {kind} error is not a limit", not report.limit_hit)
     report = od.RunReport(model=PRIMARY)
-    od.apply_event(report, {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Rate limit reached"}})
-    check("a rate-limit retry is counted, not a limit", not report.limit_hit and report.rate_limit_retries == 1)
+    od.apply_event(report, {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Rate limit reached",
+                                                      "retryAfterMs": 30000}})
+    check("a rate-limit retry is unavailable with its reset time (never waited out)",
+          report.limit_hit and report.limit_until is not None and report.error_type == "provider.rate-limit",
+          report.error_type)
+    report = od.RunReport(model=PRIMARY)
     od.apply_event(report, {"type": "retry", "error": {"type": "provider.rate-limit",
-                                                       "message": "You've hit your weekly limit · resets 5pm"}})
-    check("a retry that says the subscription is out IS a limit (opencode would retry forever)",
+                                                      "message": "You've hit your weekly limit · resets 5pm"}})
+    check("a retry that says the account is out IS a limit (opencode would retry forever)",
           report.limit_hit and report.limit_until is not None, report.limit_reason)
 
     now = datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc)  # 11:30 in Asia/Kolkata
@@ -136,10 +145,10 @@ def test_classification_and_reset() -> None:
     for words in ("You've reached your Sonnet limit · resets 5pm", "You've hit your monthly spend limit",
                   "You've reached your Fable limit for this week", "You've hit your org's monthly spend limit",
                   "You've hit your org\u2019s monthly usage limit", "You've hit your channel's monthly spend limit"):
-        check(f"a subscription limit: {words[:45]}", ml.find_subscription_limit(words) is not None
+        check(f"a subscription limit: {words[:45]}", ml.find_usage_limit(words) is not None
               and ml.is_limit_notice(words))
     check("\"reached your limit of applications\" on a site is not the subscription",
-          ml.find_subscription_limit("You have reached your limit of 3 applications") is None)
+          ml.find_usage_limit("You have reached your limit of 3 applications") is None)
 
     for garbage in ({}, {"retryAfterMs": "soon"}, {"retryAfterMs": -5}, {"response": {"body": "<html>"}},
                     {"message": "resets whenever"}, {"message": "resets 99pm"}):
@@ -165,13 +174,13 @@ def test_classification_and_reset() -> None:
 def test_switch_and_switch_back() -> None:
     print("\n[2] a limit before anything was done: the other model, and back after the reset")
     reset_files()
-    spawner = d.Spawner({"lines": sonnet_limit("3:20am (Asia/Kolkata)"), "state": d.NO_ACTIONS}, OK_RUN)
+    spawner = d.Spawner({"lines": quota_limit("3:20am (Asia/Kolkata)"), "state": d.NO_ACTIONS}, OK_RUN)
     out = d.run_job(spawner, job_id=89001)
     check("the same job re-runs on DeepSeek at once", spawner.models == [PRIMARY, FALLBACK], str(spawner.models))
     check("... and its verdict is the job's", out.status == "submitted" and out.model == FALLBACK
           and not out.usage_limit and not out.may_have_been_sent, str(out))
     wall = ml.blocked_until(PRIMARY).astimezone(ZoneInfo("Asia/Kolkata"))
-    check("Sonnet is blocked until the reset time its message named", (wall.hour, wall.minute) == (3, 20), str(wall))
+    check("OpenKodo is blocked until the reset time its message named", (wall.hour, wall.minute) == (3, 20), str(wall))
     check("the run cut off by the limit is killed, not waited for", spawner.procs[0].killed)
     spawner = d.Spawner(OK_RUN)
     d.run_job(spawner, job_id=89002)
@@ -179,22 +188,22 @@ def test_switch_and_switch_back() -> None:
     time_passes(PRIMARY)
     spawner = d.Spawner(OK_RUN)
     out = d.run_job(spawner, job_id=89003)
-    check("after the reset time the next job is back on Sonnet by itself",
+    check("after the reset time the next job is back on OpenKodo by itself",
           spawner.models == [PRIMARY] and out.model == PRIMARY, str(spawner.models))
 
-    # the reverse: a job on DeepSeek hits DeepSeek's limit after Sonnet's block has expired
+    # the reverse: a job on DeepSeek hits DeepSeek's limit after OpenKodo's block has expired
     reset_files()
     ml.record_limit(PRIMARY, "session limit", stage="triage")
 
-    class SonnetComesBack(d.Spawner):
+    class PrimaryComesBack(d.Spawner):
         def make(self, env, script):
             if not self.procs:
                 time_passes(PRIMARY)
             return super().make(env, script)
 
-    spawner = SonnetComesBack({"lines": go_limit(), "state": d.NO_ACTIONS}, OK_RUN)
+    spawner = PrimaryComesBack({"lines": go_limit(), "state": d.NO_ACTIONS}, OK_RUN)
     out = d.run_job(spawner, job_id=89004)
-    check("DeepSeek's own limit switches back to Sonnet the same way",
+    check("DeepSeek's own limit switches back to OpenKodo the same way",
           spawner.models == [FALLBACK, PRIMARY] and out.status == "submitted" and out.model == PRIMARY,
           f"{spawner.models} {out.detail}")
     check("... and DeepSeek is blocked until its retry-after", 2200 < left(FALLBACK) <= 2290, str(left(FALLBACK)))
@@ -214,7 +223,7 @@ def test_switch_and_switch_back() -> None:
           spawner.models == [PRIMARY] and ml.blocked_until(PRIMARY) is None and not out.usage_limit, out.detail)
     reset_files()
     blocker = {"reason": "Bitwarden is locked", "host": "x.example"}
-    spawner = d.Spawner({"lines": sonnet_limit(), "state": {**d.NO_ACTIONS, "bitwarden_blocker": blocker}},
+    spawner = d.Spawner({"lines": quota_limit(), "state": {**d.NO_ACTIONS, "bitwarden_blocker": blocker}},
                         {"lines": go_limit(), "state": {**d.NO_ACTIONS, "bitwarden_blocker": blocker}})
     out = d.run_job(spawner, job_id=89007)
     check("a run cut off by a limit stays \"the limit\", not a needs-you password park",
@@ -272,14 +281,14 @@ def apply_stage(session, spawner):
 
 def test_acted_then_limit() -> None:
     print("\n[3] a limit after the agent acted: never re-run, parked, the stage goes on")
-    for n, (model_lines, started, other) in enumerate(((sonnet_limit(), PRIMARY, FALLBACK),
+    for n, (model_lines, started, other) in enumerate(((quota_limit(), PRIMARY, FALLBACK),
                                                        (go_limit(), FALLBACK, PRIMARY))):
         what = ml.short_name(started)
         reset_files()
 
         class Spawner(d.Spawner):
             def make(self, env, script):
-                # the job starts on DeepSeek because Sonnet is out; Sonnet is back while it runs
+                # the job starts on DeepSeek because OpenKodo is out; OpenKodo is back while it runs
                 if started == FALLBACK and not self.procs:
                     time_passes(PRIMARY)
                 return super().make(env, script)
@@ -311,7 +320,7 @@ def test_acted_then_limit() -> None:
     session = make_session("crash", 1)
     with patch.object(runner.persist, "record_model", side_effect=RuntimeError("database is locked")):
         try:
-            apply_stage(session, d.Spawner({"lines": sonnet_limit(), "state": d.acted(click_button=1)}))
+            apply_stage(session, d.Spawner({"lines": quota_limit(), "state": d.acted(click_button=1)}))
         except RuntimeError:
             pass
     session.rollback()
@@ -326,7 +335,7 @@ def test_both_out() -> None:
     print("\n[4] both models out: stop starting jobs, leave them queued, charge nothing")
     reset_files()
     session = make_session("out", 3)
-    spawner = d.Spawner({"lines": sonnet_limit(), "state": d.NO_ACTIONS}, {"lines": go_limit(), "state": d.NO_ACTIONS})
+    spawner = d.Spawner({"lines": quota_limit(), "state": d.NO_ACTIONS}, {"lines": go_limit(), "state": d.NO_ACTIONS})
     result = apply_stage(session, spawner)
     check("both were tried on the first job, no other job got an agent", spawner.models == [PRIMARY, FALLBACK],
           str(spawner.models))
@@ -336,7 +345,7 @@ def test_both_out() -> None:
               for j in jobs), str([(j.module4_attempts, j.module4_last_status, j.module4_model) for j in jobs]))
     check("all three are still queued", sorted(j.id for j in query.list_jobs_to_apply(session)) == [1, 2, 3])
     check("the result says who is back when",
-          result.models_out.startswith("Both models are out of usage (Sonnet until ")
+          result.models_out.startswith("Both models are out of usage (OpenKodo until ")
           and "DeepSeek until " in result.models_out and result.attempted == 0 and not result.model_counts,
           f"{result.models_out} attempted={result.attempted}")
     check("... and is not an unhealthy run", runner.health_verdict(result).healthy and not result.infra_failures)
@@ -348,7 +357,7 @@ def test_both_out() -> None:
     time_passes(PRIMARY)
     spawner = d.Spawner(OK_RUN, OK_RUN, OK_RUN)
     again = apply_stage(session, spawner)
-    check("once Sonnet is back every queued job runs on it", spawner.models == [PRIMARY] * 3 and again.submitted == 3,
+    check("once OpenKodo is back every queued job runs on it", spawner.models == [PRIMARY] * 3 and again.submitted == 3,
           f"{spawner.models} {again.submitted}")
     session.close()
 
@@ -376,6 +385,69 @@ def test_both_out() -> None:
     reset_files()
 
 
+# --- 4b: every unavailable answer type switches to the backup, never after an action ------
+
+
+def test_unavailable_types_switch() -> None:
+    print("\n[4b] 401/403/402/429/500/transport answers: switch to the backup, never after an action")
+    kinds = (
+        ("401 auth", [error_line("provider.auth", "invalid key", status=401)]),
+        ("403 auth", [error_line("provider.auth", "forbidden", status=403)]),
+        ("402 quota", [error_line("provider.quota", "payment required", status=402)]),
+        ("429 rate-limit", [json.dumps({"type": "retry", "error": {"type": "provider.rate-limit",
+                                                                   "message": "slow down", "retryAfterMs": 30000}})]),
+        ("500 internal", [json.dumps({"type": "retry", "error": {"type": "provider.internal",
+                                                                 "message": "server error", "retryAfterMs": 10000}})]),
+        ("connection refused", [json.dumps({"type": "retry", "error": {"type": "provider.transport",
+                                                                       "message": "connection refused"}})]),
+    )
+    for i, (label, lines) in enumerate(kinds):
+        reset_files()
+        spawner = d.Spawner({"lines": lines, "state": d.NO_ACTIONS}, OK_RUN)
+        out = d.run_job(spawner, job_id=89100 + i)
+        check(f"{label}: nothing done -> re-runs on the backup, submitted, not charged as a failure",
+              spawner.models == [PRIMARY, FALLBACK] and out.status == "submitted" and out.model == FALLBACK
+              and not out.usage_limit and not out.may_have_been_sent, str(spawner.models))
+        check(f"{label}: primary base key blocked in the shared file",
+              ml.blocked_until(ml.block_key(PRIMARY)) is not None)
+        reset_files()
+        spawner = d.Spawner({"lines": lines, "state": d.acted(click_button=1)})
+        out = d.run_job(spawner, job_id=89200 + i)
+        check(f"{label}: after an action -> never re-run, parked may_have_been_sent, uncharged",
+              spawner.models == [PRIMARY] and out.may_have_been_sent and out.usage_limit
+              and "may already have been sent" in out.detail, out.detail[:100])
+        reset_files()
+
+
+# --- 4c: a missing OpenKodo key is "primary unavailable": switch to the backup, uncharged ---
+
+
+def test_missing_key_switches() -> None:
+    print("\n[4c] missing OpenKodo key: the job re-runs on the backup without starting OpenCode")
+    from policy import openkodo
+
+    reset_files()
+    old = os.environ.get("JOBO_OPENKODO_ENV_FILE")
+    os.environ["JOBO_OPENKODO_ENV_FILE"] = str(d.TMP / "missing-openkodo.env")
+    openkodo.reset_cache()
+    try:
+        spawner = d.Spawner(OK_RUN)  # the primary never starts opencode: only the backup spawns
+        out = d.run_job(spawner, job_id=89300)
+    finally:
+        if old is None:
+            os.environ.pop("JOBO_OPENKODO_ENV_FILE", None)
+        else:
+            os.environ["JOBO_OPENKODO_ENV_FILE"] = old
+        openkodo.reset_cache()
+    check("missing key: OpenCode never started for the primary, the backup answered",
+          spawner.models == [FALLBACK] and out.status == "submitted" and out.model == FALLBACK
+          and not out.may_have_been_sent and not out.usage_limit, str(spawner.models))
+    check("missing key: primary base key blocked, block reason names no key value",
+          ml.blocked_until(ml.block_key(PRIMARY)) is not None
+          and "OPENKODO_API_KEY" in (STATE / ml.BLOCKED_FILE).read_text())
+    reset_files()
+
+
 # --- 5 ------------------------------------------------------------------------------
 
 
@@ -387,10 +459,9 @@ def test_other_model_calls() -> None:
                           module3_cover_pdf_path=None)
     draft = email_apply.EmailDraft(subject="Application", body=f"Hello.\n{d.personal.full_name()}")
     ml.record_limit(PRIMARY, "session limit", stage="apply")
-    with patch.object(llm.opencode_triage, "generate_structured", return_value=draft) as fallback, \
-            patch.object(llm.claude_client, "generate_structured", side_effect=AssertionError("Sonnet is out")):
+    with patch.object(llm.opencode_triage, "generate_structured", return_value=draft) as fallback:
         got = email_apply.compose(job, email_apply.parse_mailto("mailto:jobs@example.org"))
-    check("the application email is written by DeepSeek while Sonnet is out",
+    check("the application email is written by DeepSeek while OpenKodo is out",
           got.subject == "Application" and fallback.call_args.kwargs["model"] == FALLBACK)
 
     session = make_session("email", 1)
@@ -462,7 +533,7 @@ def test_other_model_calls() -> None:
 def main() -> int:
     try:
         for fn in (test_classification_and_reset, test_switch_and_switch_back, test_acted_then_limit, test_both_out,
-                   test_other_model_calls):
+                   test_unavailable_types_switch, test_missing_key_switches, test_other_model_calls):
             fn()
     finally:
         d.agent_driver._JOB = d.agent_driver._JobContext()

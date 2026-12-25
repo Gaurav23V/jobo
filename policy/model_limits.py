@@ -1,21 +1,26 @@
 """Model usage limits, shared by the triage stage (module3) and the apply stage (module4).
 
+Every model step goes through OpenCode: OpenKodo's ``deepseek-v4.1-flash-1214`` (with a
+thinking variant: high for scoring and applying, max for cover letters and the fact-check)
+unless that model is unavailable, then ``opencode-go/deepseek-v4.1-flash``. A step is
+overridable by environment, separately per step (module3 scoring / letters, module4 apply).
 jobo has no usage thresholds of its own and never pauses ahead of a limit. It runs on the
-Sonnet subscription until the model itself says it is out of usage, then switches to the
-fallback model (DeepSeek on the OpenCode Go plan) and comes back when the limit's reset time
-has passed. This module holds what both stages need for that:
+step's primary model until the model itself says it is out of usage (or cannot be used:
+credentials, rate limit, provider error, transport), then switches to the backup model and
+comes back when the limit's reset time has passed. This module holds what both stages need:
 
-  * classifying a limit: an OpenCode `error` event of type provider.quota, provider.go-limit
-    or provider.free-limit (module4/opencode_driver.py), or `claude -p` printing that the
-    subscription is out of usage (module3/claude_client.py);
+  * classifying an unavailable answer: an OpenCode `error` or `retry` event of type
+    provider.quota / provider.go-limit / provider.free-limit (the limits), or provider.auth /
+    provider.rate-limit / provider.internal / provider.transport (unavailable too, never a
+    deadline to wait out);
+  * resolving each step's model with its thinking variant (`-m provider/model#high|max`),
+    and the block-file key (the base model, no variant, so one refused key blocks all levels);
   * reading WHEN the limit resets: `retry-after` / `retryAfterMs` of the error, "resets in
     39m", "resets 3:20am (Asia/Kolkata)". Best effort; otherwise a cool-down
     (JOBO_MODEL_BLOCK_SEC, default 3600 s);
-  * one block file, `<state dir>/claude_blocked_until`, keyed by model id, that every stage
-    and every parallel lane reads and writes under a file lock. The Sonnet subscription is
-    ONE key (`subscription_model()`: the apply primary model when it is a claude-agent/*
-    model, else claude-agent/sonnet), so a limit hit by triage's `claude -p` also makes the
-    apply stage start on DeepSeek, and the other way round;
+  * one block file, `<state dir>/model_blocked_until` (reads the old `claude_blocked_until`
+    when the new name is absent), keyed by model id, that every stage and every parallel lane
+    reads and writes under a file lock;
   * an append-only event log (`model_events.jsonl`, same dir) that `jobo status` and the run
     report read to say when jobo switched models.
 
@@ -40,9 +45,10 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = "claude-agent/sonnet"
+DEFAULT_MODEL = "openkodo/deepseek-v4.1-flash-1214"
 DEFAULT_FALLBACK_MODEL = "opencode-go/deepseek-v4.1-flash"
-BLOCKED_FILE = "claude_blocked_until"
+BLOCKED_FILE = "model_blocked_until"
+LEGACY_BLOCKED_FILE = "claude_blocked_until"  # read-only compatibility with older state dirs
 EVENTS_FILE = "model_events.jsonl"
 DEFAULT_BLOCK_SEC = 3600
 MIN_BLOCK_SEC = 60
@@ -52,41 +58,146 @@ _JUST_PASSED = timedelta(minutes=10)
 QUOTA_ERROR = "provider.quota"
 GO_LIMIT_ERROR = "provider.go-limit"
 FREE_LIMIT_ERROR = "provider.free-limit"
+AUTH_ERROR = "provider.auth"
+RATE_LIMIT_ERROR = "provider.rate-limit"
+INTERNAL_ERROR = "provider.internal"
+TRANSPORT_ERROR = "provider.transport"
 LIMIT_ERROR_TYPES = frozenset({QUOTA_ERROR, GO_LIMIT_ERROR, FREE_LIMIT_ERROR})
-RATE_LIMIT_ERROR = "provider.rate-limit"  # NOT a limit: opencode retries it by itself
+# Everything that means "this model cannot answer now, switch to the backup": the usage
+# limits plus refused credentials, rate limits and provider/transport failures. OpenCode
+# retries rate-limit/internal/transport events forever by itself, so the caller must abort
+# the run on the first one.
+UNAVAILABLE_ERROR_TYPES = LIMIT_ERROR_TYPES | frozenset({
+    AUTH_ERROR, RATE_LIMIT_ERROR, INTERNAL_ERROR, TRANSPORT_ERROR,
+})
+
+# Thinking levels the custom provider understands; they go in the model id as `#variant`.
+KNOWN_THINKING_LEVELS = ("high", "max")
+STEP_ENV = {
+    "scoring": ("JOBO_SCORING_MODEL", "JOBO_SCORING_THINKING", "high"),
+    "letters": ("JOBO_LETTER_MODEL", "JOBO_LETTER_THINKING", "max"),
+    "apply": ("JOBO_APPLY_MODEL", "JOBO_APPLY_THINKING", "high"),
+}
+FALLBACK_MODEL_ENV = "JOBO_APPLY_FALLBACK_MODEL"
+FALLBACK_THINKING_ENV = "JOBO_APPLY_FALLBACK_THINKING"
 
 
 def is_limit_error(error_type: str | None) -> bool:
     return (error_type or "") in LIMIT_ERROR_TYPES
 
 
-# --- which models ----------------------------------------------------------------------
+def is_unavailable_error(error_type: str | None) -> bool:
+    return (error_type or "") in UNAVAILABLE_ERROR_TYPES
+
+
+# --- which models and thinking --------------------------------------------------------
+
+
+def block_key(model: str | None) -> str:
+    """The block-file key of a model: the base id, without the `#variant`."""
+    return (model or "").strip().split("#", 1)[0]
+
+
+def _validate_variant(variant: str, setting: str) -> str:
+    if variant not in KNOWN_THINKING_LEVELS:
+        raise ValueError(
+            f"{setting}={variant!r} is not a known thinking level "
+            f"({', '.join(KNOWN_THINKING_LEVELS)})"
+        )
+    return variant
+
+
+def resolve_model(model_value: str, thinking_setting: str | None, default_thinking: str | None,
+                  *, setting: str = "model", thinking_name: str = "thinking") -> str:
+    """A full `provider/model` id with its `#variant`, from a model value and a thinking
+    setting (None = unset, "" = no variant, "high"/"max" = that level).
+
+    A variant already in the model value is kept unless a non-empty thinking setting names
+    another; an explicitly empty thinking setting drops any variant.
+    """
+    value = (model_value or "").strip()
+    base, has_hash, inline = value.partition("#")
+    base = base.strip()
+    if not base:
+        raise ValueError(f"{setting} names no model")
+    if thinking_setting is not None:
+        chosen = thinking_setting.strip()
+        if not chosen:
+            return base  # explicitly empty: no variant at all
+        return f"{base}#{_validate_variant(chosen, thinking_name)}"
+    if has_hash:
+        inline = inline.strip()
+        if not inline:
+            raise ValueError(f"{setting}={value!r} has an empty thinking variant")
+        return f"{base}#{_validate_variant(inline, setting)}"
+    if default_thinking:
+        return f"{base}#{_validate_variant(default_thinking, thinking_name)}"
+    return base
+
+
+def step_model(step: str) -> str:
+    """The primary model of a step (scoring / letters / apply), with its thinking variant."""
+    model_env, think_env, default_thinking = STEP_ENV[step]
+    value = os.environ.get(model_env, "").strip() or DEFAULT_MODEL
+    return resolve_model(value, os.environ.get(think_env), default_thinking,
+                         setting=model_env, thinking_name=think_env)
+
+
+def fallback_model(step: str = "apply") -> str:
+    """The backup model of a step, with a thinking variant: the fallback setting keeps its
+    own `#variant` when it has one, else JOBO_APPLY_FALLBACK_THINKING wins, else the step's
+    own thinking level (same as its primary model)."""
+    value = os.environ.get(FALLBACK_MODEL_ENV, "").strip() or DEFAULT_FALLBACK_MODEL
+    explicit = os.environ.get(FALLBACK_THINKING_ENV)
+    if explicit is not None:
+        return resolve_model(value, explicit, None, setting=FALLBACK_MODEL_ENV,
+                             thinking_name=FALLBACK_THINKING_ENV)
+    if "#" in value:
+        return resolve_model(value, None, None, setting=FALLBACK_MODEL_ENV,
+                             thinking_name=FALLBACK_THINKING_ENV)
+    _, think_env, default_thinking = STEP_ENV[step]
+    thinking = os.environ.get(think_env)
+    if thinking is None:
+        thinking = default_thinking
+    return resolve_model(value, thinking, None, setting=FALLBACK_MODEL_ENV,
+                         thinking_name=think_env)
 
 
 def primary_model() -> str:
-    return os.environ.get("JOBO_APPLY_MODEL", "").strip() or DEFAULT_MODEL
+    return step_model("apply")
 
 
-def fallback_model() -> str:
-    return os.environ.get("JOBO_APPLY_FALLBACK_MODEL", "").strip() or DEFAULT_FALLBACK_MODEL
+def scoring_model() -> str:
+    return step_model("scoring")
 
 
-def subscription_model() -> str:
-    """The block-file key of the Sonnet subscription, shared by triage and apply."""
-    primary = primary_model()
-    return primary if primary.startswith("claude-agent/") else DEFAULT_MODEL
+def letter_model() -> str:
+    return step_model("letters")
 
 
 def short_name(model: str) -> str:
+    """A plain name for a model id, including old stored ids (claude/sonnet, claude-agent/...)."""
     low = (model or "").lower()
+    if "openkodo" in low:
+        return "OpenKodo"
+    if low.startswith(("claude/", "claude-agent/", "claude-code/")):
+        if "sonnet" in low:
+            return "Sonnet"
+        if "opus" in low:
+            return "Opus"
+        if "haiku" in low:
+            return "Haiku"
+        return "Claude"
     if "sonnet" in low:
         return "Sonnet"
-    if "deepseek" in low:
-        return "DeepSeek"
     if "opus" in low:
         return "Opus"
     if "haiku" in low:
         return "Haiku"
+    if "deepseek" in low:
+        return "DeepSeek"
+    if low.startswith("opencode-go/"):
+        return "OpenCode Go"
     return model or "?"
 
 
@@ -239,7 +350,7 @@ def reset_from_error(error: dict | None, now: datetime | None = None) -> datetim
     return None
 
 
-# --- the Sonnet subscription's own wording (`claude -p`) ------------------------------------
+# --- provider out-of-usage wording printed as text (not an OpenCode error event) ---------
 
 # A Team or Enterprise seat names whose limit it is: "your org's monthly spend limit".
 _OWNER = r"(?:(?:org|organization|team|channel|workspace)'s\s+)?"
@@ -253,13 +364,13 @@ _SUBSCRIPTION_LIMIT_RE = re.compile(
     re.I)
 
 
-def find_subscription_limit(*texts: str | None) -> str | None:
-    """The line of the first text that says the Claude subscription is out of usage, or None.
+def find_usage_limit(*texts: str | None) -> str | None:
+    """The line of the first text that says the provider account is out of usage, or None.
 
-    `claude -p` words this as "You've hit your session limit · resets 3:20am (Asia/Kolkata)"
-    (also weekly/usage), "Claude AI usage limit reached|<epoch>" or "out of extra usage". The
-    exact exit code and stream are not known, so callers pass the envelope `result`, stdout
-    and stderr alike; the match is case-insensitive and treats the curly apostrophe as a plain one."""
+    A provider may word it as "You've hit your session limit · resets 3:20am (Asia/Kolkata)"
+    (also weekly/usage) or "usage limit reached|<epoch>". The exact stream is not known, so
+    callers pass the message, stdout and stderr alike; the match is case-insensitive and
+    treats the curly apostrophe as a plain one."""
     for text in texts:
         if not text:
             continue
@@ -276,7 +387,7 @@ def is_limit_notice(text: str | None) -> bool:
     """True when a short piece of output IS a provider's out-of-usage notice."""
     norm = " ".join(str(text or "").replace("\u2019", "'").split())
     return bool(norm) and len(norm) <= 300 and bool(_NOTICE_RE.match(norm)) \
-        and find_subscription_limit(norm) is not None
+        and find_usage_limit(norm) is not None
 
 
 # --- the shared block file --------------------------------------------------------------------
@@ -325,13 +436,20 @@ def _locked():
                 lock_file.close()
 
 
-def _read_blocked() -> dict:
+def _read_blocked_path(path: Path) -> dict:
     try:
-        data = json.loads((state_dir() / BLOCKED_FILE).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     models = data.get("models") if isinstance(data, dict) else None
     return models if isinstance(models, dict) else {}
+
+
+def _read_blocked() -> dict:
+    models = _read_blocked_path(state_dir() / BLOCKED_FILE)
+    if models:
+        return models
+    return _read_blocked_path(state_dir() / LEGACY_BLOCKED_FILE)
 
 
 def _entry_until(entry) -> datetime | None:
@@ -346,15 +464,18 @@ def _entry_until(entry) -> datetime | None:
 
 def blocked_until(model: str | None = None, now: datetime | None = None) -> datetime | None:
     """When `model` (default: the primary) may be tried again, or None when it is not blocked."""
-    until = _entry_until(_read_blocked().get(model or primary_model()))
+    key = block_key(model or primary_model())
+    until = _entry_until(_read_blocked().get(key))
     return until if until and until > (now or datetime.now(timezone.utc)) else None
 
 
 def block_model(model: str, reason: str, *, seconds: int | None = None,
                 until: datetime | None = None) -> datetime:
-    """Block `model` until the limit's real reset time (`until`, when it could be read), else for
-    `seconds` (default: the JOBO_MODEL_BLOCK_SEC cool-down). At least 60 s, at most a week.
+    """Block `model` (keyed by its base id, no thinking variant) until the limit's real reset
+    time (`until`, when it could be read), else for `seconds` (default: the
+    JOBO_MODEL_BLOCK_SEC cool-down). At least 60 s, at most a week.
     Safe against concurrent writers: the read-modify-write holds a file lock, the replace is atomic."""
+    model = block_key(model)
     now = datetime.now(timezone.utc)
     if until is not None:
         source = "reset time"
@@ -386,7 +507,7 @@ def choose_model(now: datetime | None = None) -> str:
     are blocked, whichever comes back first."""
     primary, fallback = primary_model(), fallback_model()
     p_until = blocked_until(primary, now)
-    if primary == fallback or not p_until:
+    if block_key(primary) == block_key(fallback) or not p_until:
         return primary
     f_until = blocked_until(fallback, now)
     return primary if f_until and f_until > p_until else fallback
@@ -397,16 +518,17 @@ def all_blocked(now: datetime | None = None) -> bool:
     primary, fallback = primary_model(), fallback_model()
     if not blocked_until(primary, now):
         return False
-    return primary == fallback or bool(blocked_until(fallback, now))
+    return block_key(primary) == block_key(fallback) or bool(blocked_until(fallback, now))
 
 
 def other_model(model: str, now: datetime | None = None) -> str | None:
     """The model to switch to from `model` (a limit hit with no action taken), or None when
     there is none: same model configured twice, or the other one is blocked too."""
     primary, fallback = primary_model(), fallback_model()
-    if primary == fallback:
+    if block_key(primary) == block_key(fallback):
         return None
-    target = fallback if model == primary else primary if model == fallback else None
+    key = block_key(model)
+    target = fallback if key == block_key(primary) else primary if key == block_key(fallback) else None
     if target is None or blocked_until(target, now):
         return None
     return target

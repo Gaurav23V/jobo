@@ -30,22 +30,23 @@ How a job runs
     `bitwarden_blocker` in the tool server's state turns the outcome into the
     needs-an-account-password park (see outcome_from_report).
 
-Models (no usage thresholds anywhere: a model is used until it says it is out)
-  JOBO_APPLY_MODEL           default claude-agent/sonnet (the Claude subscription)
+Models (no usage thresholds anywhere: a model is used until it says it is unavailable)
+  JOBO_APPLY_MODEL           default openkodo/deepseek-v4.1-flash-1214, thinking #high
   JOBO_APPLY_FALLBACK_MODEL  default opencode-go/deepseek-v4.1-flash
-  A usage limit (error type provider.quota, provider.go-limit or provider.free-limit) is the
-  model account being out, not the job's fault: the job is not charged. The model is blocked
-  until the reset time the error names, else for JOBO_MODEL_BLOCK_SEC
+  An unavailable model answer (error types provider.quota, provider.go-limit,
+  provider.free-limit, provider.auth, provider.rate-limit, provider.internal,
+  provider.transport; or a missing OpenKodo key) is the model account/credentials being
+  unavailable, not the job's fault: the job is not charged. The base model id (no thinking
+  variant) is blocked until the reset time the error names, else for JOBO_MODEL_BLOCK_SEC
   (policy/model_limits.py, shared with triage); later jobs start on the other model and come
-  back to the primary by themselves once the block passed. The job that hit the limit is
-  re-run at once on the other model (either direction), with a fresh budget, ONLY if the run
-  that was cut off did nothing that could have sent the application: no click, no key press,
-  no slider or upload, no key or mouse press sent by set_field's widget driver (the tool
-  server counts these in its `actions`). Typing alone does not count. A job that did act is
-  never replayed; it is parked as `may_have_been_sent:` (module4/sent_park.py) for a human to
+  back to the primary by themselves once the block passed. The job that hit it is re-run at
+  once on the other model (either direction), with a fresh budget, ONLY if the run that was
+  cut off did nothing that could have sent the application: no click, no key press, no
+  slider or upload, no key or mouse press sent by set_field's widget driver (the tool server
+  counts these in its `actions`). Typing alone does not count. A job that did act is never
+  replayed; it is parked as `may_have_been_sent:` (module4/sent_park.py) for a human to
   check, uncharged. When both models are blocked the runner stops starting jobs and leaves
-  them queued. `provider.rate-limit` is not a usage limit: opencode retries it forever; the
-  deadline ends it as an infrastructure failure ("agent produced no verdict"), also not charged.
+  them queued.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ from datetime import datetime
 from pathlib import Path
 
 from module4 import agent_driver, bitwarden, captcha_walls, submission_audit
-from policy import model_limits
+from policy import model_limits, openkodo
 from policy.model_limits import (  # noqa: F401 - the shared model settings and block file
     BLOCKED_FILE, DEFAULT_BLOCK_SEC, DEFAULT_FALLBACK_MODEL, DEFAULT_MODEL, MAX_BLOCK_SEC,
     QUOTA_ERROR, RATE_LIMIT_ERROR, block_model, block_seconds, blocked_until, choose_model,
@@ -94,15 +95,19 @@ RUNNER_REMOVED_NOTE = (
 )
 CLI_TIMEOUT_SEC = 15
 
-# What the opencode process must never inherit. The model's process gets no vault access and
-# no secret of jobo's own; model-provider credentials (ANTHROPIC_*, OPENAI_*, OPENCODE_* ...)
-# are NOT here: opencode needs them. Names listed here plus any JOBO_* variable whose name
-# says PASSWORD / SECRET / TOKEN (SECRET_JOBO_ENV_RE) are dropped by process_environment.
+# What the opencode process must never inherit. The model's process gets no vault access,
+# no secret of jobo's own and not the OpenKodo API key (it is stored in OpenCode's own
+# credential store instead); other model-provider credentials (ANTHROPIC_*, OPENAI_*,
+# OPENCODE_* ...) are NOT here: opencode needs them. Names listed here plus any JOBO_*
+# variable whose name says PASSWORD / SECRET / TOKEN (SECRET_JOBO_ENV_RE) are dropped by
+# process_environment.
+KEY_ERROR = "openkodo.key"  # a report error type: the OpenKodo key/store is not usable
 STRIPPED_ENV = frozenset(bitwarden.SECRET_ENV_NAMES) | {
     bitwarden.SESSION_FILE_ENV,
     "JOBO_ACCOUNT_PASSWORD",       # retired, but a leftover export must not reach the model
     "JOBO_LINKEDIN_PASSWORD",
     "JOBO_REVIEW_WEBHOOK_SECRET",
+    "OPENKODO_API_KEY",            # reaches OpenCode only via its own sign-in store
 }
 SECRET_JOBO_ENV_RE = re.compile(r"^JOBO_.*(PASSWORD|SECRET|TOKEN)", re.I)
 # Non-secret Bitwarden settings the tool server needs (it does the vault work). Every other *_ENV
@@ -133,11 +138,27 @@ def opencode_binary() -> str | None:
     return str(home) if home.exists() else None
 
 
+def cli_environment() -> dict[str, str]:
+    """Environment for a short `opencode auth list` / `opencode models` query: jobo's secrets
+    (including the OpenKodo key) stay out, and the config carries the OpenKodo provider block
+    (no key in it) so the custom provider and its stored credential are listed."""
+    env = dict(os.environ)
+    for name in list(env):
+        if name in STRIPPED_ENV or SECRET_JOBO_ENV_RE.match(name):
+            env.pop(name, None)
+    env.pop("OPENCODE_CONFIG", None)
+    env.update({
+        "NO_COLOR": "1",
+        "OPENCODE_CONFIG_CONTENT": json.dumps(openkodo.cli_config()),
+    })
+    return env
+
+
 def _cli(binary: str, *args: str) -> tuple[int, str]:
     """(exit code, stdout) of a short opencode CLI query; (-1, reason) when it cannot run."""
     try:
         proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=CLI_TIMEOUT_SEC,
-                              stdin=subprocess.DEVNULL, env={**os.environ, "NO_COLOR": "1"})
+                              stdin=subprocess.DEVNULL, env=cli_environment())
     except (OSError, subprocess.SubprocessError) as e:
         return -1, f"{type(e).__name__}: {e}"
     return proc.returncode, proc.stdout or ""
@@ -166,16 +187,21 @@ def _provider_has_auth(provider: str, have: set[str]) -> bool:
 
 
 def auth_problem(binary: str, model: str | None = None) -> str | None:
-    """Why `model` (default: the primary) cannot be used: no sign-in for its provider."""
+    """Why `model` (default: the primary) cannot be used: no sign-in for its provider, or no
+    usable OpenKodo key (which jobo stores in OpenCode's sign-in store before asking)."""
     model = model or primary_model()
-    code, out = _cli(binary, "auth", "list", "--format", "json")
+    provider = model.split("/", 1)[0]
+    if provider.lower() == openkodo.PROVIDER_ID:
+        problem = openkodo.sync_credential()
+        if problem:
+            return f"OpenKodo is not usable: {problem}"
+    code, out = _cli(binary, "--standalone", "auth", "list", "--format", "json")
     if code != 0:
         return f"`opencode auth list` failed (exit {code}: {out.strip()[:120]}); is opencode installed correctly?"
     have = _provider_ids(out)
     if have is None:
         logger.warning("`opencode auth list --format json` printed something unexpected; not checking sign-in.")
         return None
-    provider = model.split("/", 1)[0]
     if not _provider_has_auth(provider, have):
         return (f"opencode is not signed in for provider {provider!r} (model {model}); run `opencode auth login`"
                 f" (signed in: {', '.join(sorted(have)) or 'nothing'})")
@@ -184,19 +210,34 @@ def auth_problem(binary: str, model: str | None = None) -> str | None:
 
 def model_problem(binary: str, model: str | None = None, setting: str = "JOBO_APPLY_MODEL") -> str | None:
     """`model` (default: the primary) is not one `opencode models` lists; `setting` names the
-    environment variable the message tells the user to fix."""
+    environment variable the message tells the user to fix. Thinking variants (`#high`) are
+    not part of the listed id and are stripped before the lookup."""
     model = model or primary_model()
-    code, out = _cli(binary, "models")
+    base = model_limits.block_key(model)
+    code, out = _cli(binary, "--standalone", "models")
     if code != 0:
         return f"`opencode models` failed (exit {code}: {out.strip()[:120]})"
     listed = {line.strip() for line in out.splitlines() if line.strip()}
-    if listed and model not in listed:
-        return f"model {model!r} is not offered by this opencode (see `opencode models`); fix {setting}"
+    if listed and base not in listed:
+        return f"model {base!r} is not offered by this opencode (see `opencode models`); fix {setting}"
     return None
 
 
+def _resolve(fn, *args) -> tuple[str | None, str]:
+    """(resolved model, problem): a model setting with an unknown thinking level is a problem
+    message, not an exception, for preflight and doctor."""
+    try:
+        return fn(*args), ""
+    except ValueError as e:
+        return None, str(e)
+
+
 def preflight_problem() -> str | None:
-    """Why the apply stage cannot start, or None. First problem wins; nothing here costs a model call."""
+    """Why the apply stage cannot start, or None. First problem wins; nothing here costs a model call.
+
+    The primary model is OpenKodo (stored key + provider sign-in + model listing); when it
+    cannot be used and the fallback is usable, the stage still starts (on the fallback) with
+    a warning, as it does when the primary is blocked."""
     problem = runner_setting_error()
     if problem:
         return problem
@@ -204,17 +245,29 @@ def preflight_problem() -> str | None:
     if not binary:
         return ("the opencode binary was not found (install OpenCode from https://opencode.ai and sign in with "
                 "`opencode auth login`, or set JOBO_OPENCODE_BIN)")
-    problem = auth_problem(binary) or model_problem(binary)
-    if problem:
-        return problem
-    fallback = fallback_model()
-    if fallback != primary_model():
-        extra = auth_problem(binary, fallback) or model_problem(binary, fallback, "JOBO_APPLY_FALLBACK_MODEL")
-        if extra and blocked_until(primary_model()):  # nothing left to run a job on
-            return (f"{primary_model()} is out of usage until {blocked_until(primary_model()).astimezone():%H:%M} "
-                    f"and the fallback cannot be used: {extra}")
-        if extra:  # the fallback is optional: say so, do not stop
-            logger.warning("Fallback model %s is not usable: %s", fallback, extra)
+    primary, err = _resolve(primary_model)
+    if err:
+        return err
+    fallback, err = _resolve(fallback_model)
+    if err:
+        return err
+    primary_problem = auth_problem(binary, primary) or model_problem(binary, primary)
+    fallback_problem = None
+    if model_limits.block_key(fallback) != model_limits.block_key(primary):
+        fallback_problem = auth_problem(binary, fallback) or model_problem(binary, fallback,
+                                                                            "JOBO_APPLY_FALLBACK_MODEL")
+    if primary_problem:
+        if fallback_problem or model_limits.block_key(fallback) == model_limits.block_key(primary):
+            return primary_problem
+        logger.warning("Primary model %s is not usable: %s; the apply stage starts on the fallback %s.",
+                       primary, primary_problem, fallback)
+        return None
+    if fallback_problem:
+        until = blocked_until(primary)
+        if until:  # nothing left to run a job on
+            return (f"{primary} is out of usage until {until.astimezone():%H:%M} "
+                    f"and the fallback cannot be used: {fallback_problem}")
+        logger.warning("Fallback model %s is not usable: %s", fallback, fallback_problem)
     return None
 
 
@@ -248,9 +301,11 @@ def tool_server_command(state_path: Path | str) -> list[str]:
 
 
 def build_config(*, tool_env: dict[str, str], command: list[str] | None = None) -> dict:
-    """The OPENCODE_CONFIG_CONTENT document. Nothing secret goes in it."""
+    """The OPENCODE_CONFIG_CONTENT document. Nothing secret goes in it (the OpenKodo provider
+    block carries no key; the key lives in OpenCode's own sign-in store)."""
     return {
         "$schema": "https://opencode.ai/config.json",
+        **openkodo.provider_config(),
         "mcp": {"jobo": {
             "type": "local",
             "command": command or tool_server_command(tool_env.get("JOBO_TOOL_STATE", "")),
@@ -567,19 +622,20 @@ def apply_event(report: RunReport, event: dict) -> None:
         err = event.get("error") or {}
         report.error_type = str(err.get("type") or "error")
         report.error_message = str(err.get("message") or "")[:300]
-        if model_limits.is_limit_error(report.error_type) \
-                or model_limits.find_subscription_limit(report.error_message):
+        if model_limits.is_unavailable_error(report.error_type) \
+                or model_limits.find_usage_limit(report.error_message):
             _note_limit(report, err, report.error_message or report.error_type)
     elif kind == "retry":
         err = event.get("error") or {}
         message = str(err.get("message") or "")[:300]
-        if model_limits.is_limit_error(err.get("type")) or model_limits.is_limit_notice(message):
-            report.error_type = str(err.get("type") or "error")
+        etype = str(err.get("type") or "error")
+        if model_limits.is_unavailable_error(etype) or model_limits.is_limit_notice(message) \
+                or model_limits.find_usage_limit(message):
+            report.error_type = etype
             report.error_message = message
-            _note_limit(report, err, message or report.error_type)
-        elif err.get("type") == RATE_LIMIT_ERROR:
-            report.rate_limit_retries += 1
-            report.error_message = message
+            if etype == RATE_LIMIT_ERROR:
+                report.rate_limit_retries += 1
+            _note_limit(report, err, message or etype)
 
 
 def _note_limit(report: RunReport, error: dict, reason: str) -> None:
@@ -589,12 +645,12 @@ def _note_limit(report: RunReport, error: dict, reason: str) -> None:
 
 def _note_silent_limit(report: RunReport) -> None:
     """A run that ended with no verdict and no `error` event may still be a limit: the
-    provider's notice as the whole answer (subscription models) or on stderr with no step run.
-    Without this the model is not blocked and every later job starts on it again."""
+    provider's notice as the whole answer, or on stderr with no step run. Without this the
+    model is not blocked and every later job starts on it again."""
     if report.result or report.error_type or report.ended != "eof":
         return
     notice = ""
-    if report.model.startswith("claude-agent/") and model_limits.is_limit_notice(report.last_text):
+    if model_limits.is_limit_notice(report.last_text):
         notice = report.last_text
     elif not report.steps and not report.tool_calls:
         lines = [l for l in report.stderr_tail.splitlines() if model_limits.is_limit_notice(l)]
@@ -648,6 +704,16 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
         report.error_type = "opencode.missing"
         report.error_message = "the opencode binary was not found (set JOBO_OPENCODE_BIN or install it)"
         return report
+    if model.startswith(f"{openkodo.PROVIDER_ID}/"):
+        problem = openkodo.sync_credential()
+        if problem:
+            # No OpenKodo key/credential store: the model is unavailable before any process
+            # starts. The caller blocks it, uncharged, and switches to the backup.
+            report.ended = "eof"
+            report.error_type = KEY_ERROR
+            report.error_message = submission_audit.safe_text(problem)[:300]
+            report.limit_reason = report.error_message
+            return report
     work_dir.mkdir(parents=True, exist_ok=True)
     cwd, config_dir = work_dir / "cwd", work_dir / "config"
     cwd.mkdir(exist_ok=True)
@@ -803,6 +869,22 @@ def _bitwarden_blocker(state: dict | None) -> tuple[str, str] | None:
     return clean(raw.get("host"), 100) or "this site", reason
 
 
+def _limit_description(report: RunReport) -> str:
+    """Plain words for WHY the model is unavailable, from the last error type."""
+    etype = report.error_type
+    if etype == KEY_ERROR:
+        return "the OpenKodo key or its OpenCode sign-in store is not usable"
+    if etype == model_limits.AUTH_ERROR:
+        return f"the model provider refused the credentials ({etype})"
+    if etype == model_limits.RATE_LIMIT_ERROR:
+        return f"the model provider rate limited the request ({etype})"
+    if etype == model_limits.INTERNAL_ERROR:
+        return f"the model provider failed with an internal error ({etype})"
+    if etype == model_limits.TRANSPORT_ERROR:
+        return f"the model provider could not be reached ({etype})"
+    return "the model provider says the account is out of usage (hit your usage limit)"
+
+
 def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int,
                         switched_from: str = "") -> agent_driver.ApplyOutcome:
     """Turn a finished run into the ApplyOutcome the runner expects."""
@@ -820,8 +902,8 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
         outcome = agent_driver.ApplyOutcome("stuck", f"agent timed out after {timeout_sec}s (no verdict printed)" + note)
     elif report.limit_hit:
         outcome = agent_driver.ApplyOutcome(
-            "stuck", "agent produced no verdict; the model provider says the account is out of usage "
-                     f"(hit your usage limit) on {report.model}: {report.limit_reason}" + note)
+            "stuck", "agent produced no verdict; model provider unavailable: "
+                     f"{_limit_description(report)} on {report.model}: {report.limit_reason}" + note)
     elif report.error_type:
         outcome = agent_driver.ApplyOutcome(
             "stuck", f"agent produced no verdict; model provider error {report.error_type}: "

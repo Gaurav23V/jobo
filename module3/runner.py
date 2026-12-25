@@ -1,10 +1,10 @@
 """Orchestrate Module 3 triage: fit call, then a cover letter when applying.
 
-Phase 1 (fit) runs in parallel via a thread pool of `claude -p` subprocesses
-(see module3/llm.py for the backend switch); results are persisted by the main
-thread only. Phase 2 (cover letters) runs sequentially afterwards so pandoc and
-DB writes stay simple and safe. The resume is never written here: every
-application uploads the one final resume (policy/personal.py).
+Phase 1 (fit) runs in parallel via a thread pool of OpenCode processes
+(see module3/llm.py for the OpenKodo / backup model switch); results are persisted
+by the main thread only. Phase 2 (cover letters) runs sequentially afterwards so
+pandoc and DB writes stay simple and safe. The resume is never written here:
+every application uploads the one final resume (policy/personal.py).
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from sqlalchemy.orm import Session
 
 from db.models import JobModel
 from module3 import (
-    claude_client,
     constants,
     context_loader,
     exclusions,
@@ -35,17 +34,12 @@ from module3 import (
     scoring_prep,
 )
 from policy import location_rules, personal
-from module3.claude_auth import AUTH_EXIT, FIX_HINT, ClaudeAuthError
 from module3.llm import ModelsOutOfUsage
 from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput
 from module4 import persist as apply_persist
 from module4 import preflight
 
 logger = logging.getLogger(__name__)
-
-# Stop the stage after this many Claude authentication failures (GHO-77): the
-# login is gone and every further call fails the same way.
-AUTH_FAILURE_LIMIT = 3
 
 # `jobo triage` exit status when both models are out of usage and the stage stopped early.
 MODELS_OUT_EXIT = 6
@@ -68,18 +62,12 @@ class Module3Result:
     phase2_closed: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
-    llm_usage: str = ""
-    # GHO-77: calls that failed on the Claude login, jobs left untouched once
-    # the stage stopped on it, and the stop reason (empty = did not stop).
-    auth_failures: int = 0
-    auth_skipped: int = 0
-    auth_error: str = ""
-    # Both the Sonnet subscription and the fallback model are out of usage: the stage stopped
+    # Both the step's primary model and the backup model are unavailable: the stage stopped
     # early, `models_out` says who is blocked until when, `limit_skipped` jobs stay unscored
     # (or without a cover letter) for the next run.
     limit_skipped: int = 0
     models_out: str = ""
-    # Jobs scored this run per model ("claude/sonnet", "opencode-go/deepseek-v4.1-flash").
+    # Jobs scored this run per model (full id incl. thinking variant).
     model_counts: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -93,20 +81,14 @@ class Module3Result:
 
 @dataclass
 class TriageHealth:
-    label: str  # OK, FAILED, FAILED (claude_auth), STOPPED (models out of usage)
-    exit_code: int  # 0, 4, claude_auth.AUTH_EXIT, MODELS_OUT_EXIT
+    label: str  # OK, FAILED, STOPPED (models out of usage)
+    exit_code: int  # 0, 4, MODELS_OUT_EXIT
     reasons: list[str] = field(default_factory=list)
 
 
 def triage_health(result: Module3Result) -> TriageHealth:
-    """The stage verdict from its own counters (GHO-77: 154 of 154 failed and
-    the pipeline still printed "=== triage OK ===")."""
-    if result.auth_error:
-        return TriageHealth("FAILED (claude_auth)", AUTH_EXIT, [
-            f"Claude can't authenticate: {result.auth_error[:300]}",
-            f"stopped after {result.auth_failures} auth failure(s); {result.auth_skipped} job(s) "
-            f"left for the next run; {FIX_HINT}",
-        ])
+    """The stage verdict from its own counters (a stage where every call failed must not
+    print "=== triage OK ===")."""
     if result.models_out:
         return TriageHealth("STOPPED (models out of usage)", MODELS_OUT_EXIT, [
             result.models_out[:300],
@@ -114,7 +96,7 @@ def triage_health(result: Module3Result) -> TriageHealth:
         ])
     if result.failed and not result.succeeded:
         return TriageHealth("FAILED", 4, [
-            f"every Claude call failed ({result.failed} of {result.failed}); nothing was triaged",
+            f"every model call failed ({result.failed} of {result.failed}); nothing was triaged",
         ])
     return TriageHealth("OK", 0)
 
@@ -246,8 +228,6 @@ def run_module3(
     )
     check_system = prompts.letter_check_system()
 
-    last_auth_error = ""
-
     # ---------------- Phase 1: fit decisions in parallel ----------------
     to_fit = []
     apply_jobs = []
@@ -314,41 +294,28 @@ def run_module3(
                 system_instruction=fit_system,
                 user_text=prompts.fit_user_prompt(job_bundle=bundle),
                 response_model=FitDecisionOutput,
-                model=llm.fit_model(),
+                purpose="scoring",
             )
             return jid, company, url, fit, fit_model
 
         done = 0
         with ThreadPoolExecutor(max_workers=_workers()) as ex:
-            # Run one call on its own first: it stores the shared system prompt
-            # in the cache, so the parallel calls after it read it back cheaply
-            # instead of all twelve writing it at once. While those warm-up
-            # calls fail on the Claude login, keep going one at a time, so a
-            # dead login costs AUTH_FAILURE_LIMIT calls, not one per job.
+            # Run one call on its own first: it warms the shared prompt, and while both
+            # models are out it stops the stage after one call instead of starting many.
             futures = {}
             submitted = 0
-            warm_auth_failures = 0
             warm_models_out = False
-            while submitted < len(tasks):
-                warm = ex.submit(do_fit, tasks[submitted])
-                futures[warm] = tasks[submitted][0]
-                submitted += 1
-                wait([warm])
-                if isinstance(warm.exception(), ModelsOutOfUsage):
-                    warm_models_out = True  # both models are out: nothing else is started
-                    break
-                if not isinstance(warm.exception(), ClaudeAuthError):
-                    break
-                warm_auth_failures += 1
-                if warm_auth_failures >= AUTH_FAILURE_LIMIT:
-                    break
+            warm = ex.submit(do_fit, tasks[submitted])
+            futures[warm] = tasks[submitted][0]
+            submitted += 1
+            wait([warm])
+            if isinstance(warm.exception(), ModelsOutOfUsage):
+                warm_models_out = True  # both models are out: nothing else is started
             if warm_models_out:
                 result.limit_skipped += len(tasks) - submitted
-            elif warm_auth_failures < AUTH_FAILURE_LIMIT:
+            else:
                 futures.update({ex.submit(do_fit, task): task[0] for task in tasks[submitted:]})
                 submitted = len(tasks)
-            if not warm_models_out:
-                result.auth_skipped += len(tasks) - submitted
             for fut in as_completed(futures):
                 jid = futures[fut]
                 try:
@@ -356,8 +323,6 @@ def run_module3(
                 except CancelledError:
                     if result.models_out:
                         result.limit_skipped += 1
-                    else:
-                        result.auth_skipped += 1
                     continue
                 except ModelsOutOfUsage as e:
                     # Both models are out of usage: stop the stage. Calls already running
@@ -371,14 +336,6 @@ def run_module3(
                             other.cancel()
                     continue
                 except Exception as e:
-                    if isinstance(e, ClaudeAuthError):
-                        result.auth_failures += 1
-                        last_auth_error = str(e)
-                        if result.auth_failures >= AUTH_FAILURE_LIMIT and not result.auth_error:
-                            result.auth_error = str(e)
-                            # Calls already running finish; queued ones never start.
-                            for other in futures:
-                                other.cancel()
                     # A failed LLM call can leave the SQLite session in a bad
                     # state; roll back so later jobs aren't poisoned by it.
                     session.rollback()
@@ -435,12 +392,6 @@ def run_module3(
         result.phase1_run = done
 
     # ---------------- Phase 2: cover letters, sequential ----------------
-    if result.auth_error and apply_jobs:
-        logger.warning(
-            "Claude can't authenticate; skipping cover letters for %s job(s).", len(set(apply_jobs))
-        )
-        result.auth_skipped += len(set(apply_jobs))
-        apply_jobs = []
     if result.models_out and apply_jobs:
         logger.warning(
             "Both models are out of usage; skipping cover letters for %s job(s).", len(set(apply_jobs))
@@ -452,9 +403,6 @@ def run_module3(
         if jid in seen:
             continue
         seen.add(jid)
-        if result.auth_error:
-            result.auth_skipped += 1
-            continue
         if result.models_out:
             result.limit_skipped += 1
             continue
@@ -554,6 +502,7 @@ def run_module3(
                     project_excerpts=project_excerpts,
                 ),
                 response_model=CoverLetterOutput,
+                purpose="letters",
             )
             attempts = 1
             problems = letter_problems(letter.cover_letter or "")
@@ -569,6 +518,7 @@ def run_module3(
                             job_bundle=bundle,
                         ),
                         response_model=CoverLetterCheckOutput,
+                        purpose="letters",
                     )
                     if verdict.supported and not verdict.problems:
                         break
@@ -593,6 +543,7 @@ def run_module3(
                         problems=problems,
                     ),
                     response_model=CoverLetterOutput,
+                    purpose="letters",
                 )
                 attempts += 1
                 problems = letter_problems(letter.cover_letter or "")
@@ -600,15 +551,6 @@ def run_module3(
             # Stop the stage: this job keeps its fit score and gets its cover letter next run.
             result.models_out = e.reason
             result.limit_skipped += 1
-            continue
-        except ClaudeAuthError as e:
-            result.failed += 1
-            result.auth_failures += 1
-            last_auth_error = str(e)
-            result.errors.append(f"job_id={jid} url={fresh.job_url}: cover letter: {e}")
-            logger.warning("Cover letter failed for job_id=%s: %s", jid, e)
-            if result.auth_failures >= AUTH_FAILURE_LIMIT:
-                result.auth_error = str(e)
             continue
         except Exception as e:
             result.failed += 1
@@ -648,16 +590,6 @@ def run_module3(
             logger.warning("Failed to write manifest for job_id=%s: %s", jid, e)
         result.phase2_run += 1
 
-    if result.auth_failures and not result.auth_error and not result.succeeded \
-            and result.auth_failures == result.failed:
-        # Fewer jobs than AUTH_FAILURE_LIMIT, every one of them on the login.
-        result.auth_error = last_auth_error
-    if result.auth_error:
-        logger.error(
-            "Claude can't authenticate (claude_auth): stopped after %s auth failure(s), "
-            "%s job(s) left for the next run.", result.auth_failures, result.auth_skipped,
-        )
-
     if result.models_out:
         logger.error(
             "Triage stopped early: %s; %s job(s) left unscored for the next run.",
@@ -669,9 +601,4 @@ def run_module3(
             ", ".join(f"{m}={n}" for m, n in sorted(result.model_counts.items())),
         )
 
-    if llm.backend() == "claude":
-        usage = claude_client.usage_snapshot()
-        if usage.calls:
-            result.llm_usage = usage.summary()
-            logger.info("Module 3 LLM usage: %s", result.llm_usage)
     return result
