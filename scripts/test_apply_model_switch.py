@@ -71,6 +71,16 @@ def quota_limit(reset: str = "") -> list[str]:
                        status=429)]
 
 
+def short_429(message: str = "Concurrency limit reached for this API key", code: str = "concurrency_limit",
+              retry_after_ms: int = 1000) -> list[str]:
+    """OpenCode's short-429 retry events (provider.rate-limit + provider body + retryAfterMs)."""
+    err = {"type": "provider.rate-limit", "message": message, "status": 429,
+           "retryAfterMs": retry_after_ms,
+           "response": {"body": json.dumps({"error": {"message": message, "type": "rate_limit_error",
+                                                         "code": code}})}}
+    return [json.dumps({"type": "retry", "error": err})] * 3
+
+
 def reset_files() -> None:
     for name in (ml.BLOCKED_FILE, ml.EVENTS_FILE):
         (STATE / name).unlink(missing_ok=True)
@@ -99,25 +109,46 @@ def test_classification_and_reset() -> None:
         od.apply_event(report, json.loads(error_line(kind, "refused")))  # by its type, whatever it says
         check(f"{kind} is a usage limit", report.limit_hit, report.error_type)
     for kind in ("provider.quota", "provider.go-limit", "provider.free-limit", "provider.auth",
-                 "provider.rate-limit", "provider.internal", "provider.transport"):
+                 "provider.internal", "provider.transport"):
         report = od.RunReport(model=PRIMARY)
         od.apply_event(report, json.loads(error_line(kind, "refused")))
         check(f"{kind} error is unavailable (a limit for the driver)", report.limit_hit, report.error_type)
+    report = od.RunReport(model=PRIMARY)
+    od.apply_event(report, json.loads(json.dumps({"type": "error", "error": {
+        "type": "provider.rate-limit", "message": "Rate limit reached", "retryAfterMs": 300000}})))
+    check("a long rate-limit error (retry-after > 60 s) is unavailable", report.limit_hit, report.error_type)
+    report = od.RunReport(model=PRIMARY)
+    od.apply_event(report, json.loads(json.dumps({"type": "error", "error": {
+        "type": "provider.rate-limit", "message": "Concurrency limit reached", "status": 429,
+        "retryAfterMs": 1000,
+        "response": {"body": json.dumps({"error": {"code": "concurrency_limit"}})}}})))
+    check("a short rate-limit error is busy, not a usage limit",
+          report.rate_busy and not report.limit_hit, report.error_type)
     for kind in ("provider.unknown", "provider.no-route"):
         report = od.RunReport(model=PRIMARY)
         od.apply_event(report, json.loads(error_line(kind, "something broke")))
         check(f"a {kind} error is not a limit", not report.limit_hit)
     report = od.RunReport(model=PRIMARY)
     ev = {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Rate limit reached",
-                                     "retryAfterMs": 30000}}
+                                     "retryAfterMs": 300000}}
     for _ in range(3):
         od.apply_event(report, ev)
-    check("three rate-limit retries are unavailable with the reset time (never waited out)",
+    check("three long rate-limit retries are unavailable with the reset time (never waited out)",
           report.limit_hit and report.limit_until is not None and report.error_type == "provider.rate-limit",
           report.error_type)
     report = od.RunReport(model=PRIMARY)
     od.apply_event(report, ev)
-    check("one transient rate-limit retry is not a limit", not report.limit_hit, report.error_type)
+    check("one long rate-limit retry is a limit at once (OpenCode would wait the long retry-after)",
+          report.limit_hit, report.error_type)
+    report = od.RunReport(model=PRIMARY)
+    ev_short = {"type": "retry", "error": {"type": "provider.rate-limit", "message": "Concurrency limit reached",
+                                           "status": 429, "retryAfterMs": 1000,
+                                           "response": {"body": json.dumps({"error": {"code": "concurrency_limit"}})}}}
+    for _ in range(3):
+        od.apply_event(report, ev_short)
+    check("three short 429 retries are busy (not a usage limit, no block)",
+          report.rate_busy and not report.limit_hit and report.rate_busy_retry_after == 1.0,
+          f"{report.rate_busy} {report.limit_reason}")
     report = od.RunReport(model=PRIMARY)
     ev2 = {"type": "retry", "error": {"type": "provider.rate-limit",
                                       "message": "You've hit your weekly limit · resets 5pm"}}
@@ -401,8 +432,8 @@ def test_unavailable_types_switch() -> None:
         ("401 auth", [error_line("provider.auth", "invalid key", status=401)]),
         ("403 auth", [error_line("provider.auth", "forbidden", status=403)]),
         ("402 quota", [error_line("provider.quota", "payment required", status=402)]),
-        ("429 rate-limit", [json.dumps({"type": "retry", "error": {"type": "provider.rate-limit",
-                                                                   "message": "slow down", "retryAfterMs": 30000}})] * 3),
+        ("429 rate-limit (long)", [json.dumps({"type": "retry", "error": {"type": "provider.rate-limit",
+                                                                   "message": "slow down", "retryAfterMs": 300000}})] * 3),
         ("500 internal", [json.dumps({"type": "retry", "error": {"type": "provider.internal",
                                                                  "message": "server error", "retryAfterMs": 10000}})] * 3),
         ("connection refused", [json.dumps({"type": "retry", "error": {"type": "provider.transport",
@@ -537,10 +568,63 @@ def test_other_model_calls() -> None:
     reset_files()
 
 
+def test_short_429_busy() -> None:
+    print("\n[4d] short 429 (concurrency_limit / short retry-after): wait and retry, never a usage block")
+    reset_files()
+    busy = short_429()
+    sleeps: list[float] = []
+    with patch("module4.opencode_driver.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        spawner = d.Spawner({"lines": busy, "state": d.NO_ACTIONS}, OK_RUN)
+        out = d.run_job(spawner, job_id=89400)
+    check("short 429 once: the same model is retried after a short wait and succeeds, nothing blocked",
+          spawner.models == [PRIMARY, PRIMARY] and out.status == "submitted" and out.model == PRIMARY
+          and len(sleeps) == 1 and 1.0 <= sleeps[0] <= 10.0
+          and ml.blocked_until(ml.block_key(PRIMARY)) is None,
+          f"{spawner.models} {out.status} sleeps={sleeps}")
+
+    reset_files()
+    sleeps.clear()
+    with patch("module4.opencode_driver.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        spawner = d.Spawner(*[{"lines": busy, "state": d.NO_ACTIONS} for _ in range(11)], OK_RUN)
+        out = d.run_job(spawner, job_id=89401)
+    check("persistent short 429: 11 tries on the primary with patient growing waits (minutes), then the backup for this job, nothing blocked",
+          spawner.models == [PRIMARY] * 11 + [FALLBACK] and out.status == "submitted" and out.model == FALLBACK
+          and len(sleeps) == 10 and all(a < b for a, b in zip(sleeps[:4], sleeps[1:5]))
+          and sum(sleeps) >= 180 and max(sleeps) <= 61
+          and ml.blocked_until(ml.block_key(PRIMARY)) is None
+          and ml.blocked_until(ml.block_key(FALLBACK)) is None,
+          f"{spawner.models} sleeps={sleeps}")
+
+    reset_files()
+    sleeps.clear()
+    with patch("module4.opencode_driver.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        spawner = d.Spawner({"lines": busy, "state": d.acted(click_button=1)})
+        out = d.run_job(spawner, job_id=89402)
+    check("short 429 after an action: never re-run, parked may_have_been_sent, uncharged, nothing blocked",
+          spawner.models == [PRIMARY] and out.may_have_been_sent and out.usage_limit
+          and "busy" in out.detail.lower() and "may already have been sent" in out.detail
+          and ml.blocked_until(ml.block_key(PRIMARY)) is None, out.detail[:120])
+
+    reset_files()
+    sleeps.clear()
+    with patch("module4.opencode_driver.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        spawner = d.Spawner(*[{"lines": busy, "state": d.NO_ACTIONS} for _ in range(22)])
+        out = d.run_job(spawner, job_id=89403)
+    check("both models busy on short 429: stuck, uncharged, nothing blocked",
+          spawner.models == [PRIMARY] * 11 + [FALLBACK] * 11 and out.status == "stuck"
+          and out.usage_limit and not out.may_have_been_sent
+          and len(sleeps) == 20 and sum(sleeps) >= 360
+          and ml.blocked_until(ml.block_key(PRIMARY)) is None
+          and ml.blocked_until(ml.block_key(FALLBACK)) is None,
+          f"{spawner.models} {out.status} {out.detail[:80]}")
+    reset_files()
+
+
 def main() -> int:
     try:
         for fn in (test_classification_and_reset, test_switch_and_switch_back, test_acted_then_limit, test_both_out,
-                   test_unavailable_types_switch, test_missing_key_switches, test_other_model_calls):
+                   test_unavailable_types_switch, test_missing_key_switches, test_other_model_calls,
+                   test_short_429_busy):
             fn()
     finally:
         d.agent_driver._JOB = d.agent_driver._JobContext()

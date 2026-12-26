@@ -64,12 +64,13 @@ INTERNAL_ERROR = "provider.internal"
 TRANSPORT_ERROR = "provider.transport"
 LIMIT_ERROR_TYPES = frozenset({QUOTA_ERROR, GO_LIMIT_ERROR, FREE_LIMIT_ERROR})
 # Everything that means "this model cannot answer now, switch to the backup": the usage
-# limits plus refused credentials, rate limits and provider/transport failures. OpenCode
-# retries rate-limit/internal/transport events forever by itself, so the caller must abort
-# the run on the first one.
+# limits plus refused credentials, long rate limits and provider/transport failures. OpenCode
+# retries rate-limit/internal/transport events by itself; a short 429 (concurrency_limit or
+# retry-after up to SHORT_RATE_LIMIT_MAX_SEC) is a wait-and-retry signal, not a switch.
 UNAVAILABLE_ERROR_TYPES = LIMIT_ERROR_TYPES | frozenset({
     AUTH_ERROR, RATE_LIMIT_ERROR, INTERNAL_ERROR, TRANSPORT_ERROR,
 })
+SHORT_RATE_LIMIT_MAX_SEC = 60
 
 # Thinking levels the custom provider understands; they go in the model id as `#variant`.
 KNOWN_THINKING_LEVELS = ("high", "max")
@@ -88,6 +89,50 @@ def is_limit_error(error_type: str | None) -> bool:
 
 def is_unavailable_error(error_type: str | None) -> bool:
     return (error_type or "") in UNAVAILABLE_ERROR_TYPES
+
+
+def is_short_rate_limit(error: dict | None) -> bool:
+    """True for a 429 that means "busy right now, wait a moment", not "out of usage".
+
+    OpenCode reports every 429 as provider.rate-limit with the provider's response body
+    attached. A concurrency-limit 429 (code/body says concurrency_limit or concurrency limit),
+    or any 429 whose retry-after is missing or at most SHORT_RATE_LIMIT_MAX_SEC, is transient:
+    callers retry the same model with a short growing wait and jitter before using the backup.
+    A 429 that says the account is out of usage/quota/credit, or a retry-after longer than
+    that, is a real limit and stays unavailable.
+    """
+    if not isinstance(error, dict):
+        return False
+    if str(error.get("type") or "") != RATE_LIMIT_ERROR:
+        return False
+    message = str(error.get("message") or "")
+    response = _as_dict(error.get("response"))
+    body_raw = response.get("body")
+    body_text = body_raw if isinstance(body_raw, str) else json.dumps(body_raw or {})
+    text = f"{message} {body_text}"
+    if find_usage_limit(text) or is_limit_notice(message):
+        return False
+    low = text.lower()
+    if any(word in low for word in ("quota", "usage limit", "insufficient_quota", "insufficient credit",
+                                    "out of credit", "payment required", "billing", "credit balance",
+                                    "credits", "exhausted")):
+        return False
+    if "concurrency_limit" in low or "concurrency limit" in low:
+        return True
+    until = reset_from_error(error)
+    if until is not None:
+        seconds = (until - datetime.now(timezone.utc)).total_seconds()
+        return seconds <= SHORT_RATE_LIMIT_MAX_SEC
+    # Reset wording only in a nested body message or a raw HTTP header text.
+    now = datetime.now(timezone.utc)
+    parsed = parse_reset_text(text, now)
+    if parsed is not None and (parsed - now).total_seconds() > SHORT_RATE_LIMIT_MAX_SEC:
+        return False
+    header = re.search(r"retry-after[\"']?\s*[:=]\s*[\"']?(\d+)", text, re.I)
+    if header and float(header.group(1)) > SHORT_RATE_LIMIT_MAX_SEC:
+        return False
+    # A plain 429 without a retry-after says nothing about the account being out of usage.
+    return error.get("status") in (429, "429", None)
 
 
 # --- which models and thinking --------------------------------------------------------

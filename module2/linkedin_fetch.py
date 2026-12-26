@@ -12,7 +12,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from module2.jsonld import StructuredJob, structured_from_html
 from module2.linkedin_guest import criteria_employment_type
-from policy import host, quiet_browser
+from policy import host, quiet_browser, work_mode
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,9 @@ class ExtractedPageText:
     structured: Optional[StructuredJob] = None
     # LinkedIn's "Employment type" job criterion, verbatim; None on pages without it.
     employment_type: Optional[str] = None
+    # LinkedIn's own work-mode label near the title (Remote / Hybrid / On-site);
+    # None when the signed-in page has none (signed out, unreadable, other layout).
+    work_mode: Optional[str] = None
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -252,6 +255,15 @@ def _missing_scrape_fields(
     return missing
 
 
+def _page_work_mode(page: Page) -> Optional[str]:
+    """The job's own work-mode label from the rendered page (shared JS), or None."""
+    try:
+        raw = page.evaluate(work_mode.WORK_MODE_JS)
+    except Exception:
+        return None
+    return work_mode.normalize_label(raw) or None
+
+
 def _page_facts(page: Page) -> tuple[Optional[StructuredJob], Optional[str]]:
     """(JSON-LD JobPosting, employment-type criterion) from the rendered HTML.
 
@@ -268,7 +280,9 @@ def _page_facts(page: Page) -> tuple[Optional[StructuredJob], Optional[str]]:
 
 
 def _from_structured(
-    sj: StructuredJob, employment_type: Optional[str] = None
+    sj: StructuredJob,
+    employment_type: Optional[str] = None,
+    work_mode_label: Optional[str] = None,
 ) -> ExtractedPageText:
     return ExtractedPageText(
         title=sj.title,
@@ -277,6 +291,7 @@ def _from_structured(
         description=sj.description,
         structured=sj,
         employment_type=employment_type,
+        work_mode=work_mode_label,
     )
 
 
@@ -290,6 +305,7 @@ def _fill_from_guest(
     fetch=None,
     structured: Optional[StructuredJob] = None,
     employment_type: Optional[str] = None,
+    work_mode_label: Optional[str] = None,
 ) -> Optional[ExtractedPageText]:
     """Complete a partial browser scrape from LinkedIn's guest endpoint.
 
@@ -323,6 +339,8 @@ def _fill_from_guest(
         **merged,
         structured=structured,
         employment_type=employment_type or getattr(guest, "employment_type", None),
+        # The guest page has no signed-in label: only the signed-in page's label carries.
+        work_mode=work_mode_label,
     )
 
 
@@ -470,13 +488,19 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
         company: Optional[str] = None
         location: Optional[str] = None
         description: Optional[str] = None
+        work_mode_label: Optional[str] = None
 
         for attempt in range(1, _SCRAPE_COMPLETE_MAX_ATTEMPTS + 1):
+            # LinkedIn's work-mode label is read from the job's own top card on the
+            # rendered signed-in page (the shared JS scopes it; similar jobs are excluded).
+            label = work_mode_label or _page_work_mode(page)
+            if label:
+                work_mode_label = label
             # A JobPosting embedded in the page beats the CSS scrape: exact values, no waiting.
             sj, employment_type = _page_facts(page)
             if sj is not None and sj.is_complete():
                 logger.info("LinkedIn page carries complete JSON-LD url=%s", job_url)
-                return _from_structured(sj, employment_type)
+                return _from_structured(sj, employment_type, work_mode_label)
             title = _linkedin_title_text(page) or (sj.title if sj else None)
             company = _linkedin_company_text(page) or (sj.company if sj else None)
             location = _linkedin_location_text(page) or (sj.location if sj else None)
@@ -497,6 +521,7 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
                     description=description,
                     structured=sj,
                     employment_type=employment_type,
+                    work_mode=work_mode_label,
                 )
 
             miss = ",".join(missing)
@@ -509,6 +534,7 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
                     description,
                     structured=sj,
                     employment_type=employment_type,
+                    work_mode_label=work_mode_label,
                 )
                 if filled is not None:
                     return filled
@@ -527,6 +553,7 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
                     company=company,
                     location=location,
                     description=description,
+                    work_mode=work_mode_label,
                 )
 
             delay_ms = _SCRAPE_RETRY_DELAYS_MS[attempt - 1]

@@ -490,9 +490,18 @@ def test_rate_limit_and_errors():
           spawner.models == [PRIMARY] and out.status == "submitted" and od.blocked_until(PRIMARY) is None,
           f"{spawner.models} {out.status} {out.detail[:80]}")
     spawner = Spawner({"lines": rl, "hang": True}, ok_run)
-    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
+    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1), \
+            patch("module4.opencode_driver.time.sleep"):
         out = run_job(spawner, job_id=88020)
-    check("a rate-limit retry is unavailable: the run is killed at once and the job re-runs on the backup",
+    check("a short 429 retry (retry-after 2 s): the run is stopped and the SAME model is retried, submitted, not blocked",
+          spawner.models == [PRIMARY, PRIMARY] and spawner.procs[0].killed and out.status == "submitted"
+          and out.model == PRIMARY and od.blocked_until(PRIMARY) is None, f"{spawner.models} {out.detail[:80]}")
+    unblock()
+    long_rl = [l.replace('"retryAfterMs":2000', '"retryAfterMs":300000') for l in rl]
+    spawner = Spawner({"lines": long_rl, "hang": True}, ok_run)
+    with patch.object(agent_driver, "AGENT_TIMEOUT_FIRST_SEC", 1):
+        out = run_job(spawner, job_id=88023)
+    check("a long rate-limit retry (>60 s) is unavailable: killed and the job re-runs on the backup",
           spawner.models == [PRIMARY, FALLBACK] and spawner.procs[0].killed, str(spawner.models))
     check("... the backup's verdict is the job's and the primary is blocked",
           out.status == "submitted" and out.model == FALLBACK and od.blocked_until(PRIMARY) is not None, out.detail)
@@ -589,6 +598,47 @@ def test_quota_and_fallback():
     check("with the fallback as the only model there is no second run, and it is parked after acting",
           spawner.models == [FALLBACK] and out.usage_limit and out.may_have_been_sent, out.detail)
     unblock()
+
+
+def test_limit_halt_verdicts():
+    print("\n[8b] tool-server halt: truthful not-sent, may_have_been_sent parking, confirmed submit kept")
+    lines = fixture("normal")
+    at = finish_index(lines)
+    halt = "click_button limit (5 clicks)"
+    base = dict(NO_ACTIONS, halted=True, halt_reason=halt, submit_maybe=False, submit_confirmed=False)
+
+    def run_with(status, detail, state, jid):
+        res = dict(FINISH_OK, status=status, detail=detail)
+        return run_job(Spawner({"lines": lines, "result": res, "state": state, "result_at": at}), job_id=jid)
+
+    out = run_with("submitted", "I submitted it", base, 88201)
+    check("halted without submit_maybe: finish(submitted) becomes stuck with 'stopped ... before submitting; not sent'",
+          out.status == "stuck" and f"stopped at {halt} before submitting; not sent" in out.detail
+          and not out.may_have_been_sent, out.detail)
+
+    out = run_with("submitted", "I submitted it", dict(base, submit_maybe=True), 88202)
+    check("halted with submit_maybe and no confirmation: stuck, may_have_been_sent, says it may already have been sent",
+          out.status == "stuck" and out.may_have_been_sent
+          and f"stopped at {halt} after an action that may have submitted; it may already have been sent" in out.detail,
+          out.detail)
+
+    out = run_with("stuck", "gave up", dict(base, submit_maybe=True), 88203)
+    check("halted with submit_maybe and an honest stuck verdict: still may_have_been_sent with the truthful detail",
+          out.status == "stuck" and out.may_have_been_sent and "may already have been sent" in out.detail, out.detail)
+
+    out = run_with("submitted", "Application submitted",
+                   dict(base, submit_maybe=True, submit_confirmed=True), 88204)
+    check("halted after a confirmed submission: the genuine submitted verdict is kept and not parked",
+          out.status == "submitted" and not out.may_have_been_sent, out.detail)
+
+    cut = lines[: finish_index(lines) - 1]
+    out = run_job(Spawner({"lines": cut, "state": dict(base, submit_maybe=True)}), job_id=88205)
+    check("halted with submit_maybe and no finish at all: stuck, may_have_been_sent, truthful detail",
+          out.status == "stuck" and out.may_have_been_sent and "may already have been sent" in out.detail, out.detail)
+    out = run_job(Spawner({"lines": cut, "state": base}), job_id=88206)
+    check("halted without submit_maybe and no finish: stuck with the not-sent detail, not parked",
+          out.status == "stuck" and f"stopped at {halt} before submitting; not sent" in out.detail
+          and not out.may_have_been_sent, out.detail)
 
 
 def test_fallback_decision():
@@ -1168,6 +1218,30 @@ def test_sent_park():
     check("(d) ... it is charged nothing, and not stored as run by a model",
           (job.module4_attempts or 0) == 0 and job.module4_model is None and result.model_counts == {},
           f"{job.module4_model} {result.model_counts}")
+
+    # (e) a per-tool limit halt after a possible submit: parked, uncharged, never retried
+    unblock()
+    session.query(JobModel).delete()
+    session.commit()
+    add(631, 5)
+    add(632, 4)
+    halted_detail = ("stopped at click_button limit (5 clicks) after an action that may have submitted; "
+                     "it may already have been sent")
+    halted = agent_driver.ApplyOutcome("stuck", halted_detail, model=PRIMARY, may_have_been_sent=True)
+    result, asked = stage({631: halted, 632: done})
+    job = session.get(JobModel, 631)
+    check("(e) a limit-halted job that may have been sent is parked and the stage goes on",
+          sent_park.is_parked(job.module4_last_status) and result.sent_parked == 1 and asked == [631, 632],
+          f"{asked} {job.module4_last_status}")
+    check("(e) ... with no attempt charged and not overwritten as an ordinary failure",
+          (job.module4_attempts or 0) == 0 and job.module4_outcome == "stuck" and result.submitted == 0,
+          f"{job.module4_attempts} {job.module4_outcome} {result.submitted}")
+    check("(e) ... the stored detail names the limit and that it may already have been sent",
+          "click_button limit" in (job.module4_last_status or "")
+          and "may already have been sent" in (job.module4_last_status or ""), str(job.module4_last_status))
+    check("(e) ... the run detail says it was parked",
+          any("PARKED" in d and "631" in d and "may already have been sent" in d for d in result.details),
+          str(result.details))
     unblock()
     session.close()
 
@@ -1872,13 +1946,19 @@ def test_fake_provider_events():
                 code, err = 403, {"error": {"message": "forbidden", "type": "permission_error"}}
             elif model == "payment":
                 code, err = 402, {"error": {"message": "payment required", "type": "insufficient_quota"}}
+            elif model == "ratelimit_long":
+                code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
+            elif model == "concurrency":
+                code, err = 429, {"error": {"message": "Concurrency limit reached for this API key",
+                                            "type": "rate_limit_error", "code": "concurrency_limit"}}
             elif model == "server":
                 code, err = 500, {"error": {"message": "server error", "type": "server_error"}}
             else:
                 code, err = 429, {"error": {"message": "Rate limit reached, slow down", "type": "rate_limit_error"}}
             self.send_response(code)
             self.send_header("content-type", "application/json")
-            self.send_header("retry-after", {"go": "2289", "free": "41"}.get(model, "2"))
+            self.send_header("retry-after", {"go": "2289", "free": "41", "ratelimit_long": "300",
+                                             "concurrency": "1"}.get(model, "2"))
             self.end_headers()
             self.wfile.write(json.dumps(err).encode())
 
@@ -1892,7 +1972,8 @@ def test_fake_provider_events():
                                         "reasoning": {"supported": True, "effort": ["high", "max"]}},
                        "variants": [{"id": "high", "settings": {"reasoningEffort": "high"}},
                                     {"id": "max", "settings": {"reasoningEffort": "max"}}]}
-                   for m in ("quota", "go", "free", "ratelimit", "auth", "forbidden", "payment", "server")}
+                   for m in ("quota", "go", "free", "ratelimit", "ratelimit_long", "concurrency", "auth",
+                             "forbidden", "payment", "server")}
     cfg = {"$schema": "https://opencode.ai/config.json",
            "providers": {"fake": {
                "name": "Fake", "package": "@opencode/ai/providers/openai-compatible",
@@ -1908,7 +1989,7 @@ def test_fake_provider_events():
                  ("fake/forbidden", "provider.auth", 40, None),
                  ("fake/payment", "provider.quota", 40, None),
                  ("fake/server", "provider.internal", 20, 2),
-                 ("fake/ratelimit", "provider.rate-limit", 20, 2))
+                 ("fake/ratelimit_long", "provider.rate-limit", 20, 300))
         for model, want, wait, reset_in in cases:
             report = od.RunReport(model=model)
             try:
@@ -1926,6 +2007,33 @@ def test_fake_provider_events():
                 left = (report.limit_until - datetime.now(timezone.utc)).total_seconds() if report.limit_until else -999
                 check(f"... and its reset time ({reset_in}s from the retry-after header) is read",
                       reset_in - 60 < left <= reset_in + 1, f"{report.limit_until} {left:.0f}")
+        # the short 429 (retry-after 2 s, or concurrency_limit): busy, not a usage limit
+        report = od.RunReport(model="fake/ratelimit")
+        try:
+            p = subprocess.run(od.build_command(binary, "fake/ratelimit", "hi"), cwd=cwd, env=env,
+                               capture_output=True, text=True, timeout=12)
+            out = p.stdout
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        for line in out.splitlines():
+            if line.strip().startswith("{"):
+                od.apply_event(report, json.loads(line))
+        check("real opencode: fake/ratelimit (short retry-after 2 s) arrives as rate_busy, not a usage limit",
+              report.rate_busy and not report.limit_hit and report.rate_busy_retry_after == 2.0,
+              f"busy={report.rate_busy} hit={report.limit_hit} after={report.rate_busy_retry_after}")
+        report = od.RunReport(model="fake/concurrency")
+        try:
+            p = subprocess.run(od.build_command(binary, "fake/concurrency", "hi"), cwd=cwd, env=env,
+                               capture_output=True, text=True, timeout=12)
+            out = p.stdout
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        for line in out.splitlines():
+            if line.strip().startswith("{"):
+                od.apply_event(report, json.loads(line))
+        check("real opencode: 429 code concurrency_limit (retry-after 1 s) arrives as rate_busy, not a usage limit",
+              report.rate_busy and not report.limit_hit and report.rate_busy_retry_after == 1.0,
+              f"busy={report.rate_busy} hit={report.limit_hit} after={report.rate_busy_retry_after}")
     finally:
         srv.shutdown()
 
@@ -1934,6 +2042,7 @@ def main() -> int:
     try:
         for fn in (test_config, test_real_prompts_have_no_password, test_normal_stream, test_no_finish_and_budget, test_budgets,
                    test_rate_limit_and_errors, test_quota_and_fallback, test_fallback_decision, test_captcha_verdict,
+                   test_limit_halt_verdicts,
                    test_runner_switch, test_model_in_audit_record, test_preflight, test_resume_evidence_across_processes, test_sent_park, test_driver_hardening, test_doctor, test_surrogates_and_reports,
                    test_vault_isolation, test_bitwarden_blocker_outcome, test_stale_private_dirs, test_harness_counts_these_suites, test_fake_provider_events):
             fn()

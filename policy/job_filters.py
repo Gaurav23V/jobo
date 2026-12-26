@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from module3.exclusions import _INTERN_RE
+from policy import work_mode
 
 # ---------------------------------------------------------------------------
 # Tunable constants
@@ -36,6 +37,9 @@ REASON_QA = "qa_testing"
 REASON_NON_TECH = "non_tech"
 REASON_TOO_SENIOR = "too_senior"
 REASON_LOW_PAY = "low_pay"
+# Only LinkedIn's own signed-in job page label On-site/Hybrid. Remote and a
+# missing/unreadable label are never dropped.
+REASON_NOT_REMOTE = "not_remote"
 
 # Pay: guaranteed base floor. A range is judged by its lower (guaranteed) end,
 # never its top: "20-25 LPA" is dropped, "24-30 LPA" and "24 LPA" are kept.
@@ -162,6 +166,8 @@ class JobFacts:
     categories: list[str] = field(default_factory=list)
     salary: Optional[str] = None
     experience: Optional[str] = None
+    # LinkedIn's own work-mode label (Remote / Hybrid / On-site), when read.
+    work_mode: Optional[str] = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -238,8 +244,9 @@ def facts_from_row(job_title: Optional[str], metadata_json: Optional[str]) -> Jo
             categories=[str(c) for c in cats if c],
             salary=raw.get("salary") or None,
             experience=raw.get("experience") or None,
+            work_mode=work_mode.label_from_metadata(meta) or None,
         )
-    facts = JobFacts(title=job_title)
+    facts = JobFacts(title=job_title, work_mode=work_mode.label_from_metadata(meta) or None)
     et = _metadata_value(meta, "employment_type")
     if isinstance(et, str) and et.strip().lower() in INTERNSHIP_JOB_TYPES:
         facts.job_type = et.strip()
@@ -321,6 +328,11 @@ def is_low_pay(f: JobFacts) -> bool:
     return bottom is not None and bottom < MIN_BASE_LPA
 
 
+def is_not_remote(f: JobFacts) -> bool:
+    """True only when LinkedIn's own job page labels the job On-site or Hybrid."""
+    return work_mode.is_rejected_label(f.work_mode)
+
+
 # Order matters only for which reason is reported first.
 RULES = (
     (REASON_INTERNSHIP, is_internship),
@@ -328,6 +340,7 @@ RULES = (
     (REASON_NON_TECH, is_non_tech),
     (REASON_TOO_SENIOR, is_too_senior),
     (REASON_LOW_PAY, is_low_pay),
+    (REASON_NOT_REMOTE, is_not_remote),
 )
 
 

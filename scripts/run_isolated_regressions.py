@@ -79,6 +79,7 @@ SUITES = (
     'test_captcha_walls', 'test_skip_walls', 'test_easy_apply_resume',
     'test_easy_apply_captcha_misread',
     'test_outcome_taxonomy', 'test_avature_work_history', 'test_parallel_apply',
+    'test_linkedin_work_mode',
     'test_reset_requeue', 'test_workday_click_filter',
     'test_workday_create_account',
     'test_enrich_recovery', 'test_enrich_jsonld', 'test_enrich_code_only',
@@ -151,6 +152,7 @@ SELF_ISOLATED = {
     'test_bitwarden_passwords',
     'test_macos_ready',  # checks the real profile argument of the launch code; starts no browser
     'test_quiet_browser',  # its own headless browsers and local pages
+    'test_linkedin_work_mode',  # its own headless browser and local pages
 }
 UNITTEST_SUITES = {'test_clicker', 'test_upload_stability', 'test_field_clear',
                    'test_workday_click_filter', 'test_workday_create_account'}

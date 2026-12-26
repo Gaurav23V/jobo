@@ -24,7 +24,7 @@ from module2.page_fetch import extract_job_page, is_linkedin_url
 from module2.persist import save_enrichment_result
 from module2.query import list_jobs_for_enrichment
 from module4 import persist as apply_persist
-from policy import job_filters
+from policy import job_filters, work_mode
 from sources.base import FACTS_KEY
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,12 @@ def build_enrichment(ext: ExtractedPageText) -> tuple[EnrichmentOutput, str]:
     attach_full_description(
         enrichment.job_metadata, (sj.description if sj else None) or ext.description
     )
+    # LinkedIn's own work-mode label is a separate key from JSON-LD's
+    # remote_hybrid_onsite; stored only when a label was actually read.
+    label = work_mode.normalize_label(ext.work_mode)
+    if label:
+        enrichment.job_metadata[work_mode.WORK_MODE_KEY] = label
+        used_page = True
 
     if sj is None or not any(dataclasses.astuple(sj)):
         return enrichment, READ_SCRAPE

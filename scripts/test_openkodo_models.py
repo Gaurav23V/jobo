@@ -367,11 +367,21 @@ def section_models() -> None:
 def section_events() -> None:
     print("\n5. unavailable event classification, reset times, block file")
     for etype in ("provider.quota", "provider.go-limit", "provider.free-limit", "provider.auth",
-                  "provider.rate-limit", "provider.internal", "provider.transport"):
+                  "provider.internal", "provider.transport"):
         report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
         od.apply_event(report, {"type": "error", "error": {"type": etype, "message": "x"}})
         check(f"apply_event: error {etype} is unavailable", report.limit_hit and report.error_type == etype)
-    for etype in ("provider.rate-limit", "provider.internal", "provider.transport"):
+    report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
+    od.apply_event(report, {"type": "error", "error": {"type": "provider.rate-limit", "message": "slow",
+                                                       "retryAfterMs": 300000}})
+    check("apply_event: a long rate-limit error is unavailable", report.limit_hit)
+    report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
+    short_err = {"type": "provider.rate-limit", "message": "Concurrency limit reached", "status": 429,
+                 "retryAfterMs": 1000, "response": {"body": json.dumps({"error": {"code": "concurrency_limit"}})}}
+    od.apply_event(report, {"type": "error", "error": short_err})
+    check("apply_event: a short rate-limit error is busy, not a usage limit",
+          report.rate_busy and not report.limit_hit, str(report.limit_reason))
+    for etype in ("provider.internal", "provider.transport"):
         report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
         ev = {"type": "retry", "error": {"type": etype, "message": "x", "retryAfterMs": 40000}}
         for _ in range(3):
@@ -380,6 +390,21 @@ def section_events() -> None:
               report.limit_hit and report.limit_until is not None
               and abs((report.limit_until - datetime.now(timezone.utc)).total_seconds() - 40) < 5,
               str(report.limit_until))
+    report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
+    ev = {"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow", "retryAfterMs": 300000}}
+    for _ in range(3):
+        od.apply_event(report, ev)
+    check("apply_event: three long rate-limit retry events are unavailable with the reset time",
+          report.limit_hit and report.limit_until is not None, str(report.limit_until))
+    report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
+    ev_short = {"type": "retry", "error": short_err}
+    for _ in range(2):
+        od.apply_event(report, ev_short)
+    check("apply_event: one or two short 429 retries are busy but not stopped yet",
+          not report.limit_hit and not report.rate_busy)
+    od.apply_event(report, ev_short)
+    check("apply_event: three short 429 retries set rate_busy (not a usage limit)",
+          report.rate_busy and not report.limit_hit, str(report.limit_reason))
     report = od.RunReport(model="openkodo/deepseek-v4.1-flash-1214#high")
     od.apply_event(report, {"type": "retry", "error": {"type": "provider.internal", "message": "one blip"}})
     check("apply_event: one transient retry is not a limit", not report.limit_hit, str(report.limit_reason))
@@ -395,6 +420,29 @@ def section_events() -> None:
     check("is_unavailable_error(no-route/unknown) is False",
           not model_limits.is_unavailable_error("provider.no-route")
           and not model_limits.is_unavailable_error("provider.unknown"))
+    for label, error, short in (
+            ("concurrency_limit body", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                        "response": {"body": json.dumps({"error": {"code": "concurrency_limit"}})}}, True),
+            ("short retryAfterMs", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                    "retryAfterMs": 30000}, True),
+            ("retry-after 300 s in body", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                           "response": {"body": json.dumps({"headers": {"retry-after": "300"}})}}, False),
+            ("resets in 39m in message", {"type": "provider.rate-limit", "message": "Rate limit (resets in 39m)",
+                                          "status": 429}, False),
+            ("insufficient credits", {"type": "provider.rate-limit", "message": "Insufficient credits",
+                                      "status": 429}, False),
+            ("payment required", {"type": "provider.rate-limit", "message": "Payment required",
+                                  "status": 429}, False),
+            ("nested error.message resets in 39m", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                                    "response": {"body": json.dumps(
+                                                        {"error": {"message": "Rate limit (resets in 39m)"}})}}, False),
+            ("raw HTTP retry-after 300", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                          "response": {"body": "HTTP 429\r\nretry-after: 300\r\n"}}, False),
+            ("usage limit wording", {"type": "provider.rate-limit",
+                                     "message": "You exceeded your current quota: usage limit reached",
+                                     "status": 429, "retryAfterMs": 1000}, False)):
+        check(f"is_short_rate_limit: {label} -> {short}",
+              model_limits.is_short_rate_limit(error) is short, str(error)[:90])
 
     now = datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc)
     check("reset: retryAfterMs", model_limits.reset_from_error({"retryAfterMs": 41000}, now)
@@ -524,8 +572,8 @@ def section_triage_switch() -> None:
         ("402 quota", [{"type": "error", "error": {"type": "provider.quota", "status": 402, "message": "payment required"}}]),
         ("401 auth", [{"type": "error", "error": {"type": "provider.auth", "status": 401, "message": "invalid key"}}]),
         ("403 auth", [{"type": "error", "error": {"type": "provider.auth", "status": 403, "message": "forbidden"}}]),
-        ("429 rate-limit", [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow down",
-                                                       "retryAfterMs": 30000}}] * 3),
+        ("429 rate-limit (long)", [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow down",
+                                                       "retryAfterMs": 300000}}] * 3),
         ("500 internal", [{"type": "retry", "error": {"type": "provider.internal", "message": "server error",
                                                      "retryAfterMs": 10000}}] * 3),
         ("transport", [{"type": "retry", "error": {"type": "provider.transport", "message": "connection refused"}}] * 3),
@@ -558,7 +606,7 @@ def section_triage_switch() -> None:
     # backup also unavailable -> ModelsOutOfUsage, no retry
     res, err, calls, procs, sleeps, state, db = run_switch(
         "both", [{"type": "error", "error": {"type": "provider.quota", "message": "out"}}],
-        [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow", "retryAfterMs": 5000}}] * 3)
+        [{"type": "retry", "error": {"type": "provider.rate-limit", "message": "slow", "retryAfterMs": 300000}}] * 3)
     models = [c[c.index("-m") + 1] for c in calls]
     check("both unavailable: ModelsOutOfUsage, one call each, never retried",
           isinstance(err, llm.ModelsOutOfUsage) and len(calls) == 2 and not sleeps

@@ -52,7 +52,7 @@ from module4 import (
     submission_audit,
     upload_names,
 )
-from policy import employer_blocklist, model_limits, paused_sites, personal
+from policy import employer_blocklist, model_limits, paused_sites, personal, work_mode
 
 logger = logging.getLogger(__name__)
 
@@ -394,6 +394,31 @@ def record_not_eligible(session, job, detail: str, *, dry_run: bool = False) -> 
     """
     persist.mark_status(session, job, f"not_eligible:{detail[:600]}", dry_run=dry_run)
     persist.drop_permanently(session, job, dry_run=dry_run)
+
+
+def _store_work_mode(session, job, label: str, *, dry_run: bool = False) -> None:
+    """Persist a newly read LinkedIn work-mode label (Remote too) into metadata_json."""
+    norm = work_mode.normalize_label(label)
+    if not norm or work_mode.label_from_metadata(job.metadata_json) == norm:
+        return
+    job.metadata_json = work_mode.set_label(job.metadata_json, norm)
+    if dry_run:
+        return
+    session.add(job)
+    session.commit()
+
+
+def reject_not_remote(session, job, label: str, *, reason: str = "",
+                      dry_run: bool = False) -> str:
+    """LinkedIn's own job label says On-site/Hybrid: refuse in code, no agent, no attempt.
+
+    Recorded as ``not_eligible:`` (outcome skipped_by_policy) and dropped for good,
+    so the apply queue, needs-you list, plan and reports all treat it correctly.
+    """
+    detail = work_mode.reject_reason(label) or (reason or "LinkedIn work-mode label is not remote")
+    persist.mark_status(session, job, f"not_eligible:{detail[:600]}", dry_run=dry_run)
+    persist.drop_permanently(session, job, dry_run=dry_run)
+    return detail
 
 
 def health_verdict(result: "Module4Result") -> HealthVerdict:
@@ -1047,11 +1072,22 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         # it. Nothing is applied here, so nothing is charged.
         if worker is not None and worker.routing:
             route = linkedin_router.resolve(cdp, str(job.job_url or ""))
+            _store_work_mode(session, job, route.work_mode, dry_run=dry_run)
             logger.info("[%s] Routed: %s %s (%s)", jid, route.kind, route.apply_url[:100], route.reason)
             if route.kind == linkedin_router.CLOSED:
                 persist.mark_closed(session, job, status="closed", detail=route.reason, dry_run=dry_run)
                 result.closed += 1
                 result.details.append(f"job_id={jid}: closed when routed ({route.reason})")
+                continue
+            if route.kind == linkedin_router.NOT_REMOTE or work_mode.is_rejected_label(route.work_mode):
+                # LinkedIn's own job label says On-site/Hybrid: refused in code, no agent, no attempt.
+                result.attempted -= 1
+                label = route.work_mode or work_mode.label_from_metadata(job.metadata_json)
+                detail = reject_not_remote(session, job, label, reason=route.reason, dry_run=dry_run)
+                result.not_eligible += 1
+                result.details.append(f"job_id={jid}: NOT REMOTE ({label}) - {detail}")
+                logger.info("[%s] Rejected in code when routed (no agent, no attempt): %s", jid, detail)
+                browser_session.close_extra_tabs()
                 continue
             result.attempted -= 1
             site_wall = (
@@ -1090,6 +1126,27 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 result.routed_linkedin += 1
             browser_session.close_extra_tabs()
             continue
+
+        # Single-worker path: re-read the listing's own work-mode label cheaply from the
+        # signed-in browser before spawning an agent. On-site/Hybrid is refused in code
+        # (no agent, no attempt); an unreadable/signed-out page or any error is simply no
+        # label and never a rejection.
+        if ((worker is None or (getattr(worker, "role", "") == "linkedin" and not worker.routing))
+                and linkedin_session.enabled()
+                and routing.is_linkedin_listing(job.job_url)):
+            label = linkedin_router.read_work_mode(cdp, str(job.job_url or ""))
+            if label:
+                _store_work_mode(session, job, label, dry_run=dry_run)
+                if work_mode.is_rejected_label(label):
+                    result.attempted -= 1
+                    detail = reject_not_remote(session, job, label, dry_run=dry_run)
+                    result.not_eligible += 1
+                    result.details.append(f"job_id={jid}: NOT REMOTE ({label}) - {detail}")
+                    logger.info(
+                        "[%s] Rejected in code before any agent (no attempt charged): %s", jid, detail
+                    )
+                    browser_session.close_extra_tabs()
+                    continue
 
         cover = (job.module3_cover_pdf_path or "").strip()
         if not cover or not _letter_checked(job):
@@ -1188,7 +1245,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             persist.mark_status(session, job, sent_park.status_for(outcome.detail), dry_run=dry_run)
             result.sent_parked += 1
             result.details.append(
-                f"job_id={jid}: PARKED, the model ran out of usage after the agent had acted; "
+                f"job_id={jid}: PARKED, the run stopped after the agent had acted; "
                 "it may already have been sent (attempt not counted): check the employer's confirmation, "
                 "then re-run with --job-id")
             logger.warning("[%s] Parked as may_have_been_sent: %s", jid, outcome.detail[:160])
@@ -1373,7 +1430,12 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             result.details.append(
                 f"job_id={jid}: RESUME RULE VIOLATION ({outcome.resume_rule_violation})")
 
-        if outcome.status == "submitted":
+        if outcome.status != "submitted" and getattr(outcome, "may_have_been_sent", False):
+            # Parked above (module4/sent_park.py): never charged and never overwritten as an
+            # ordinary failed attempt. (A usage limit continues before this chain; this is the
+            # per-tool limit stop.)
+            result.attempted -= 1
+        elif outcome.status == "submitted":
             persist.mark_applied(session, job, dry_run=dry_run)
             result.submitted += 1
             result.details.append(f"job_id={jid}: SUBMITTED ({outcome.detail})")

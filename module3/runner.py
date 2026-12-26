@@ -33,7 +33,7 @@ from module3 import (
     query,
     scoring_prep,
 )
-from policy import location_rules, personal
+from policy import job_filters, location_rules, personal, work_mode
 from module3.llm import ModelSetupError, ModelsOutOfUsage
 from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput
 from module4 import persist as apply_persist
@@ -57,9 +57,13 @@ class Module3Result:
     phase1_skipped: int = 0
     # Closed postings found before scoring: no model call, no letter, terminal closed.
     phase1_closed: int = 0
+    # LinkedIn's own work-mode label says On-site/Hybrid: rejected in code before a
+    # model call (no score, no letter, not queued); Remote / no label proceed.
+    phase1_not_remote: int = 0
     phase2_run: int = 0
     phase2_skipped: int = 0
     phase2_closed: int = 0
+    phase2_not_remote: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
     # Both the step's primary model and the backup model are unavailable: the stage stopped
@@ -75,7 +79,10 @@ class Module3Result:
 
     @property
     def succeeded(self) -> int:
-        return self.phase1_run + self.phase1_closed + self.phase2_run + self.phase2_closed
+        return (
+            self.phase1_run + self.phase1_closed + self.phase1_not_remote
+            + self.phase2_run + self.phase2_closed + self.phase2_not_remote
+        )
 
     @property
     def closed_total(self) -> int:
@@ -117,10 +124,12 @@ def _has_cover_letter(job) -> bool:
 
 
 def _workers() -> int:
+    """Fit calls running at once: 2 by default (OpenKodo allows ~3 requests in flight for
+    the whole key); JOBO_TRIAGE_WORKERS overrides it."""
     raw = os.environ.get("JOBO_TRIAGE_WORKERS", "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    return 12
+    return 2
 
 
 def _prepare_batch(jobs) -> dict:
@@ -157,6 +166,32 @@ def _prepare_batch(jobs) -> dict:
 def _evidence(text: str) -> str:
     text = (text or "").strip() or "posting_closed"
     return text if text.startswith("posting_closed") else f"posting_closed: {text}"
+
+
+def _reject_stored_not_remote(
+    session: Session, job: JobModel, result: Module3Result, *, phase: int, dry_run: bool
+) -> bool:
+    """Reject a stored On-site/Hybrid LinkedIn label in code, before any model call.
+
+    Remote and a missing/unreadable label return False (proceed as before).
+    """
+    label = work_mode.label_from_metadata(job.metadata_json)
+    if not work_mode.is_rejected_label(label):
+        return False
+    reason = work_mode.reject_reason(label)
+    job.should_apply = False
+    job.prefilter_reason = job_filters.REASON_NOT_REMOTE
+    job.module3_fit_reasoning = reason
+    if phase == 1:
+        result.phase1_not_remote += 1
+    else:
+        result.phase2_not_remote += 1
+    logger.info("job_id=%s: %s", job.id, reason)
+    if dry_run:
+        return True
+    session.add(job)
+    session.commit()
+    return True
 
 
 def _apply_location_verdict(fit, code_evidence: str | None) -> tuple[int, str]:
@@ -250,6 +285,13 @@ def run_module3(
             apply_jobs.append(job.id)
 
     employer_pages: dict = {}
+    if to_fit:
+        # Stored On-site/Hybrid labels are rejected BEFORE any network read or fit call.
+        prechecked = []
+        for job in to_fit:
+            if not _reject_stored_not_remote(session, job, result, phase=1, dry_run=dry_run):
+                prechecked.append(job)
+        to_fit = prechecked
     if to_fit:
         # Closed postings are terminal BEFORE any fit call; jobfound rows get the
         # employer's own page read and stored apart from the board summary.
@@ -432,6 +474,9 @@ def run_module3(
         if fresh is None:
             continue
         if not bool(fresh.should_apply):
+            continue
+        # Stored On-site/Hybrid labels (scored before this check existed) never get a letter.
+        if _reject_stored_not_remote(session, fresh, result, phase=2, dry_run=dry_run):
             continue
         if _has_cover_letter(fresh) and not force:
             result.phase2_skipped += 1

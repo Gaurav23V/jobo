@@ -64,8 +64,9 @@ import sys
 import tempfile
 import threading
 import time
+import random
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from module4 import agent_driver, bitwarden, captcha_walls, submission_audit
@@ -86,6 +87,15 @@ MCP_TIMEOUT_MS = 600_000
 FINISH_GRACE_SEC = 20
 SERVER_TERM_GRACE_SEC = 2
 KILL_GRACE_SEC = 3
+# Short 429 (concurrency_limit / retry-after <= 60 s): OpenCode's own retries cover the first
+# few seconds; after this many retry events stop the run and retry the same model with a
+# short growing wait + jitter, this many times, before trying the backup for this job.
+# 10 tries with a 60 s cap spans roughly 6 minutes of a busy key, and a retry-after up to
+# 60 s is always waited out.
+SHORT_RATE_LIMIT_EVENTS = 3
+MAX_RATE_BUSY_RETRIES = 10
+RATE_BUSY_WAIT_BASE_SEC = 2.0
+RATE_BUSY_WAIT_MAX_SEC = 60.0
 
 
 HERMES_LAST_COMMIT = "df19a5c"
@@ -586,7 +596,11 @@ class RunReport:
     limit_until: datetime | None = None  # ... and when the limit resets, if it said
     rate_limit_retries: int = 0
     retry_streak: int = 0  # consecutive unavailable retry events with no progress between
-    ended: str = ""  # finished | eof | deadline | step_budget
+    short_retry_streak: int = 0  # consecutive short-429 retry events with no progress between
+    rate_busy: bool = False  # short 429 (concurrency_limit / short retry-after): wait and retry
+    rate_busy_reason: str = ""
+    rate_busy_retry_after: float = 1.0
+    ended: str = ""  # finished | eof | deadline | step_budget | rate_busy
     result: dict | None = None
     state: dict = field(default_factory=dict)
     events_path: str = ""
@@ -625,26 +639,60 @@ def apply_event(report: RunReport, event: dict) -> None:
         err = event.get("error") or {}
         report.error_type = str(err.get("type") or "error")
         report.error_message = str(err.get("message") or "")[:300]
-        if model_limits.is_unavailable_error(report.error_type) \
+        if model_limits.is_short_rate_limit(err):
+            report.rate_busy = True
+            report.rate_busy_reason = report.error_message or report.error_type
+            report.rate_busy_retry_after = _retry_after_seconds(err)
+        elif model_limits.is_unavailable_error(report.error_type) \
                 or model_limits.find_usage_limit(report.error_message):
             _note_limit(report, err, report.error_message or report.error_type)
     elif kind == "retry":
         err = event.get("error") or {}
         message = str(err.get("message") or "")[:300]
         etype = str(err.get("type") or "error")
+        if model_limits.is_short_rate_limit(err):
+            # A busy key: OpenCode's own retries cover the first seconds; after a short
+            # streak stop and let the caller wait/retry the same model (never a usage block).
+            report.error_type = etype
+            report.error_message = message
+            report.rate_busy_reason = message or etype
+            report.rate_busy_retry_after = _retry_after_seconds(err)
+            report.short_retry_streak += 1
+            if report.short_retry_streak >= SHORT_RATE_LIMIT_EVENTS:
+                report.rate_busy = True
+            return
         if model_limits.is_unavailable_error(etype) or model_limits.is_limit_notice(message) \
                 or model_limits.find_usage_limit(message):
             report.error_type = etype
             report.error_message = message
             if etype == RATE_LIMIT_ERROR:
                 report.rate_limit_retries += 1
-            # OpenCode retries transient failures itself. One or two retry events are not an
-            # outage: wait for a short streak (or an `error` event) before stopping the run.
-            report.retry_streak += 1
-            if report.retry_streak >= RETRY_LIMIT_AFTER:
+                # A long rate-limit 429 (retry-after > 60 s or an out-of-usage wording) is a
+                # real limit: stop at once (OpenCode would otherwise wait the long retry-after).
                 _note_limit(report, err, message or etype)
+            else:
+                # OpenCode retries transient failures itself. One or two retry events are not an
+                # outage: wait for a short streak (or an `error` event) before stopping the run.
+                report.retry_streak += 1
+                if report.retry_streak >= RETRY_LIMIT_AFTER:
+                    _note_limit(report, err, message or etype)
     else:
         report.retry_streak = 0
+        report.short_retry_streak = 0
+
+
+def _retry_after_seconds(err: dict) -> float:
+    raw = err.get("retryAfterMs")
+    if raw is not None:
+        try:
+            seconds = float(raw) / 1000.0
+        except (TypeError, ValueError):
+            seconds = 1.0
+    else:
+        until = model_limits.reset_from_error(err)
+        seconds = ((until - datetime.now(timezone.utc)).total_seconds()
+                   if until is not None else 1.0)
+    return max(0.5, min(float(model_limits.SHORT_RATE_LIMIT_MAX_SEC), seconds))
 
 
 def _note_limit(report: RunReport, error: dict, reason: str) -> None:
@@ -790,6 +838,11 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
                         # opencode exits at once on a usage limit; do not wait for it.
                         report.ended = "eof"
                         break
+                    if report.rate_busy and event.get("type") in ("error", "retry"):
+                        # Short 429: stop OpenCode's endless own retries; the caller waits and
+                        # retries the same model (or parks the job if it had already acted).
+                        report.ended = "rate_busy"
+                        break
     finally:
         # Stop file first: the tool server refuses every call from now on, even if it
         # outlives the kills below (it is not in opencode run's process group).
@@ -797,8 +850,8 @@ def run_once(*, model: str, prompt: str, cdp_url: str, job_id: int, resume_path:
             stop_path.write_text("stop", encoding="utf-8")
         except OSError:
             pass
-        if report.ended in ("deadline", "step_budget", "finished") or finish_seen_at is not None \
-                or report.limit_hit:
+        if report.ended in ("deadline", "step_budget", "finished", "rate_busy") \
+                or finish_seen_at is not None or report.limit_hit:
             proc.kill_group()
         proc.close()
         pid = (_read_json(state_path) or {}).get("pid")
@@ -851,11 +904,34 @@ def verdict_text(result: dict, state: dict) -> str:
         else:
             status = "captcha_failed"
             detail = detail or f"{kind or 'captcha'} wall at {host}; cannot be passed by an agent"
+    halt = _halt_reason(state)
+    if halt:
+        submit_maybe = bool(state.get("submit_maybe"))
+        confirmed = bool(state.get("submit_confirmed"))
+        if submit_maybe and confirmed:
+            if status in ("submitted", "stuck"):
+                if status != "submitted":
+                    detail = "submission confirmed on the page before the tool limit was hit"
+                status = "submitted"
+        elif status == "submitted":
+            status = "stuck"
+            detail = (agent_driver.HALT_MAYBE_SENT_TEMPLATE if submit_maybe
+                      else agent_driver.HALT_NOT_SENT_TEMPLATE).format(reason=halt)
+        elif status == "stuck" and submit_maybe and not confirmed:
+            detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt)
     lines = [f"STATUS: {status}", f"DETAIL: {detail}",
              "FIELDS_FILLED_JSON: " + json.dumps(result.get("fields_filled") or {}, ensure_ascii=False)]
     if result.get("mailto"):
         lines.append(f"EMAIL_APPLY: {result['mailto']}")
     return "\n".join(lines)
+
+
+def _halt_reason(state: dict | None) -> str:
+    """The tool server's stop reason when it halted on a limit, else ''."""
+    state = state or {}
+    if not (state.get("halted") or state.get("halt_reason")):
+        return ""
+    return " ".join(str(state.get("halt_reason") or "a tool limit").split()) or "a tool limit"
 
 
 def _budget_detail(base_budget: int, state: dict) -> str:
@@ -912,6 +988,10 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
                      f"({report.rate_limit_retries} retries) until the time budget ended" + note)
     elif report.ended == "deadline":
         outcome = agent_driver.ApplyOutcome("stuck", f"agent timed out after {timeout_sec}s (no verdict printed)" + note)
+    elif report.rate_busy:
+        outcome = agent_driver.ApplyOutcome(
+            "stuck", "agent produced no verdict; model provider busy (short rate limit) on "
+                     f"{report.model}: {report.rate_busy_reason or 'rate limited'}" + note)
     elif report.limit_hit:
         outcome = agent_driver.ApplyOutcome(
             "stuck", "agent produced no verdict; model provider unavailable: "
@@ -940,6 +1020,36 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
         # Bitwarden could not supply a password: this job needs the user (needs_you lists
         # "needs an account password" as a sign-in need).
         outcome.detail = f"needs an account password: {blocker[0]} ({blocker[1]})" + note
+    # The tool server halted on a per-tool limit: a stop is a stop. Never record "submitted"
+    # because the agent said so after it; without a confirmed submission it is not sent, and
+    # after any action that could have submitted it may already be out (parked, never retried).
+    halt = _halt_reason(report.state)
+    state = report.state or {}
+    submit_maybe = bool(state.get("submit_maybe"))
+    confirmed = bool(state.get("submit_confirmed"))
+    if not halt and not report.result and submit_maybe and confirmed and outcome.status == "stuck":
+        # The page confirmed the submission before the run ended (budget/deadline), with no
+        # tool-limit halt: it WAS sent, never retry it as stuck.
+        outcome.status = "submitted"
+        outcome.detail = "submission confirmed on the page before the run ended" + note
+    if halt:
+        if submit_maybe and confirmed:
+            # The page confirmed the submission before the limit was hit: it WAS sent.
+            # Only submitted/stuck are promoted; a specific verdict (closed, captcha, ...) stands.
+            if outcome.status in ("submitted", "stuck"):
+                if outcome.status != "submitted":
+                    outcome.detail = "submission confirmed on the page before the tool limit was hit" + note
+                outcome.status = "submitted"
+        else:
+            if outcome.status in ("submitted", "stuck"):
+                if submit_maybe and not confirmed:
+                    outcome.status = "stuck"
+                    outcome.detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt) + note
+                elif not submit_maybe:
+                    outcome.status = "stuck"
+                    outcome.detail = agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=halt) + note
+            if submit_maybe and not confirmed and outcome.status != "submitted":
+                outcome.may_have_been_sent = True
     outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
     outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
     outcome.email_mailto = submission_audit.safe_text(outcome.email_mailto)
@@ -1009,17 +1119,48 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
     clean_stale_private_dirs()
     work_root = Path(tempfile.mkdtemp(prefix=f"{WORK_DIR_PREFIX}{int(job_id)}-"))
     try:
-        for attempt in (1, 2):
-            logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, attempt, model,
+        run_no = 0
+        rate_tries = 0
+        switched = False
+        while True:
+            run_no += 1
+            logger.info("[%s] OpenCode run %d on %s (budget %d steps / %ds).", job_id, run_no, model,
                         base_budget, timeout_sec)
             report = run_once(
                 model=model, prompt=prompt, cdp_url=cdp_url, job_id=job_id, resume_path=resume_path,
                 cover_path=cover_path, guard_file=guard_file, source_url=source_url, company=company,
                 work_dir=work_root, step_limit=base_budget, deadline=time.monotonic() + timeout_sec,
-                tag=f"run{attempt}", long_form_lift=lift)
+                tag=f"run{run_no}", long_form_lift=lift)
             logger.info("[%s] OpenCode run %d ended: %s (%d steps, %d tool calls, error=%s).", job_id,
-                        attempt, report.ended or "?", report.steps, report.tool_calls, report.error_type or "-")
+                        run_no, report.ended or "?", report.steps, report.tool_calls, report.error_type or "-")
             _absorb_resume_evidence(report.state)
+            if report.rate_busy and not report.result:
+                if report.actions:
+                    # The agent already acted on the page: never re-run (it may have submitted).
+                    break
+                if rate_tries < MAX_RATE_BUSY_RETRIES:
+                    wait = min(RATE_BUSY_WAIT_MAX_SEC,
+                               max(RATE_BUSY_WAIT_BASE_SEC * (2 ** rate_tries),
+                                   report.rate_busy_retry_after))
+                    wait += random.uniform(0.0, 1.0)
+                    rate_tries += 1
+                    logger.warning("[%s] %s busy (short rate limit: %s); waiting %.1fs then retrying "
+                                   "the same model (%d/%d).", job_id, model,
+                                   report.rate_busy_reason or "429", wait, rate_tries,
+                                   MAX_RATE_BUSY_RETRIES)
+                    time.sleep(wait)
+                    continue
+                # Still busy after several waits: try the backup for this job only, no block.
+                other = model_limits.other_model(model)
+                if not switched and other and not model_limits.blocked_until(other) \
+                        and model_limits.block_key(other) != model_limits.block_key(model):
+                    switched_from, model = model, other
+                    switched = True
+                    rate_tries = 0
+                    logger.warning("[%s] Still busy after retries; trying %s for this job "
+                                   "(nothing blocked).", job_id, model)
+                    continue
+                break
             if not report.limit_hit:
                 break
             # Out of usage. Never the job's fault.
@@ -1030,15 +1171,27 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
             if report.result:
                 break
             other = model_to_switch_to(model=model, limit_hit=True, actions=report.actions)
-            if attempt == 1 and other:
+            if not switched and other:
                 switched_from, model = model, other
+                switched = True
+                rate_tries = 0
                 logger.warning("[%s] Nothing was done on the page yet; running the job again on %s.",
                                job_id, model)
                 continue
             break
         outcome = outcome_from_report(report, base_budget=base_budget, timeout_sec=timeout_sec,
                                       switched_from=switched_from if report.model != switched_from else "")
-        if report.limit_hit and not report.result:
+        if report.rate_busy and not report.result:
+            outcome.usage_limit = True  # uncharged; no usage block was written
+            if report.actions:
+                outcome.may_have_been_sent = True
+                outcome.detail = submission_audit.safe_text(
+                    f"agent produced no verdict; model provider busy (short rate limit) on "
+                    f"{report.model} after the agent had acted on the page "
+                    f"({_action_summary(report.state)}), so the job was not re-run "
+                    "(it may already have been sent)"
+                    + _model_note(report, switched_from if report.model != switched_from else ""))
+        elif report.limit_hit and not report.result:
             outcome.usage_limit = True
             if report.actions:
                 # The model ran out after the agent had acted on the page: a human decides.

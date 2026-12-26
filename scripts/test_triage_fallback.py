@@ -239,6 +239,19 @@ def oc_retry(etype: str, message: str = "retry", **extra) -> dict:
     return {"rc": 1, "events": [dict(ev), dict(ev), dict(ev)]}
 
 
+def oc_retry_short(message: str = "Concurrency limit reached for this API key", code: str = "concurrency_limit",
+                   retry_after_ms: int = 1000, body_only: bool = False) -> dict:
+    """A short 429 exactly as OpenCode reports it: provider.rate-limit retry with the provider
+    body (code concurrency_limit) and a short retryAfterMs."""
+    body = json.dumps({"error": {"message": message, "type": "rate_limit_error", "code": code}})
+    err = {"type": "provider.rate-limit", "message": message, "status": 429,
+           "retryAfterMs": retry_after_ms, "response": {"body": body}}
+    if body_only:
+        err.pop("retryAfterMs", None)
+    ev = {"type": "retry", "error": err}
+    return {"rc": 1, "events": [dict(ev), dict(ev), dict(ev)]}
+
+
 # --- environment ---------------------------------------------------------------------------
 
 ENV_KEYS = ("JOBO_OPENCODE_BIN", "JOBO_OPENCODE_STATE_DIR", "JOBO_OPENKODO_ENV_FILE",
@@ -421,7 +434,7 @@ def section_opencode(root: Path) -> None:
             ("provider.free-limit (retryAfterMs)", oc_free_limit(40820), 40.82),
             ("provider.quota (402)", oc_error("provider.quota", "payment required", retryAfterMs=2000), 2),
             ("provider.auth (401)", oc_error("provider.auth", "invalid key"), None),
-            ("provider.rate-limit retry (429)", oc_retry("provider.rate-limit", "slow down", retryAfterMs=30000), 30),
+            ("provider.rate-limit retry (429, long retry-after)", oc_retry("provider.rate-limit", "slow down", retryAfterMs=300000), 300),
             ("provider.internal retry (500)", oc_retry("provider.internal", "server error", retryAfterMs=10000), 10),
             ("provider.transport retry", oc_retry("provider.transport", "connection refused"), None)):
         script([{"resp": resp}])
@@ -448,6 +461,41 @@ def section_opencode(root: Path) -> None:
     check("a single transient retry: same call succeeds on the primary, nothing blocked",
           err is None and res is not None and res.fit_score == 4 and len(calls()) == 1
           and not procs()[0].killed and block_file_until(PKEY) is None,
+          f"{repr(err)[:60]} calls={len(calls())}")
+
+    # a short 429 (concurrency_limit or retry-after <= 60 s) is "wait a moment": the same
+    # call is retried with a growing wait and jitter, never blocked.
+    script([{"times": 1, "resp": oc_retry_short()}, {"resp": oc_json(FIT)}])
+    SLEEPS.clear()
+    res, err = raised(run_oc)
+    check("short 429 (concurrency_limit): same call retried on the primary and succeeds",
+          err is None and res is not None and res.fit_score == 4 and len(calls()) == 2
+          and block_file_until(PKEY) is None, f"{repr(err)[:60]} calls={len(calls())}")
+    check("short 429: waited before retrying (short growing wait with jitter)",
+          1 <= len(SLEEPS) <= 2 and all(0.5 <= s <= 10 for s in SLEEPS), str(SLEEPS))
+    fresh_state(root)
+    script([{"times": 11, "resp": oc_retry_short()}])
+    SLEEPS.clear()
+    res, err = raised(run_oc)
+    check("persistent short 429: 10 patient waits (minutes, capped at 30 s) then RateLimitBusy, not blocked",
+          isinstance(err, opencode_triage.RateLimitBusy) and len(calls()) == 11
+          and len(SLEEPS) == opencode_triage.MAX_RATE_LIMIT_RETRIES == 10
+          and all(a < b for a, b in zip(SLEEPS[:4], SLEEPS[1:5]))
+          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 61 and block_file_until(PKEY) is None,
+          f"{repr(err)[:60]} calls={len(calls())} sleeps={SLEEPS}")
+    fresh_state(root)
+    script([{"times": 1, "resp": oc_retry_short(message="You exceeded your current quota: usage limit reached",
+                                                code="insufficient_quota", retry_after_ms=1000)}])
+    res, err = raised(run_oc)
+    check("a 429 that says the account is out of usage is ModelUnavailable, not busy",
+          isinstance(err, opencode_triage.ModelUnavailable) and len(calls()) == 1,
+          f"{repr(err)[:60]} calls={len(calls())}")
+    fresh_state(root)
+    script([{"times": 1, "resp": oc_retry_short(retry_after_ms=120000, code="rate_limit_exceeded",
+                                                message="Rate limit reached")}])
+    res, err = raised(run_oc)
+    check("a 429 with a long retry-after (>60 s) is ModelUnavailable, not busy",
+          isinstance(err, opencode_triage.ModelUnavailable) and len(calls()) == 1,
           f"{repr(err)[:60]} calls={len(calls())}")
 
     script([{"resp": oc_error("provider.no-route", "no route")}])
@@ -524,6 +572,29 @@ def section_switch(root: Path) -> None:
           err is None and res.model == PRIMARY and len(calls()) == 1 and res.value.fit_score == 4, repr(err)[:60])
     check("nothing blocked", not block_file_until(PKEY) and not block_file_until(FKEY))
     fresh_state(root)
+    script([{"times": 11, "resp": oc_retry_short()}, {"resp": oc_json(FIT)}])
+    SLEEPS.clear()
+    res, err = raised(call)
+    check("persistent short 429: after 10 waits (minutes) the backup answers for this call, primary not blocked",
+          err is None and res is not None and res.model == FALLBACK and len(calls()) == 12
+          and len(SLEEPS) == opencode_triage.MAX_RATE_LIMIT_RETRIES == 10
+          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 61
+          and block_file_until(PKEY) is None and block_file_until(FKEY) is None,
+          f"{repr(err)[:60]} calls={len(calls())} sleeps={SLEEPS}")
+    script([{"resp": oc_json(FIT)}])
+    res, err = raised(call)
+    check("... and the next call goes back to the primary (nothing moved the run to the backup)",
+          err is None and res is not None and res.model == PRIMARY and len(calls()) == 1,
+          f"{repr(err)[:60]} calls={len(calls())}")
+    fresh_state(root)
+    script([{"times": 11, "resp": oc_retry_short()}, {"times": 11, "resp": oc_retry_short()}])
+    SLEEPS.clear()
+    res, err = raised(call)
+    check("both models busy on short 429: ModelsOutOfUsage saying busy, nothing blocked",
+          isinstance(err, llm.ModelsOutOfUsage) and "busy" in str(err).lower()
+          and len(calls()) == 22 and block_file_until(PKEY) is None and block_file_until(FKEY) is None,
+          f"{repr(err)[:80]} calls={len(calls())}")
+    fresh_state(root)
     script([{"resp": oc_json(FIT)}])
     res, err = raised(lambda: call(purpose="letters"))
     check("letters call uses the #max thinking variant and records it",
@@ -541,7 +612,7 @@ def section_switch(root: Path) -> None:
     for i, (label, resp) in enumerate((
             ("provider.quota", oc_error("provider.quota", "payment required")),
             ("provider.auth", oc_error("provider.auth", "invalid key")),
-            ("provider.rate-limit retry", oc_retry("provider.rate-limit", "slow", retryAfterMs=30000)),
+            ("provider.rate-limit retry (long)", oc_retry("provider.rate-limit", "slow", retryAfterMs=300000)),
             ("provider.internal retry", oc_retry("provider.internal", "server", retryAfterMs=10000)),
             ("provider.transport retry", oc_retry("provider.transport", "refused")))):
         fresh_state(root)
@@ -930,6 +1001,25 @@ def section_runner(root: Path) -> None:
 
 def section_misc(root: Path) -> None:
     print("\n4. triage_health and the model-column migration")
+    saved_w = os.environ.pop("JOBO_TRIAGE_WORKERS", None)
+    saved_ow = os.environ.pop("JOBO_OPENCODE_TRIAGE_WORKERS", None)
+    try:
+        opencode_triage._slots = None
+        check("default scoring/letter parallelism is 2 for OpenKodo (overridable)",
+              runner._workers() == 2 and opencode_triage._workers() == 2
+              and opencode_triage._slot()._value == 2)
+        os.environ["JOBO_TRIAGE_WORKERS"] = "5"
+        os.environ["JOBO_OPENCODE_TRIAGE_WORKERS"] = "3"
+        check("... JOBO_TRIAGE_WORKERS / JOBO_OPENCODE_TRIAGE_WORKERS still override it",
+              runner._workers() == 5 and opencode_triage._workers() == 3
+              and opencode_triage._slot()._value == 3)
+    finally:
+        opencode_triage._slots = None
+        for name, value in (("JOBO_TRIAGE_WORKERS", saved_w), ("JOBO_OPENCODE_TRIAGE_WORKERS", saved_ow)):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
     out = Module3Result(attempted=10, phase1_run=2, limit_skipped=8,
                         models_out="Both models are out of usage (OpenKodo until 14:20, DeepSeek until 13:05)")
     h = runner.triage_health(out)
