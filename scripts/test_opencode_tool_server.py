@@ -1268,11 +1268,11 @@ def test_refused_state_names():
         return tool_server._text(page)
 
     s.t_view_page = fake
-    out = s.call_tool("view_page", {"value": "Andhra P.", "more": ["Arunachal P.", {"x": "Karnataka"}], "n": 3})
+    out = s.call_tool("view_page", {"value": "Andhra P.", "more": ["AR (state)", {"x": "Karnataka"}], "n": 3})
     text = out["content"][0]["text"]
-    check("neither full name reaches the model", "andhra pradesh" not in text.lower() and "arunachal pradesh" not in text.lower(), text)
+    check("neither full name reaches the model", "andhra pradesh" not in text.lower() and "arunachal" not in text.lower(), text)
     check("both stay recognisable and other states are untouched",
-          all(x in text for x in ('"Andhra P."', '"Arunachal P."', '"Himachal Pradesh"', '"Karnataka"')), text)
+          all(x in text for x in ('"Andhra P."', '"AR (state)"', '"Himachal Pradesh"', '"Karnataka"')), text)
     check("the tool gets the full names back", seen == {"value": "Andhra Pradesh",
                                                          "more": ["Arunachal Pradesh", {"x": "Karnataka"}], "n": 3}, str(seen))
     s.t_view_page = lambda a: tool_server._error('no option "Andhra Pradesh"')

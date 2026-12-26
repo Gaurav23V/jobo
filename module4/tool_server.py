@@ -219,7 +219,8 @@ def tool_words(text: str) -> str:
 # The apply model's provider often refuses a whole request ("The model could not process this
 # request", HTTP 400) when the page lists these two Indian states, as any state dropdown does.
 # The model reads a short form instead; the full name is put back in whatever it sends.
-_SHORT_NAMES = (("Andhra Pradesh", "Andhra P."), ("Arunachal Pradesh", "Arunachal P."))
+# The word "Arunachal" itself has to go: a short form that kept it was still refused.
+_SHORT_NAMES = (("Andhra Pradesh", "Andhra P."), ("Arunachal Pradesh", "AR (state)"))
 
 
 def shorten_names(text: str) -> str:
