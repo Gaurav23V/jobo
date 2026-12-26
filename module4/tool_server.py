@@ -216,6 +216,31 @@ def tool_words(text: str) -> str:
     return text
 
 
+# The apply model's provider often refuses a whole request ("The model could not process this
+# request", HTTP 400) when the page lists these two Indian states, as any state dropdown does.
+# The model reads a short form instead; the full name is put back in whatever it sends.
+_SHORT_NAMES = (("Andhra Pradesh", "Andhra P."), ("Arunachal Pradesh", "Arunachal P."))
+
+
+def shorten_names(text: str) -> str:
+    for full, short in _SHORT_NAMES:
+        text = re.sub(re.escape(full), short, text, flags=re.I)
+    return text
+
+
+def restore_names(value):
+    """The model's arguments with the full names back (strings inside dicts and lists too)."""
+    if isinstance(value, str):
+        for full, short in _SHORT_NAMES:
+            value = value.replace(short, full)
+        return value
+    if isinstance(value, dict):
+        return {k: restore_names(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [restore_names(v) for v in value]
+    return value
+
+
 def _text(msg: str) -> dict:
     return {"content": [{"type": "text", "text": msg}], "isError": False}
 
@@ -546,6 +571,7 @@ class ToolServer:
     def call_tool(self, name: str, args: dict) -> dict:
         self.calls += 1
         self.counts[name] = self.counts.get(name, 0) + 1
+        args = restore_names(args)
         started = time.monotonic()
         try:
             if self.stop_requested():
@@ -598,7 +624,7 @@ class ToolServer:
                 text = self._hide(text)
                 # A lone surrogate in page text cannot be written as UTF-8 (and a JSON
                 # parser on the other side may refuse it): replace it.
-                text = submission_audit.safe_text(text)
+                text = shorten_names(submission_audit.safe_text(text))
                 limit = MAX_FULL_CHARS if len(text) > MAX_REPLY_CHARS and "[full view]" in text[:80] else MAX_REPLY_CHARS
                 if len(text) > limit:
                     text = text[:limit] + f"\n[... reply cut at {limit} characters ...]"

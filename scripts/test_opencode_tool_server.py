@@ -1257,6 +1257,29 @@ def _step_server(browser: StepBrowser, **env):
     return s
 
 
+def test_refused_state_names():
+    print("\n[8f] state names the provider refuses: shortened for the model, restored in its arguments")
+    page = '- option "Andhra Pradesh"\n- option "ARUNACHAL PRADESH"\n- option "Himachal Pradesh"\n- option "Karnataka"'
+    s = new_server()
+    seen = {}
+
+    def fake(args):
+        seen.update(args)
+        return tool_server._text(page)
+
+    s.t_view_page = fake
+    out = s.call_tool("view_page", {"value": "Andhra P.", "more": ["Arunachal P.", {"x": "Karnataka"}], "n": 3})
+    text = out["content"][0]["text"]
+    check("neither full name reaches the model", "andhra pradesh" not in text.lower() and "arunachal pradesh" not in text.lower(), text)
+    check("both stay recognisable and other states are untouched",
+          all(x in text for x in ('"Andhra P."', '"Arunachal P."', '"Himachal Pradesh"', '"Karnataka"')), text)
+    check("the tool gets the full names back", seen == {"value": "Andhra Pradesh",
+                                                         "more": ["Arunachal Pradesh", {"x": "Karnataka"}], "n": 3}, str(seen))
+    s.t_view_page = lambda a: tool_server._error('no option "Andhra Pradesh"')
+    text = s.call_tool("view_page", {})["content"][0]["text"]
+    check("error replies are shortened too", text == 'no option "Andhra P."', text)
+
+
 def test_click_limit_progress_and_halt():
     print("\n[8g] click limit counts loops, not progress; hitting any limit halts the job for good")
     # 1. an 8-step form + final submit: every click changes the page, so none is charged
@@ -1553,7 +1576,7 @@ def main() -> int:
     for fn in (test_protocol, test_tool_list, test_one_at_a_time, test_finish_and_scrubbing, test_tool_words,
                test_caps_and_budget, test_password_refusal_and_listing_helpers, test_email_code_stub,
                test_action_counting, test_hardening, test_otp_handoff_rules, test_workday_gate_through_server,
-               test_view_page_filtering, test_startup, test_click_limit_progress_and_halt,
+               test_view_page_filtering, test_startup, test_refused_state_names, test_click_limit_progress_and_halt,
                test_each_limit_halts_and_blocks_click, test_submit_maybe_and_confirmation):
         fn()
     global SKIP
