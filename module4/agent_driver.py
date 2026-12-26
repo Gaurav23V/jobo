@@ -39,9 +39,12 @@ logger = logging.getLogger(__name__)
 # the resume then ran out on text fields; job393 filled resume, personal info
 # and salary, then ran out on the final questions step). Those jobs need room,
 # not a different tactic.
-AGENT_TIMEOUT_FIRST_SEC = 1200  # 20 min
-AGENT_TIMEOUT_RETRY_SEC = 480  # 8 min
-AGENT_TIMEOUT_ESCALATED_SEC = 1800  # 30 min, for a budget-starved retry
+# The step budgets below stop loops. The clock only has to leave room for them: the apply
+# model takes about 20-25 s a step, and at 20 minutes long Workday and Oracle forms died
+# at step 60 while still moving forward.
+AGENT_TIMEOUT_FIRST_SEC = 2400  # 40 min
+AGENT_TIMEOUT_RETRY_SEC = 1500  # 25 min
+AGENT_TIMEOUT_ESCALATED_SEC = 3000  # 50 min, for a budget-starved retry
 # Step budgets are TOTAL model calls for the whole job (one run, counted from the
 # model's own step events by module4/opencode_driver.py), not per handoff.
 AGENT_STEPS_FIRST = 80

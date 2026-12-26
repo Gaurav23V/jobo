@@ -424,6 +424,10 @@ def test_budgets():
         check(f"{label}: the long-form lift is {lift}", got["long_form_lift"] == lift, str(got["long_form_lift"]))
     check("the three time limits really differ (retry < first < escalated)",
           agent_driver.AGENT_TIMEOUT_RETRY_SEC < agent_driver.AGENT_TIMEOUT_FIRST_SEC < agent_driver.AGENT_TIMEOUT_ESCALATED_SEC)
+    for name, steps, secs in (("first", agent_driver.AGENT_STEPS_FIRST, agent_driver.AGENT_TIMEOUT_FIRST_SEC),
+                              ("retry", agent_driver.AGENT_STEPS_RETRY, agent_driver.AGENT_TIMEOUT_RETRY_SEC),
+                              ("escalated", agent_driver.AGENT_STEPS_ESCALATED, agent_driver.AGENT_TIMEOUT_ESCALATED_SEC)):
+        check(f"{name}: the clock leaves 25 s for every step of the budget", secs >= steps * 25, f"{secs / steps:.0f}s")
     got = planned(job_id=88101, is_retry=True, JOBO_APPLY_MAX_TURNS="7")
     check("JOBO_APPLY_MAX_TURNS pins the budget and switches the retry lift off",
           got["step_limit"] == 7 and got["long_form_lift"] == (0, 0), str(got["long_form_lift"]))
