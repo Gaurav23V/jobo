@@ -433,6 +433,11 @@ def section_events() -> None:
                                       "status": 429}, False),
             ("payment required", {"type": "provider.rate-limit", "message": "Payment required",
                                   "status": 429}, False),
+            ("nested error.message resets in 39m", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                                    "response": {"body": json.dumps(
+                                                        {"error": {"message": "Rate limit (resets in 39m)"}})}}, False),
+            ("raw HTTP retry-after 300", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                          "response": {"body": "HTTP 429\r\nretry-after: 300\r\n"}}, False),
             ("usage limit wording", {"type": "provider.rate-limit",
                                      "message": "You exceeded your current quota: usage limit reached",
                                      "status": 429, "retryAfterMs": 1000}, False)):

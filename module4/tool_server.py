@@ -423,7 +423,7 @@ class ToolServer:
         return _error(self._halt_refusal(extra))
 
     def _is_submitish_label(self, label: str) -> bool:
-        return bool(agent_driver._SUBMITISH_CLICK_RE.search(label or ""))
+        return bool(agent_driver._FINAL_SUBMIT_CLICK_RE.search(label or ""))
 
     def _is_submitish_element(self, role: str, label: str, ref) -> bool:
         if self._is_submitish_label(label):
@@ -805,12 +805,14 @@ class ToolServer:
         self.note_action("click")
         if submitish:
             self.submit_maybe = True
+        _, before_text = self._page_snapshot()
         self._write_state()  # recorded BEFORE the click: a crash mid-click still counts
         note = self.browser.click(ref)
         self._close_listing_tab()
         page = self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else ""))
-        if page and agent_driver.SUBMITTED_CONFIRM_RE.search(page):
-            # Even a generic click can be the real submit (SPA buttons with type=button).
+        if (page and agent_driver.SUBMITTED_CONFIRM_RE.search(page)
+                and not (before_text and agent_driver.SUBMITTED_CONFIRM_RE.search(before_text))):
+            # A newly shown confirmation proves a submission, even for an unlabelled SPA button.
             self.submit_maybe = True
             self.submit_confirmed = True
         return _text(page)
@@ -1032,7 +1034,7 @@ class ToolServer:
         label = re.sub(r"\s+", " ", str(a.get("label") or "")).strip()
         if self.click_rounds >= agent_driver.MAX_CLICK_ROUNDS:
             return self._halt_and_refuse(f"click_button limit ({agent_driver.MAX_CLICK_ROUNDS} clicks)")
-        before_fp, _ = self._page_snapshot()
+        before_fp, before_text = self._page_snapshot()
         self.click_rounds += 1
         submitish = self._is_submitish_label(label)
         self.note_action("click_button")
@@ -1050,8 +1052,10 @@ class ToolServer:
             self.refunds["click_progress"] += 1
         if submitish and self._click_reply_sent(reply):
             self.submit_maybe = True
-        if after_text and agent_driver.SUBMITTED_CONFIRM_RE.search(after_text):
-            # A confirmation on the page is proof of a submission, whatever the label said.
+        if (after_text and agent_driver.SUBMITTED_CONFIRM_RE.search(after_text)
+                and not (before_text and agent_driver.SUBMITTED_CONFIRM_RE.search(before_text))):
+            # A newly shown confirmation is proof of a submission, whatever the label said
+            # (pre-existing text like "Previously: application submitted" is not new).
             self.submit_maybe = True
             self.submit_confirmed = True
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):

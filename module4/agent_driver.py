@@ -208,7 +208,10 @@ class ApplyOutcome:
 # Blank = "the submit button". "Apply"/"Send" too: harmless when no Easy
 # Apply modal is open (the gate then allows), and a label like "Apply" must
 # not slip past it while one is.
-_SUBMITISH_CLICK_RE = re.compile(
+_SUBMITISH_CLICK_RE = re.compile(r"^\s*$|\bsubmit\b|\bsend\b|\bapply\b|\bfinish\b", re.I)
+# Labels that may be the final submit click (for submit_maybe/confirmation bookkeeping only;
+# the resume gate above stays narrow so mid-form "Continue"/"Save and Continue" still works).
+_FINAL_SUBMIT_CLICK_RE = re.compile(
     r"^\s*$|\b(?:submit|send|apply|finish|complete|continue|done|confirm)\b", re.I)
 # Wording a page shows once an application really went through (clicker.py's SUCCESS list).
 SUBMITTED_CONFIRM_RE = re.compile(

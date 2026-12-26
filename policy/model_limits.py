@@ -119,12 +119,18 @@ def is_short_rate_limit(error: dict | None) -> bool:
         return False
     if "concurrency_limit" in low or "concurrency limit" in low:
         return True
-    # Respect every retry-after source reset_from_error knows (header/body string, retryAfterMs,
-    # "resets in 39m"/wall clock): a reset longer than the short window is a real limit.
     until = reset_from_error(error)
     if until is not None:
         seconds = (until - datetime.now(timezone.utc)).total_seconds()
         return seconds <= SHORT_RATE_LIMIT_MAX_SEC
+    # Reset wording only in a nested body message or a raw HTTP header text.
+    now = datetime.now(timezone.utc)
+    parsed = parse_reset_text(text, now)
+    if parsed is not None and (parsed - now).total_seconds() > SHORT_RATE_LIMIT_MAX_SEC:
+        return False
+    header = re.search(r"retry-after[\"']?\s*[:=]\s*[\"']?(\d+)", text, re.I)
+    if header and float(header.group(1)) > SHORT_RATE_LIMIT_MAX_SEC:
+        return False
     # A plain 429 without a retry-after says nothing about the account being out of usage.
     return error.get("status") in (429, "429", None)
 

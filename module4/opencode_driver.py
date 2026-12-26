@@ -66,7 +66,7 @@ import threading
 import time
 import random
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from module4 import agent_driver, bitwarden, captcha_walls, submission_audit
@@ -683,10 +683,15 @@ def apply_event(report: RunReport, event: dict) -> None:
 
 def _retry_after_seconds(err: dict) -> float:
     raw = err.get("retryAfterMs")
-    try:
-        seconds = float(raw) / 1000.0 if raw is not None else 1.0
-    except (TypeError, ValueError):
-        seconds = 1.0
+    if raw is not None:
+        try:
+            seconds = float(raw) / 1000.0
+        except (TypeError, ValueError):
+            seconds = 1.0
+    else:
+        until = model_limits.reset_from_error(err)
+        seconds = ((until - datetime.now(timezone.utc)).total_seconds()
+                   if until is not None else 1.0)
     return max(0.5, min(float(model_limits.SHORT_RATE_LIMIT_MAX_SEC), seconds))
 
 
@@ -1019,15 +1024,22 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
     # because the agent said so after it; without a confirmed submission it is not sent, and
     # after any action that could have submitted it may already be out (parked, never retried).
     halt = _halt_reason(report.state)
+    state = report.state or {}
+    submit_maybe = bool(state.get("submit_maybe"))
+    confirmed = bool(state.get("submit_confirmed"))
+    if not halt and not report.result and submit_maybe and confirmed and outcome.status == "stuck":
+        # The page confirmed the submission before the run ended (budget/deadline), with no
+        # tool-limit halt: it WAS sent, never retry it as stuck.
+        outcome.status = "submitted"
+        outcome.detail = "submission confirmed on the page before the run ended" + note
     if halt:
-        state = report.state or {}
-        submit_maybe = bool(state.get("submit_maybe"))
-        confirmed = bool(state.get("submit_confirmed"))
         if submit_maybe and confirmed:
             # The page confirmed the submission before the limit was hit: it WAS sent.
-            if outcome.status != "submitted":
+            # Only submitted/stuck are promoted; a specific verdict (closed, captcha, ...) stands.
+            if outcome.status in ("submitted", "stuck"):
+                if outcome.status != "submitted":
+                    outcome.detail = "submission confirmed on the page before the tool limit was hit" + note
                 outcome.status = "submitted"
-                outcome.detail = "submission confirmed on the page before the tool limit was hit" + note
         else:
             if outcome.status in ("submitted", "stuck"):
                 if submit_maybe and not confirmed:

@@ -1472,9 +1472,13 @@ def test_submit_maybe_and_confirmation():
           not err and state_of()["actions"].get("click") == 1 and not s7.submit_maybe, f"{state_of()['actions']}")
 
     # final submit labels beyond "Submit": Complete application / Continue / Done are submit-like
+    # for detection; the resume gate regex stays narrow (mid-form Continue must pass).
     for label in ("Complete application", "Continue", "Done", "Confirm and apply"):
-        check(f"submit-like label {label!r}", bool(agent_driver._SUBMITISH_CLICK_RE.search(label)))
-    check("Next is not submit-like", not agent_driver._SUBMITISH_CLICK_RE.search("Next"))
+        check(f"final submit-like label {label!r}", bool(agent_driver._FINAL_SUBMIT_CLICK_RE.search(label)))
+    check("Next is not submit-like", not agent_driver._FINAL_SUBMIT_CLICK_RE.search("Next"))
+    check("gate regex keeps mid-form Continue / Save and Continue allowed",
+          not agent_driver._SUBMITISH_CLICK_RE.search("Continue")
+          and not agent_driver._SUBMITISH_CLICK_RE.search("Save and Continue"))
 
     # a confirmed submission is recorded as submitted even if the agent said stuck after the halt
     s8 = _step_server(StepBrowser(steps=0))

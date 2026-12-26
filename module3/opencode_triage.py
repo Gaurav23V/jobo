@@ -36,6 +36,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar
 
@@ -94,10 +95,15 @@ class RateLimitBusy(RuntimeError):
 
 def _retry_after_seconds(err: dict) -> float:
     raw = err.get("retryAfterMs")
-    try:
-        seconds = float(raw) / 1000.0 if raw is not None else 1.0
-    except (TypeError, ValueError):
-        seconds = 1.0
+    if raw is not None:
+        try:
+            seconds = float(raw) / 1000.0
+        except (TypeError, ValueError):
+            seconds = 1.0
+    else:
+        until = model_limits.reset_from_error(err)
+        seconds = ((until - datetime.now(timezone.utc)).total_seconds()
+                   if until is not None else 1.0)
     return max(0.5, min(float(model_limits.SHORT_RATE_LIMIT_MAX_SEC), seconds))
 
 
