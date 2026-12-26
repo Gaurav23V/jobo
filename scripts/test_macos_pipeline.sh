@@ -153,6 +153,8 @@ check "$(yes_if test "$rc" -eq 0 -a "$(stage_count)" = 8)" "exit 0, all stub sta
 check "$(yes_if test ! -e "$OUT/caf.args")" "caffeinate not called"
 check "$(yes_if test "$(cat "$OUT/display")" = ":0 /run/user/1/.mutter-Xwaylandauth.TEST")" "DISPLAY and XAUTHORITY exported"
 check "$(yes_if test "$(cat "$OUT/path")" = "$TMP/home/.opencode/bin:$TMP/home/.local/bin:$TMP/bin:/usr/bin:/bin")" "PATH as before"
+reset; in_env Linux daily_pipeline.sh NO_WAIT=1 DISPLAY=:99 > "$OUT/log" 2>&1
+check "$(yes_if test "$(cat "$OUT/display")" = ":99 unset")" "a caller's DISPLAY is kept, XAUTHORITY left alone"
 
 echo "8. collect_sources.sh and run_job_batch.sh"
 reset; in_env Darwin collect_sources.sh > "$OUT/log" 2>&1; rc=$?
