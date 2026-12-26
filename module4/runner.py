@@ -1131,7 +1131,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         # signed-in browser before spawning an agent. On-site/Hybrid is refused in code
         # (no agent, no attempt); an unreadable/signed-out page or any error is simply no
         # label and never a rejection.
-        if (worker is None and linkedin_session.enabled()
+        if ((worker is None or (getattr(worker, "role", "") == "linkedin" and not worker.routing))
+                and linkedin_session.enabled()
                 and routing.is_linkedin_listing(job.job_url)):
             label = linkedin_router.read_work_mode(cdp, str(job.job_url or ""))
             if label:

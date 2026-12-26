@@ -809,7 +809,9 @@ class ToolServer:
         note = self.browser.click(ref)
         self._close_listing_tab()
         page = self.page_view(f"clicked {role} {label!r}" + (f" ({note})" if note else ""))
-        if submitish and agent_driver.SUBMITTED_CONFIRM_RE.search(page):
+        if page and agent_driver.SUBMITTED_CONFIRM_RE.search(page):
+            # Even a generic click can be the real submit (SPA buttons with type=button).
+            self.submit_maybe = True
             self.submit_confirmed = True
         return _text(page)
 
@@ -1048,7 +1050,9 @@ class ToolServer:
             self.refunds["click_progress"] += 1
         if submitish and self._click_reply_sent(reply):
             self.submit_maybe = True
-        if submitish and after_text and agent_driver.SUBMITTED_CONFIRM_RE.search(after_text):
+        if after_text and agent_driver.SUBMITTED_CONFIRM_RE.search(after_text):
+            # A confirmation on the page is proof of a submission, whatever the label said.
+            self.submit_maybe = True
             self.submit_confirmed = True
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):
             reply += self._grant_account_budget()
@@ -1311,12 +1315,17 @@ class ToolServer:
         clean = lambda v: submission_audit.safe_text(submission_audit.scrub_passwords(str(v)))  # noqa: E731
         detail = clean(re.sub(r"\s+", " ", str(a.get("detail") or "")).strip())
         if self.halted and status in ("submitted", "stuck"):
-            # A stop is a stop: an agent saying "submitted" after it can only stand if a submit
-            # really happened and the page confirmed it. Otherwise record the truthful stop.
-            if self.submit_maybe and not self.submit_confirmed:
+            # A stop is a stop, but a page confirmation is proof: if the server saw the
+            # submission confirmed before the limit, the job WAS submitted. Otherwise an
+            # agent saying "submitted" cannot stand; record the truthful stop.
+            if self.submit_maybe and self.submit_confirmed:
+                if status != "submitted":
+                    detail = clean("submission confirmed on the page before the tool limit was hit")
+                status = "submitted"
+            elif self.submit_maybe:
                 status = "stuck"
                 detail = clean(agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=self.halted))
-            elif not (self.submit_maybe and self.submit_confirmed):
+            else:
                 status = "stuck"
                 detail = clean(agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=self.halted))
         result = {

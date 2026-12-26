@@ -481,7 +481,7 @@ def section_opencode(root: Path) -> None:
           isinstance(err, opencode_triage.RateLimitBusy) and len(calls()) == 11
           and len(SLEEPS) == opencode_triage.MAX_RATE_LIMIT_RETRIES == 10
           and all(a < b for a, b in zip(SLEEPS[:4], SLEEPS[1:5]))
-          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 31 and block_file_until(PKEY) is None,
+          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 61 and block_file_until(PKEY) is None,
           f"{repr(err)[:60]} calls={len(calls())} sleeps={SLEEPS}")
     fresh_state(root)
     script([{"times": 1, "resp": oc_retry_short(message="You exceeded your current quota: usage limit reached",
@@ -578,7 +578,7 @@ def section_switch(root: Path) -> None:
     check("persistent short 429: after 10 waits (minutes) the backup answers for this call, primary not blocked",
           err is None and res is not None and res.model == FALLBACK and len(calls()) == 12
           and len(SLEEPS) == opencode_triage.MAX_RATE_LIMIT_RETRIES == 10
-          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 31
+          and sum(SLEEPS) >= 180 and max(SLEEPS) <= 61
           and block_file_until(PKEY) is None and block_file_until(FKEY) is None,
           f"{repr(err)[:60]} calls={len(calls())} sleeps={SLEEPS}")
     script([{"resp": oc_json(FIT)}])

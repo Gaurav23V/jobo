@@ -50,7 +50,7 @@ _REJECT_REASON = (
 WORK_MODE_JS = r"""
 (() => {
   try {
-    const LABEL_RE = /^(on-site|hybrid|remote)$/i;
+    const LABEL_RE = /^(on[-\s]?site|hybrid|remote)$/i;
     const BAD_RE = /(similar|related|recommend)/i;
     const visible = (e) => {
       if (!e || !e.getBoundingClientRect) return false;

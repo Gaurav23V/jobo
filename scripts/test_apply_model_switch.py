@@ -590,7 +590,7 @@ def test_short_429_busy() -> None:
     check("persistent short 429: 11 tries on the primary with patient growing waits (minutes), then the backup for this job, nothing blocked",
           spawner.models == [PRIMARY] * 11 + [FALLBACK] and out.status == "submitted" and out.model == FALLBACK
           and len(sleeps) == 10 and all(a < b for a, b in zip(sleeps[:4], sleeps[1:5]))
-          and sum(sleeps) >= 180 and max(sleeps) <= 31
+          and sum(sleeps) >= 180 and max(sleeps) <= 61
           and ml.blocked_until(ml.block_key(PRIMARY)) is None
           and ml.blocked_until(ml.block_key(FALLBACK)) is None,
           f"{spawner.models} sleeps={sleeps}")

@@ -104,6 +104,10 @@ def main(argv: list[str] | None = None) -> int:
             stats["found"] += 1
             entry = _entry(raw)
             label = work_mode.normalize_label(entry.get("label"))
+            if job.applied:
+                # An applied row is never written at all (applied state, status and metadata).
+                stats["applied_untouched"] += 1
+                continue
             if label:
                 if work_mode.label_from_metadata(job.metadata_json) != label:
                     job.metadata_json = work_mode.set_label(job.metadata_json, label)
@@ -112,11 +116,6 @@ def main(argv: list[str] | None = None) -> int:
                     stats["label_stored"] += 1
             else:
                 stats["no_label"] += 1
-
-            if job.applied:
-                # Never unset a real submission; only the label metadata may change above.
-                stats["applied_untouched"] += 1
-                continue
             if entry.get("closed"):
                 detail = _closed_detail(entry)
                 apply_persist.mark_closed(

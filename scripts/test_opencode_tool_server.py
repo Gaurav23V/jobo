@@ -1471,6 +1471,38 @@ def test_submit_maybe_and_confirmation():
     check("a generic click on Next is counted but is not a possible submit",
           not err and state_of()["actions"].get("click") == 1 and not s7.submit_maybe, f"{state_of()['actions']}")
 
+    # final submit labels beyond "Submit": Complete application / Continue / Done are submit-like
+    for label in ("Complete application", "Continue", "Done", "Confirm and apply"):
+        check(f"submit-like label {label!r}", bool(agent_driver._SUBMITISH_CLICK_RE.search(label)))
+    check("Next is not submit-like", not agent_driver._SUBMITISH_CLICK_RE.search("Next"))
+
+    # a confirmed submission is recorded as submitted even if the agent said stuck after the halt
+    s8 = _step_server(StepBrowser(steps=0))
+    s8.halted = "click_button limit (5 clicks)"
+    s8.submit_maybe = True
+    s8.submit_confirmed = True
+    s8._write_state()
+    call(s8, "finish", status="stuck", detail="gave up after the limit")
+    saved8 = json.loads((TMP / "result.json").read_text())
+    check("finish(stuck) after a confirmed submission records submitted, not stuck/not-sent",
+          saved8["status"] == "submitted" and "confirmed" in saved8["detail"].lower(), json.dumps(saved8))
+
+    from module4 import opencode_driver as od
+    for ended, result in (("finished", {"status": "stuck", "detail": "gave up"}), ("deadline", None)):
+        rep = od.RunReport(model="m", result=result, ended=ended,
+                           state={"halted": True, "halt_reason": "click_button limit (5 clicks)",
+                                  "submit_maybe": True, "submit_confirmed": True})
+        out = od.outcome_from_report(rep, base_budget=10, timeout_sec=60)
+        check(f"outcome_from_report ({ended}): halt + confirmed page -> submitted, not parked/retried",
+              out.status == "submitted" and not out.may_have_been_sent, f"{out.status} {out.detail[:80]}")
+    rep = od.RunReport(model="m", result={"status": "stuck", "detail": "gave up"}, ended="finished",
+                       state={"halted": True, "halt_reason": "click_button limit (5 clicks)",
+                              "submit_maybe": True, "submit_confirmed": False})
+    out = od.outcome_from_report(rep, base_budget=10, timeout_sec=60)
+    check("... while halt + possible submit without confirmation is parked, never retried",
+          out.status == "stuck" and out.may_have_been_sent and "may already have been sent" in out.detail,
+          f"{out.status} {out.may_have_been_sent}")
+
 
 def test_browser_click_limit_progress_and_halt():
     print("\n[17] headless Chrome: an 8-step local form completes and posts once; a halted server refuses click")

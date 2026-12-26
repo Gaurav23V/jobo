@@ -90,11 +90,12 @@ KILL_GRACE_SEC = 3
 # Short 429 (concurrency_limit / retry-after <= 60 s): OpenCode's own retries cover the first
 # few seconds; after this many retry events stop the run and retry the same model with a
 # short growing wait + jitter, this many times, before trying the backup for this job.
-# 10 tries with a 30 s cap spans roughly 3.5 minutes of a busy key.
+# 10 tries with a 60 s cap spans roughly 6 minutes of a busy key, and a retry-after up to
+# 60 s is always waited out.
 SHORT_RATE_LIMIT_EVENTS = 3
 MAX_RATE_BUSY_RETRIES = 10
 RATE_BUSY_WAIT_BASE_SEC = 2.0
-RATE_BUSY_WAIT_MAX_SEC = 30.0
+RATE_BUSY_WAIT_MAX_SEC = 60.0
 
 
 HERMES_LAST_COMMIT = "df19a5c"
@@ -902,7 +903,12 @@ def verdict_text(result: dict, state: dict) -> str:
     if halt:
         submit_maybe = bool(state.get("submit_maybe"))
         confirmed = bool(state.get("submit_confirmed"))
-        if status == "submitted" and not (submit_maybe and confirmed):
+        if submit_maybe and confirmed:
+            if status in ("submitted", "stuck"):
+                if status != "submitted":
+                    detail = "submission confirmed on the page before the tool limit was hit"
+                status = "submitted"
+        elif status == "submitted":
             status = "stuck"
             detail = (agent_driver.HALT_MAYBE_SENT_TEMPLATE if submit_maybe
                       else agent_driver.HALT_NOT_SENT_TEMPLATE).format(reason=halt)
@@ -1017,15 +1023,21 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
         state = report.state or {}
         submit_maybe = bool(state.get("submit_maybe"))
         confirmed = bool(state.get("submit_confirmed"))
-        if outcome.status in ("submitted", "stuck"):
-            if submit_maybe and not confirmed:
-                outcome.status = "stuck"
-                outcome.detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt) + note
-            elif not (submit_maybe and confirmed):
-                outcome.status = "stuck"
-                outcome.detail = agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=halt) + note
-        if submit_maybe and not confirmed and outcome.status != "submitted":
-            outcome.may_have_been_sent = True
+        if submit_maybe and confirmed:
+            # The page confirmed the submission before the limit was hit: it WAS sent.
+            if outcome.status != "submitted":
+                outcome.status = "submitted"
+                outcome.detail = "submission confirmed on the page before the tool limit was hit" + note
+        else:
+            if outcome.status in ("submitted", "stuck"):
+                if submit_maybe and not confirmed:
+                    outcome.status = "stuck"
+                    outcome.detail = agent_driver.HALT_MAYBE_SENT_TEMPLATE.format(reason=halt) + note
+                elif not submit_maybe:
+                    outcome.status = "stuck"
+                    outcome.detail = agent_driver.HALT_NOT_SENT_TEMPLATE.format(reason=halt) + note
+            if submit_maybe and not confirmed and outcome.status != "submitted":
+                outcome.may_have_been_sent = True
     outcome.detail = submission_audit.safe_text(submission_audit.scrub_passwords(outcome.detail))
     outcome.fields_filled = submission_audit.safe_obj(outcome.fields_filled)
     outcome.email_mailto = submission_audit.safe_text(outcome.email_mailto)
@@ -1115,8 +1127,9 @@ def _run_job(*, system_prompt, user_prompt, cdp_url, job_id, is_retry, resume_pa
                     # The agent already acted on the page: never re-run (it may have submitted).
                     break
                 if rate_tries < MAX_RATE_BUSY_RETRIES:
-                    wait = min(RATE_BUSY_WAIT_MAX_SEC, RATE_BUSY_WAIT_BASE_SEC * (2 ** rate_tries)
-                               + report.rate_busy_retry_after)
+                    wait = min(RATE_BUSY_WAIT_MAX_SEC,
+                               max(RATE_BUSY_WAIT_BASE_SEC * (2 ** rate_tries),
+                                   report.rate_busy_retry_after))
                     wait += random.uniform(0.0, 1.0)
                     rate_tries += 1
                     logger.warning("[%s] %s busy (short rate limit: %s); waiting %.1fs then retrying "

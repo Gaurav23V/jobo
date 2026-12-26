@@ -113,19 +113,18 @@ def is_short_rate_limit(error: dict | None) -> bool:
     if find_usage_limit(text) or is_limit_notice(message):
         return False
     low = text.lower()
-    if any(word in low for word in ("quota", "usage limit", "insufficient_quota", "billing",
-                                    "credit balance", "out of credit")):
+    if any(word in low for word in ("quota", "usage limit", "insufficient_quota", "insufficient credit",
+                                    "out of credit", "payment required", "billing", "credit balance",
+                                    "credits", "exhausted")):
         return False
     if "concurrency_limit" in low or "concurrency limit" in low:
         return True
-    retry_ms = error.get("retryAfterMs")
-    if isinstance(retry_ms, (int, float, str)):
-        try:
-            seconds = float(retry_ms) / 1000.0
-        except ValueError:
-            seconds = None
-        if seconds is not None:
-            return seconds <= SHORT_RATE_LIMIT_MAX_SEC
+    # Respect every retry-after source reset_from_error knows (header/body string, retryAfterMs,
+    # "resets in 39m"/wall clock): a reset longer than the short window is a real limit.
+    until = reset_from_error(error)
+    if until is not None:
+        seconds = (until - datetime.now(timezone.utc)).total_seconds()
+        return seconds <= SHORT_RATE_LIMIT_MAX_SEC
     # A plain 429 without a retry-after says nothing about the account being out of usage.
     return error.get("status") in (429, "429", None)
 

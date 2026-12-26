@@ -420,6 +420,24 @@ def section_events() -> None:
     check("is_unavailable_error(no-route/unknown) is False",
           not model_limits.is_unavailable_error("provider.no-route")
           and not model_limits.is_unavailable_error("provider.unknown"))
+    for label, error, short in (
+            ("concurrency_limit body", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                        "response": {"body": json.dumps({"error": {"code": "concurrency_limit"}})}}, True),
+            ("short retryAfterMs", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                    "retryAfterMs": 30000}, True),
+            ("retry-after 300 s in body", {"type": "provider.rate-limit", "message": "slow", "status": 429,
+                                           "response": {"body": json.dumps({"headers": {"retry-after": "300"}})}}, False),
+            ("resets in 39m in message", {"type": "provider.rate-limit", "message": "Rate limit (resets in 39m)",
+                                          "status": 429}, False),
+            ("insufficient credits", {"type": "provider.rate-limit", "message": "Insufficient credits",
+                                      "status": 429}, False),
+            ("payment required", {"type": "provider.rate-limit", "message": "Payment required",
+                                  "status": 429}, False),
+            ("usage limit wording", {"type": "provider.rate-limit",
+                                     "message": "You exceeded your current quota: usage limit reached",
+                                     "status": 429, "retryAfterMs": 1000}, False)):
+        check(f"is_short_rate_limit: {label} -> {short}",
+              model_limits.is_short_rate_limit(error) is short, str(error)[:90])
 
     now = datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc)
     check("reset: retryAfterMs", model_limits.reset_from_error({"retryAfterMs": 41000}, now)

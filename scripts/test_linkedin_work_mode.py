@@ -583,6 +583,11 @@ class FixtureServer:
             "/closed-remote": page(
                 top_card("Remote") + "<span>No longer accepting applications</span>" + easy),
             "/authwall/onsite": page(top_card("On-site") + easy),
+            "/easy-late-onsite": page(
+                top_card("") + easy +
+                "<script>setTimeout(() => { const c = document.querySelector('[class*=\"job-details-jobs-unified-top-card\"]');"
+                " if (c) { const s = document.createElement('span'); s.textContent = 'On-site';"
+                " c.appendChild(s); } }, 1300);</script>"),
             "/rw-remote": page(top_card("Remote") + easy),
             "/rw-onsite": page(top_card("On-site") + easy),
             "/rw-hybrid": page(top_card("Hybrid") + easy),
@@ -658,6 +663,10 @@ def test_router(cdp_url: str) -> None:
         r = linkedin_router.resolve(cdp_url, srv.url("/authwall/onsite"), load_timeout=6, _any_host=True)
         check("resolve: authwall -> UNKNOWN, never NOT_REMOTE",
               r.kind == linkedin_router.UNKNOWN and r.work_mode == "", f"{r.kind} {r.work_mode}")
+        r = linkedin_router.resolve(cdp_url, srv.url("/easy-late-onsite"), load_timeout=6, _any_host=True)
+        check("resolve: Easy Apply button that renders before a late On-site label -> NOT_REMOTE",
+              r.kind == linkedin_router.NOT_REMOTE and r.work_mode == "On-site",
+              f"{r.kind} {r.work_mode}")
     finally:
         srv.close()
 
@@ -908,11 +917,11 @@ def test_backfill() -> None:
               and "no longer accepting applications" in r4.module4_last_status,
               repr((r4.applied, r4.should_apply, r4.module4_last_status)))
         r5 = session.get(JobModel, 5)
-        check("applied row keeps applied and its submitted record; label may be stored",
+        check("applied row is untouched: applied, submitted record and metadata all unchanged",
               r5.applied is True and r5.module4_last_status == "submitted"
               and r5.module4_submitted_at == datetime(2026, 11, 1, 9, 0, 0)
               and r5.module4_closed_at is None
-              and json.loads(r5.metadata_json).get("linkedin_work_mode") == "On-site",
+              and json.loads(r5.metadata_json) == {},
               repr((r5.applied, r5.module4_last_status, r5.module4_submitted_at, r5.module4_closed_at,
                     r5.metadata_json)))
         r6 = session.get(JobModel, 6)

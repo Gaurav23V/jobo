@@ -316,6 +316,7 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
         page.call("Page.navigate", {"url": listing_url})
         deadline = time.monotonic() + load_timeout
         info: dict | None = None
+        easy_since: float | None = None
         while time.monotonic() < deadline:
             time.sleep(1.0)
             info = page.eval_json(_CLASSIFY_JS)
@@ -331,12 +332,20 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
                 # The job's own top card says On-site/Hybrid: refused in code, no Apply click.
                 return Route(NOT_REMOTE, reason=work_mode.reject_reason(wm), work_mode=wm)
             if info.get("easy"):
-                return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
+                # The Easy Apply button can render before the top card's work-mode label: wait a
+                # short grace for the label (never reject on absence) before returning.
+                if easy_since is None:
+                    easy_since = time.monotonic()
+                if wm or time.monotonic() - easy_since >= 3.0:
+                    return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
+                continue
             if info.get("ext") and info.get("ready") == "complete":
                 break
         wm = _label(info)
         if work_mode.is_rejected_label(wm):
             return Route(NOT_REMOTE, reason=work_mode.reject_reason(wm), work_mode=wm)
+        if info and info.get("easy"):
+            return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
         if not info or not info.get("ext"):
             return Route(UNKNOWN, reason="no Apply button found on the listing", work_mode=wm)
         ext = info["ext"]

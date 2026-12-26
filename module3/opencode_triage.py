@@ -52,11 +52,12 @@ MAX_ATTEMPTS = 3
 # OpenCode retries a 429 itself (exponential backoff) and never gives up; after this many
 # consecutive short-429 retry events the run is stopped and the same call is retried by jobo
 # with a short growing wait and jitter, this many times, before the backup model is used.
-# 10 tries with a 30 s cap spans roughly 3.5 minutes of a busy key (shared concurrency limit).
+# 10 tries with a 60 s cap spans roughly 6 minutes of a busy key (shared concurrency limit),
+# and a retry-after up to 60 s is always waited out.
 SHORT_RATE_LIMIT_EVENTS = 3
 MAX_RATE_LIMIT_RETRIES = 10
 RATE_LIMIT_WAIT_BASE_SEC = 2.0
-RATE_LIMIT_WAIT_MAX_SEC = 30.0
+RATE_LIMIT_WAIT_MAX_SEC = 60.0
 DEFAULT_TIMEOUT_SEC = 300
 DEFAULT_WORKERS = 2
 
@@ -387,7 +388,8 @@ def generate_structured(
         except RateLimitBusy as e:
             if rate_tries >= MAX_RATE_LIMIT_RETRIES:
                 raise
-            wait = min(RATE_LIMIT_WAIT_MAX_SEC, RATE_LIMIT_WAIT_BASE_SEC * (2 ** rate_tries) + e.retry_after)
+            wait = min(RATE_LIMIT_WAIT_MAX_SEC,
+                       max(RATE_LIMIT_WAIT_BASE_SEC * (2 ** rate_tries), e.retry_after))
             wait += random.uniform(0.0, 1.0)
             rate_tries += 1
             logger.warning("%s busy (short rate limit: %s); waiting %.1fs then retrying the same model (%s/%s).",
