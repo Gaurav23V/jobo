@@ -80,12 +80,24 @@ def _save_credentials(creds) -> None:
         json.dump(token_data, f)
 
 
-def _load_credentials():
-    """Load OAuth2 credentials from token file or run OAuth flow."""
-    creds = None
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value not in ("0", "false", "no", "off")
 
-    # Check if we have a saved token
+
+def _load_credentials():
+    """Load OAuth2 credentials from the token file.
+
+    The browser sign-in blocks until someone completes it, so it runs only when
+    there is no token file, or when JOBO_GMAIL_REAUTH=1 asks for it because the
+    token is unusable. JOBO_GMAIL_INTERACTIVE=0 (unattended runs) never starts it.
+    """
+    interactive = _env_flag("JOBO_GMAIL_INTERACTIVE", True)
+
     if os.path.exists(TOKEN_FILE):
+        cause = None
         try:
             creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
 
@@ -95,15 +107,27 @@ def _load_credentials():
                 creds.refresh(Request())
                 _save_credentials(creds)
 
+            if creds and creds.valid:
+                return creds
+            reason = "it is not valid and cannot be refreshed"
         except Exception as e:
-            logger.warning(f"Failed to load existing token: {e}")
-            creds = None
+            cause = e
+            reason = f"{type(e).__name__}: {e}"
 
-    # If no valid credentials, run OAuth flow
-    if not creds or not creds.valid:
-        creds = _run_oauth_flow()
+        message = f"Cannot use the Gmail token at {TOKEN_FILE}: {reason}"
+        if not (interactive and _env_flag("JOBO_GMAIL_REAUTH", False)):
+            raise RuntimeError(
+                f"{message}. After a network error, just run again. To re-authorise, "
+                "run `uv run python auth_manual.py`."
+            ) from cause
+        logger.warning(f"{message}. JOBO_GMAIL_REAUTH is set, signing in again.")
+    elif not interactive:
+        raise RuntimeError(
+            f"No Gmail token at {TOKEN_FILE} and JOBO_GMAIL_INTERACTIVE=0, so the "
+            "browser sign-in was not started. Run `uv run python auth_manual.py`."
+        )
 
-    return creds
+    return _run_oauth_flow()
 
 
 def _build_query(hours: int) -> str:
@@ -229,7 +253,8 @@ def fetch_emails(hours: int = 24, mark_read: bool = True) -> list[RawEmail]:
         List of RawEmail objects containing email data
 
     Raises:
-        FileNotFoundError: If token file is missing
+        RuntimeError: If the Gmail token is unusable, or missing with
+            JOBO_GMAIL_INTERACTIVE=0
     """
     logger.info(f"Fetching emails from past {hours} hours...")
 

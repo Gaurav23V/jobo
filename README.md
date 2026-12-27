@@ -800,6 +800,8 @@ runs without the file. The main keys:
 | `JOBO_APPLY_RUNNER` | unset | OpenCode is the only runner: unset or `opencode`; anything else is an error |
 | `JOBO_MODEL_BLOCK_SEC` | `3600` | seconds a model that is out of usage is skipped when it named no reset time |
 | `JOBO_OPENCODE_BIN` | on `PATH` | the `opencode` binary |
+| `JOBO_GMAIL_INTERACTIVE` | on | `0` makes a missing Gmail token an error instead of waiting on a browser sign-in; set it for unattended runs |
+| `JOBO_GMAIL_REAUTH` | off | `1` lets the collector sign in again when the saved token cannot be used |
 | `JOBO_MAIL_TOOLS` | on | `0` stops offering the emailed-code tool to the apply agent |
 | `JOBO_TOOL_MAX_CALLS` | `400` | tool calls one apply job may make |
 | `JOBO_OPENCODE_STATE_DIR`, `JOBO_OPENCODE_EVENT_DIR` | `data`, `data/logs/opencode` | where its block file and per-job logs go |
