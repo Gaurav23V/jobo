@@ -1,7 +1,8 @@
 """Offline tests for what ``jobo collector`` does to the mailbox.
 
 It must ask Gmail only for LinkedIn job alerts, mark nothing else as read, and
-change nothing on ``--dry-run``. Gmail is a fake that ignores the query and
+change nothing on ``--dry-run``. A token that cannot be refreshed must raise, not
+wait on a browser sign-in nobody will complete. Gmail is a fake that ignores the query and
 hands back a mixed inbox, so the in-code sender check is tested on its own. All
 mail is invented; the database is a throwaway SQLite file.
 
@@ -15,12 +16,14 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 _TMP = Path(tempfile.mkdtemp(prefix="jobo-collector-test-"))
 os.environ["JOBO_DB_PATH"] = str(_TMP / "unused.db")  # nothing may reach data/jobs.db
 
+from google.auth.exceptions import TransportError  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
@@ -115,7 +118,71 @@ def collect(name: str, **kwargs):
     return gmail, result, urls
 
 
+def load_token(token: str | None, **env: str):
+    """Run _load_credentials on a temp token path with the browser flow stubbed.
+
+    ``token`` is None (no file) or what refreshing it does: "ok" or "offline".
+    Returns (error message or None, times the browser flow started).
+    """
+    path = _TMP / "token.json"
+    path.unlink(missing_ok=True)
+    if token is not None:
+        path.write_text("{}")
+
+    creds = SimpleNamespace(expired=True, refresh_token="invented", valid=False)
+
+    def refresh(_request):
+        if token == "offline":
+            raise TransportError("NameResolutionError: oauth2.googleapis.com")
+        creds.valid = True
+
+    creds.refresh = refresh
+    flows: list[int] = []
+    names = ("TOKEN_FILE", "Credentials", "_run_oauth_flow", "_save_credentials")
+    real = {n: getattr(collector, n) for n in names}
+    collector.TOKEN_FILE = str(path)
+    collector.Credentials = SimpleNamespace(from_authorized_user_file=lambda *a: creds)
+    collector._run_oauth_flow = lambda: flows.append(1)
+    collector._save_credentials = lambda c: None
+    saved = dict(os.environ)
+    os.environ.pop("JOBO_GMAIL_INTERACTIVE", None)
+    os.environ.pop("JOBO_GMAIL_REAUTH", None)
+    os.environ.update(env)
+    try:
+        collector._load_credentials()
+        error = None
+    except RuntimeError as e:
+        error = str(e)
+    finally:
+        for name, value in real.items():
+            setattr(collector, name, value)
+        os.environ.clear()
+        os.environ.update(saved)
+    return error, len(flows)
+
+
+def token_checks() -> None:
+    print("gmail token")
+    error, flows = load_token("offline")
+    check("failed refresh raises with the cause and the fix",
+          error is not None and "NameResolutionError" in error and "auth_manual.py" in error,
+          str(error))
+    check("failed refresh starts no browser sign-in", flows == 0, str(flows))
+    check("good refresh needs no sign-in", load_token("ok") == (None, 0))
+    error, flows = load_token(None, JOBO_GMAIL_INTERACTIVE="0")
+    check("no token, unattended: raises, no sign-in", error is not None and flows == 0,
+          f"{error} {flows}")
+    check("no token, default: signs in", load_token(None) == (None, 1))
+    check("failed refresh with JOBO_GMAIL_REAUTH=1 signs in",
+          load_token("offline", JOBO_GMAIL_REAUTH="1") == (None, 1))
+    error, flows = load_token("offline", JOBO_GMAIL_REAUTH="true", JOBO_GMAIL_INTERACTIVE="0")
+    check("unattended wins over JOBO_GMAIL_REAUTH", error is not None and flows == 0,
+          f"{error} {flows}")
+
+
 def main() -> int:
+    token_checks()
+
     print("normal run")
     gmail, res, urls = collect("run", hours=36)
     check("query names the sender and the window",
