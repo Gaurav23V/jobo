@@ -34,7 +34,7 @@ LOG="$LOG_DIR/run_$STAMP.log"
 
 # GUI session env for the headed browser (LinkedIn profile is signed in there).
 # X11 only: macOS opens browser windows without DISPLAY/XAUTHORITY.
-if [ "$OS" = "Linux" ]; then
+if [ "$OS" = "Linux" ] && [ -z "${DISPLAY:-}" ]; then
   XAUTH=$(ps -eo args | grep -oE '\-auth [^ ]+mutter-Xwaylandauth[^ ]+' | head -1 | awk '{print $2}')
   export DISPLAY=:0
   export XAUTHORITY="$XAUTH"
