@@ -65,3 +65,25 @@ must never qualify.
 
 **Cost:** a little more usage on a job that was moving anyway; a test in the style of
 `scripts/test_long_form_listing.py`.
+
+## Get past captcha walls on job sites (hCaptcha on jobs.lever.co and others)
+
+**Today:** a captcha wall ends the job before an application is attempted. jobs.lever.co
+shows hCaptcha to every visitor, so 3 Lever jobs parked as `captcha_wall` with no attempt
+spent (Aledade, Innovative Solutions, Magnet Forensics). jobo never solves a captcha and
+never retries past one.
+
+**Change:** decide a policy for captcha walls and build the chosen one: hand the challenge
+to Gaurav when he is at the machine (open the site in jobo's browser, wait for his go, then
+continue), or make challenges rarer (signed-in jobo profile / longer-lived cookies), or
+pause the site like Rippling. A paid solving service is possible too, but the challenge is
+on the employer's own application page, so check the site's terms first.
+
+**Gain:** those jobs become applyable instead of dead ends, without losing an attempt.
+
+**Cost:** a handoff needs Gaurav at the keyboard; a paid solver costs money and may break
+site terms; a paused site means no applications there.
+
+**First step:** count which sites and captcha providers block the most jobs
+(`module4/captcha_walls.py`, `jobs.module4_outcome LIKE 'captcha_wall%'`), and test whether
+jobo's signed-in profile on the Linux machine still gets the Lever hCaptcha.
