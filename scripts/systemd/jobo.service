@@ -1,0 +1,20 @@
+[Unit]
+Description=jobo daily pipeline (collect -> enrich -> triage -> apply -> replies)
+Requires=jobo-xvfb.service
+After=jobo-xvfb.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/gaurav23v/jobo
+Environment=DISPLAY=:99
+Environment=PATH=%h/.local/bin:%h/.TinyTeX/bin/x86_64-linux:/usr/local/bin:/usr/bin:/usr/bin/core_perl
+Environment=JOBO_RUN_HOURS=10,22
+Environment=JOBO_GMAIL_INTERACTIVE=0
+UnsetEnvironment=WAYLAND_DISPLAY XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY
+ExecStartPre=-/usr/bin/nm-online -q -t 600
+ExecStartPre=/usr/bin/bash -c 'for i in $(seq 1 120); do curl -fsS -m 5 -o /dev/null https://www.google.com/generate_204 && getent hosts oauth2.googleapis.com >/dev/null && exit 0; sleep 5; done; echo "network not ready after 10 min" >&2; exit 1'
+ExecStart=%h/workspace/gaurav23v/jobo/scripts/daily_pipeline.sh
+TimeoutStartSec=8h
+KillMode=control-group
+Restart=no

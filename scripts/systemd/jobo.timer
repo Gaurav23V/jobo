@@ -1,0 +1,12 @@
+[Unit]
+Description=jobo daily pipeline at 10:00 and 22:00 IST (catch-up when machine was off)
+
+[Timer]
+OnCalendar=*-*-* 10,22:00:00 Asia/Kolkata
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=jobo.service
+
+[Install]
+WantedBy=timers.target
