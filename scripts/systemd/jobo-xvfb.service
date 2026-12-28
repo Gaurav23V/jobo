@@ -1,0 +1,7 @@
+[Unit]
+Description=Private X display for jobo
+StopWhenUnneeded=yes
+
+[Service]
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp
+ExecStartPost=/usr/bin/sleep 2
