@@ -125,7 +125,7 @@ SECRET_JOBO_ENV_RE = re.compile(r"^JOBO_.*(PASSWORD|SECRET|TOKEN)", re.I)
 # so a setting left out silently falls back to the default (JOBO_BW_FOLDER once did).
 # The session file path is the exception: it is set per job (bw_session_file) and never copied from ours.
 BW_TOOL_SETTINGS = (bitwarden.BIN_ENV, bitwarden.STANDARD_ITEM_ENV, bitwarden.LOCK_FILE_ENV,
-                    bitwarden.TIMEOUT_ENV, bitwarden.FOLDER_ENV)
+                    bitwarden.TIMEOUT_ENV, bitwarden.FOLDER_ENV, bitwarden.SCOPE_ENV)
 PRIVATE_DIR = "private"
 
 
@@ -347,6 +347,7 @@ def tool_environment(*, cdp_url: str, job_id: int, resume_path: str, cover_path:
         env["JOBO_TOOL_STOP"] = str(stop_path)
     # Settings the tool server must see exactly as the driver does.
     for name in ("JOBO_PERSONAL_DIR", "JOBO_QUIET_BROWSER", "JOBO_MAIL_TOOLS", "JOBO_UPLOAD_COPY_DIR", "JOBO_TOOL_MAX_CALLS",
+                 "JOBO_PASSKEY_CMD",
                  *BW_TOOL_SETTINGS):
         if os.environ.get(name, "").strip():
             env[name] = os.environ[name].strip()

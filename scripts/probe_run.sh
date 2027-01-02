@@ -25,7 +25,7 @@ else
   echo "pipeline: STOPPED"
 fi
 
-if curl -s -m 3 http://127.0.0.1:9333/json/version >/dev/null 2>&1; then
+if curl -s -m 3 "http://127.0.0.1:${JOBO_BROWSER_CDP_PORT:-9333}/json/version" >/dev/null 2>&1; then
   echo "browser: alive"
 else
   echo "browser: DEAD"

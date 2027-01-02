@@ -161,13 +161,17 @@ the only apply runner; the earlier Hermes runner was removed after commit
   --model opencode-go/deepseek-v4.1-flash [--concurrent 6]`, and
   `scripts/test_opencode_fallback_e2e.py` (a fake provider that runs out of usage
   mid-job; checks no form is ever submitted twice).
-- The browser is jobo's own Chromium profile (default `$HOME/jobo-linkedin-profile`,
-  `JOBO_BROWSER_PROFILE`), signed in to LinkedIn once during setup. The tool
-  server attaches to it over the Chrome DevTools Protocol.
-- With `--form-workers N` (the pipeline uses 3), one worker keeps the
-  LinkedIn-signed-in browser, applies to LinkedIn Easy Apply jobs and routes the
-  rest; up to 5 form workers, each with its own fresh Chromium profile that never
-  signs in to LinkedIn, apply on employers' own sites (`module4/parallel.py`).
+- There is **one browser**: a Chromium on jobo's profile (default
+  `$HOME/jobo-linkedin-profile`, `JOBO_BROWSER_PROFILE`), signed in to LinkedIn once
+  during setup. Every worker uses it, so a site signed in to once stays signed in for
+  all of them and for the next run. jobo checks that a browser really runs on that
+  profile before it uses it, and starts its own on a free port when another program
+  holds the usual one (`module4/shared_browser.py`).
+- With `--form-workers N` (the pipeline uses 3, up to 5), one worker does everything on
+  linkedin.com, one page at a time: it applies to Easy Apply jobs and routes the
+  rest. The form workers apply on employers' own sites (`module4/parallel.py`). Each
+  worker sees only the tabs it opened; it cannot read or close another worker's, or
+  those of another program using the same browser.
 - Code, not the model, does the fiddly parts: uploading your resume (under a
   file name unique to the job, so it can't be confused with an old saved one),
   choosing dropdown values (`module4/answer_book.py`), reading the one-time
@@ -320,9 +324,9 @@ What is different on macOS:
 - While a run script is going, `caffeinate` keeps the Mac and its display awake;
   it lets go when the script ends, however it ends. Closing the lid still
   sleeps a MacBook.
-- jobo's browser is a **visible** Chrome window (up to four during apply with
-  the default three form workers), with jobo's own profiles. Your own browser
-  and its profile are not used. It is started with `--use-mock-keychain`, the
+- jobo's browser is a **visible** Chrome (one browser, with a window for each
+  worker during apply), on jobo's own profile. Your own browser and its profile
+  are not used. It is started with `--use-mock-keychain`, the
   macOS counterpart of `--password-store=basic`: the profile's cookies are not
   protected by the login Keychain, and no Keychain prompt ever appears.
 - **jobo's browser does not keep the focus.** The enrich browser is kept
@@ -334,9 +338,8 @@ What is different on macOS:
   `./setup.sh` comes to the front.
 - **If you pin jobo's browser to another desktop** (Dock icon, Options, Assign
   To), starting it still flips the screen there once: macOS does that for every
-  launch of a pinned app. jobo switches straight back. The LinkedIn browser stays
-  running between runs, so it is launched rarely; enrich launches once per run
-  and each form worker once per apply run. While a browser is starting (a few
+  launch of a pinned app. jobo switches straight back. The apply browser stays
+  running between runs, so it is launched rarely; enrich launches once per run. While a browser is starting (a few
   seconds) jobo may also send you back from an app you opened with the keyboard;
   switch again, or click it.
 
@@ -655,6 +658,17 @@ Save). The standard item and `jobo passwords import` use the same folder; jobo
 creates it if it is missing. Only a folder with exactly that name counts: items
 in a subfolder such as `jobo/work` are invisible too.
 
+**Opening the whole vault.** `JOBO_BW_SCOPE=vault` lets jobo *sign in* with any login
+you have saved, not only those in the folder. It also lets the apply agent sign in to
+Google and use "Continue with Google", gives it authenticator codes
+(`get_2fa_code`) and, with `JOBO_PASSKEY_CMD`, passkeys, and lets jobo's own code sign
+in to LinkedIn again when LinkedIn ended the session
+(`module4/linkedin_signin.py`: one try, then none for 6 hours; a security check is
+still yours to answer). New and changed items still go to the folder only, and the
+model still never sees a password. It does mean a job site's page is open in the
+same browser as your Google and LinkedIn accounts, with an agent that can sign in:
+leave it off if you do not want that.
+
 **One-time setup**
 
 1. Install the Bitwarden CLI (`bw`, https://bitwarden.com/help/cli/) and run
@@ -768,6 +782,8 @@ never gets it.
 | ------- | ------- | ---- |
 | `JOBO_BW_BIN` | `bw` on `PATH` | the Bitwarden CLI binary |
 | `JOBO_BW_SESSION_FILE` | `~/.config/jobo/bw_session` | file holding the unlock session key (mode 600); `BW_SESSION` in the environment wins |
+| `JOBO_BW_SCOPE` | `folder` | `vault` lets jobo sign in with any saved login, see "Opening the whole vault" |
+| `JOBO_PASSKEY_CMD` | | with `JOBO_BW_SCOPE=vault`: a command that makes the passkey for a site usable in jobo's browser; jobo adds the site and `--account <your email>` |
 | `JOBO_BW_FOLDER` | `jobo` | the only Bitwarden folder jobo reads, creates and edits login items in; items outside it are invisible to jobo |
 | `JOBO_BW_STANDARD_ITEM` | `jobo job-site password` | name of the item holding the password for new accounts |
 | `JOBO_BW_LOCK_FILE` | `~/.config/jobo/bw.lock` | lock file that makes parallel apply workers take turns with `bw` |
@@ -790,7 +806,9 @@ runs without the file. The main keys:
 | `JOBO_MIN_FIT_SCORE` | `3` | fit score needed for `should_apply` |
 | `JOBO_ARTIFACTS_DIR` | `data/module3/artifacts` | where cover letters go |
 | `JOBO_DEFAULT_RESUME_PDF` | `personal/resume.pdf` | the one resume every application uploads |
-| `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | jobo's signed-in Chromium profile |
+| `JOBO_BROWSER_PROFILE` | `$HOME/jobo-linkedin-profile` | the profile of jobo's one browser |
+| `JOBO_BROWSER_CDP_PORT` | `9333` | the port jobo's browser listens on; a free one is used when another program has it |
+| `JOBO_BROWSER_LAUNCH_CMD` | | a command that starts the browser on that port and profile, instead of jobo starting it (for example `systemctl --user start jobo-browser.service`) |
 | `JOBO_QUIET_BROWSER` | on | macOS only: `0` lets jobo's browsers take the keyboard focus like any other app |
 | `JOBO_APPLY_FORM_WORKERS` | `3` | form workers used by `daily_pipeline.sh` |
 | `JOBO_NEEDS_CHECK_ENABLED` | `1` | `0` turns off the `needs check` stage of `daily_pipeline.sh` |

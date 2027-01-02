@@ -33,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from module4 import browser_session, constants, runner  # noqa: E402
+from module4 import browser_session, constants, runner, shared_browser  # noqa: E402
 
 CDP = "http://127.0.0.1:9333"
 
@@ -61,7 +61,7 @@ def close_all_tabs() -> None:
 
 def kill_browser() -> None:
     subprocess.run(
-        ["pkill", "-f", f"remote-debugging-port={browser_session.cdp_port()}"],
+        ["pkill", "-f", f"remote-debugging-port={shared_browser.configured_port()}"],
         capture_output=True,
     )
     time.sleep(3)

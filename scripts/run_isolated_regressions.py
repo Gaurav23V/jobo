@@ -123,6 +123,7 @@ SUITES = (
     'test_macos_ready',
     'test_quiet_browser',
     'test_one_resume',
+    'test_shared_browser',
 )
 LEGACY_BROWSER = {
     'test_upload_stale_node', 'test_form_filler', 'test_live_failure_replay',
@@ -152,6 +153,7 @@ SELF_ISOLATED = {
     'test_bitwarden_passwords',
     'test_macos_ready',  # checks the real profile argument of the launch code; starts no browser
     'test_quiet_browser',  # its own headless browsers and local pages
+    'test_shared_browser',  # its own headless browsers and local pages
     'test_linkedin_work_mode',  # its own headless browser and local pages
 }
 UNITTEST_SUITES = {'test_clicker', 'test_upload_stability', 'test_field_clear',
@@ -437,7 +439,10 @@ class Guards:
             self.refuse(f'Subprocess refused (no agents/models/shell commands): {exe}')
         p = flag(argv, '--user-data-dir')
         cdp = flag(argv, '--remote-debugging-port')
-        if not p or not beneath(p, self.root) or cdp not in {str(self.port), '0'}:
+        # A suite that starts several browsers picks free ports itself: the ephemeral range only,
+        # where no production browser listens (the same range network() allows).
+        own_port = cdp in {str(self.port), '0'} or (str(cdp or '').isdigit() and 32768 <= int(cdp) <= 65535)
+        if not p or not beneath(p, self.root) or not own_port:
             self.refuse('Browser launch without owned profile and isolated port refused')
         if exe != self.launcher.resolve() and not any(a.startswith('--headless') for a in argv):
             self.refuse('Headed browser launch refused')
@@ -566,8 +571,16 @@ def child(name: str, root: Path, port: int) -> int:
                         print(f'Isolated recovery killed exact owned PIDs: {pids}', flush=True)
                     setattr(module, 'kill_browser', kill_browser)
                 # Recovery must exercise its OWN cold-start branch, not a prestart.
-                elif not browser_session.ensure_healthy(profile):
-                    raise IsolationError('Isolated Chromium did not become healthy')
+                else:
+                    view = browser_session.ensure_healthy(profile)
+                    if not view:
+                        raise IsolationError('Isolated Chromium did not become healthy')
+                    # Like a worker: the suite sees its own tabs only, not the browser's start tab.
+                    for attr in ('CDP', 'CDP_URL'):
+                        if hasattr(module, attr):
+                            setattr(module, attr, view)
+                    if hasattr(module, 'CDP_PORT'):
+                        setattr(module, 'CDP_PORT', browser_session.view_port())
             if name in UNITTEST_SUITES:
                 suite = unittest.defaultTestLoader.loadTestsFromModule(module)
                 if suite.countTestCases() == 0:
@@ -671,6 +684,7 @@ def environment(root: Path, port: int, chrome: str, platform: str = sys.platform
         'PYTHONUNBUFFERED': '1', 'PYTHONNOUSERSITE': '1',
         'PYTHON_DOTENV_DISABLED': '1',  # no suite may load a .env from a parent folder
         'JOBO_BROWSER_CDP_PORT': str(port), 'JOBO_BROWSER_PROFILE': str(root / 'profile'),
+        'JOBO_BROWSER_STATE_DIR': str(root / 'browser-state'),
         'JOBO_CHROME_BIN': str(launcher), 'BROWSER_CDP_URL': f'http://127.0.0.1:{port}',
         # Suites stub the agent and never run opencode. A path that does not
         # exist keeps the runner's apply preflight off the real install.

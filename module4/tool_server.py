@@ -56,6 +56,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 import traceback
@@ -257,7 +259,7 @@ def _schema(props: dict, required: list[str] | None = None) -> dict:
 _STR = {"type": "string"}
 
 
-def tool_definitions(mail_tools: bool) -> list[dict]:
+def tool_definitions(mail_tools: bool, *, sign_in_tools: bool = False, passkeys: bool = False) -> list[dict]:
     tools = [
         {"name": "open_url", "description": "Open a URL in the job browser's current tab and return the page view.",
          "inputSchema": _schema({"url": _STR}, ["url"])},
@@ -320,6 +322,18 @@ def tool_definitions(mail_tools: bool) -> list[dict]:
             "description": ("Fetch the verification code (or sign-in link) just emailed to the candidate. Trigger the "
                             "site's 'send code' control FIRST. sender_domain is the site that sends it."),
             "inputSchema": _schema({"sender_domain": _STR, "subject_hint": _STR}, ["sender_domain"])})
+    if sign_in_tools:
+        tools.append({
+            "name": "get_2fa_code",
+            "description": ("The current authenticator-app code for the candidate's account on this page's site. For a "
+                            "'6-digit code from your authenticator app' step; an emailed code is get_email_code."),
+            "inputSchema": _schema({})})
+    if passkeys:
+        tools.append({
+            "name": "use_passkey",
+            "description": ("Get the candidate's passkey for a site ready in this browser. Call it on the site's sign-in "
+                            "page, then click its 'passkey' option. site is the site's domain."),
+            "inputSchema": _schema({"site": _STR}, ["site"])})
     tools.append({
         "name": "finish",
         "description": ("Report the final result. Call exactly once, last. status is the verdict, detail one short "
@@ -401,6 +415,7 @@ class ToolServer:
         self.job_passwords: dict[tuple[str, str], str] = {}  # ("create"|"reset", host) -> the password of this job's sign-up / reset
         self.reset_hosts: set[str] = set()  # hosts whose reset link open_reset_link opened in this job
         self.password_fills = 0
+        self.sign_in_user = ""  # the username of the login fill_password used last
         self.bitwarden_blocker: dict | None = None
         self.hidden_urls: list[str] = []  # reset links: never shown to the model again
         self.otp_not_before = datetime.now(timezone.utc) - timedelta(seconds=agent_driver.OTP_CLOCK_SLACK_SEC)
@@ -414,7 +429,10 @@ class ToolServer:
             browser_session.forget_tabs(self.cdp_url)
         except Exception:  # pragma: no cover - bookkeeping only
             pass
-        self.tools = {t["name"]: t for t in tool_definitions(self.mail_tools)}
+        self.whole_vault = bitwarden.whole_vault(self.env)
+        account_guard.allow_google_sign_in(self.whole_vault)
+        self.tools = {t["name"]: t for t in tool_definitions(
+            self.mail_tools, sign_in_tools=self.whole_vault, passkeys=bool(self.whole_vault and self._passkey_cmd()))}
         _install_input_hook()
         _mask_password_values()
         _ACTIVE[:] = [self]
@@ -1231,6 +1249,7 @@ class ToolServer:
         if purpose == "sign_in":
             site = client.find_site_login(host, email)
             self._have(site)
+            self.sign_in_user = site.username.strip() if site else ""
             if site:
                 self._fits(site.password, max_len)
                 return site.password
@@ -1314,7 +1333,7 @@ class ToolServer:
             return self._refused("cannot tell which site this password field belongs to")
         if info.get("closed_shadow"):
             return self._refused("that password field is inside a closed shadow root, which jobo cannot check or hide")
-        if account_guard._is_protected_host(host):
+        if account_guard._is_protected_host(host) and not (self.whole_vault and purpose == "sign_in"):
             return self._refused("passwords are never typed on LinkedIn or Google pages (the candidate's own accounts)")
         if purpose == "reset" and host not in self.reset_hosts:
             # A reset rewrites the stored password of an account. It is only allowed on the site whose reset
@@ -1347,7 +1366,57 @@ class ToolServer:
         if self.bitwarden_blocker:  # a blocker in the state always means "the LAST password attempt failed"
             self.bitwarden_blocker = None
             self._write_state()
+        if purpose == "sign_in" and self.sign_in_user and self.sign_in_user.lower() != (personal.email() or "").lower():
+            return _text(f"filled. This site's saved account signs in as {self.sign_in_user!r}: make sure the "
+                         "email / username box holds exactly that.")
         return _text("filled")
+
+    def _passkey_cmd(self) -> list[str]:
+        try:
+            return shlex.split(str(self.env.get("JOBO_PASSKEY_CMD", "") or ""))
+        except ValueError:
+            return []
+
+    def _page_host(self) -> str:
+        return bitwarden.site_host(str(self._need_browser().current_page().get("url", "") or ""))
+
+    def t_get_2fa_code(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
+        if self.counts.get("get_2fa_code", 0) > agent_driver.MAX_OTP_ROUNDS:
+            return self._halt_and_refuse(f"get_2fa_code limit ({agent_driver.MAX_OTP_ROUNDS} codes)")
+        host = self._page_host()
+        try:
+            client = self._client()
+            with client.serialized():
+                login = client.find_site_login(host, personal.email())
+                self._have(login)
+                if login is None or not login.has_totp:
+                    return _error(f"refused: the password manager has no authenticator code for {host or 'this page'}.")
+                code = client.totp(login.item_id)
+        except bitwarden.BitwardenUnavailable as e:
+            return self._bitwarden_refusal(e.reason, host)
+        return _text(f"AUTHENTICATOR_CODE: {code}\nType it into the code field now; it changes every 30 seconds.")
+
+    def t_use_passkey(self, a: dict) -> dict:
+        if self.halted:
+            return _error(self._halt_refusal())
+        site = bitwarden.site_host(str(a.get("site") or ""))
+        host = self._page_host()
+        # Only for the site this page belongs to: a page must not be able to ask for another site's.
+        if not site or not (host == site or host.endswith("." + site)):
+            return _error(f"refused: open the sign-in page of {site or 'that site'} first (this page is {host or 'unknown'}).")
+        cmd = [*self._passkey_cmd(), site]
+        if personal.email():
+            cmd += ["--account", personal.email()]
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL,
+                                  env=bitwarden.child_environment(dict(self.env) | {"PATH": os.environ.get("PATH", "")}))
+        except (OSError, subprocess.SubprocessError) as e:
+            return _error(f"refused: the passkey helper could not run ({type(e).__name__}).")
+        if done.returncode != 0:
+            return _error(f"refused: no usable passkey for {site}. Use another way to sign in.")
+        return _text(f"The passkey for {site} is ready. Click the page's passkey option now.")
 
     def t_open_reset_link(self, a: dict) -> dict:
         """The site's reset mail (Gmail, same gate as get_email_code), opened by CODE in this tab."""

@@ -40,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover
     websocket = None  # type: ignore[assignment]
 
-RESCAN_SEC = 10.0
+RESCAN_SEC = 3.0
 RECONNECT_SEC = 5.0
 
 
@@ -98,11 +98,21 @@ class FrameKeeper:
             self._ws.send(json.dumps(msg))
             return self._id
 
-    def _attach(self, info: dict) -> None:
+    def _attach(self, info: dict, mine: set[str] | None = None) -> None:
         tid = info.get("targetId", "")
         if info.get("type") != "page" or not tid or tid in self.sessions or tid in self._attaching.values():
             return
+        if tid not in (self._mine() if mine is None else mine):
+            return  # another worker's tab: its own keeper holds it
         self._attaching[self._send("Target.attachToTarget", {"targetId": tid, "flatten": True})] = tid
+
+    def _mine(self) -> set[str]:
+        """The pages behind cdp_url: a worker's view lists only its own."""
+        try:
+            with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5) as r:
+                return {t.get("id", "") for t in json.loads(r.read().decode()) if t.get("type") == "page"}
+        except (OSError, ValueError):
+            return set()
 
     def _handle(self, msg: dict) -> None:
         method = msg.get("method", "")
@@ -150,8 +160,9 @@ class FrameKeeper:
                     except websocket.WebSocketTimeoutException:
                         continue
                     if "id" in msg and "targetInfos" in (msg.get("result") or {}):
+                        mine = self._mine()  # once per scan, however many tabs are open
                         for info in msg["result"]["targetInfos"]:
-                            self._attach(info)
+                            self._attach(info, mine)
                     else:
                         self._handle(msg)
             except Exception as e:

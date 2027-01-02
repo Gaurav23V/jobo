@@ -236,10 +236,10 @@ fi
 # way to see what a multi-hour run is actually doing; --quiet drops to
 # WARNING-only and silently swallowed all of this in every historical log.
 #
-# Parallel apply (GHO-5, module4/parallel.py): one LinkedIn worker on the
-# signed-in browser routes each listing and applies Easy Apply itself; the
-# form workers (own Chromium + LinkedIn-free profile each, CDP 9342+) apply on
-# employers' own sites. JOBO_APPLY_FORM_WORKERS=0 is the old single worker.
+# Parallel apply (GHO-5, module4/parallel.py): one LinkedIn worker routes each
+# listing and applies Easy Apply itself; the form workers apply on employers'
+# own sites. All of them share jobo's one browser (module4/shared_browser.py).
+# JOBO_APPLY_FORM_WORKERS=0 is a single worker.
 FORM_WORKERS="${JOBO_APPLY_FORM_WORKERS:-3}"
 if ! run_stage "apply" apply --form-workers "$FORM_WORKERS"; then
   [ "$STAGE_RC" -ne 6 ] && FAILED=1

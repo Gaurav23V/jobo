@@ -61,6 +61,7 @@ from module4 import (  # noqa: E402
     parallel,
     preflight,
     runner,
+    shared_browser,
     submission_audit,
     upload_names,
 )
@@ -436,7 +437,7 @@ def t10_router_keeps_browser_alive() -> None:
     import json
     import urllib.request
 
-    if browser_session.cdp_port() == 9333:
+    if shared_browser.configured_port() == 9333:
         check("refusing to run against the production browser port 9333", False)
         return
 
@@ -494,7 +495,7 @@ def t10_router_keeps_browser_alive() -> None:
                 ok_routes += 1
             browser_session.close_extra_tabs()
             browser_session.close_extra_tabs()
-            if not browser_session._cdp_alive(browser_session.cdp_port()) or not pages():
+            if not browser_session._VIEW.alive() or not pages():
                 alive = False
                 break
         check("router captured the employer URL every time", ok_routes == 10, f"{ok_routes}/10")

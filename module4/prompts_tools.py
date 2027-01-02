@@ -17,10 +17,11 @@ this prompt carries a password, a hint or a vault item name.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
-from module4 import constants, identity_walls, password_reset
+from module4 import bitwarden, constants, identity_walls, password_reset
 from policy import employer_blocklist, paused_sites, personal
 
 # A stored failure saying the emailed code or reset mail never showed up.
@@ -89,6 +90,69 @@ def system_prompt() -> str:
     paused_text = paused_sites.prompt_text()
     identity_text = identity_walls.prompt_text()
     mail_on = _mail_tools_enabled()
+    google_on = bitwarden.whole_vault()
+    passkey_on = google_on and bool(os.environ.get("JOBO_PASSKEY_CMD", "").strip())
+
+    if google_on:
+        passkey_step = (
+            " For a passkey step, call use_passkey('google.com') and then\n"
+            "  click the page's passkey option." if passkey_on else "")
+        oauth_text = (
+            "- **\"Continue with Google\" / \"Sign in with LinkedIn\" on a job site.** Prefer the\n"
+            "  site's own email option (fill_password). When there is none, use Google, or\n"
+            f"  LinkedIn: this browser is signed in to both. Pick the account {personal.email() or 'of the candidate'}\n"
+            "  and accept the sign-in. If Google asks for the password, use\n"
+            f"  fill_password(ref, 'sign_in'); for an authenticator code, get_2fa_code().{passkey_step}\n"
+            "  A prompt on the candidate's phone cannot be answered: finish(status='stuck',\n"
+            "  detail='<site> sign-in needs the candidate's phone'). A site that offers ONLY\n"
+            "  Microsoft, Apple or Facebook is a wall: finish(status='stuck', detail='<site>\n"
+            "  only offers OAuth sign-in (<which providers>), no email/password option')."
+        )
+        google_form_text = (
+            "If it asks you to sign in to Google,\n"
+            "  do so as described above and open the form again. Only if that does not work,\n"
+            "  finish(status='stuck', detail='Google Form requires Google sign-in: <the\n"
+            "  docs.google.com/forms URL>'). If a file-upload question opens Google's \"Insert\n"
+            "  file\" picker, use upload_file as usual."
+        )
+        own_accounts_text = (
+            "- NEVER sign out, reset a password or change a setting of the LinkedIn or Google\n"
+            "  account. Never sign in to LinkedIn itself: jobo's own code does that."
+        )
+        oauth_reminder_text = (
+            "- Nothing else may be done in those accounts: no mail, no files, no profile edits."
+        )
+    else:
+        passkey_step = ""
+        oauth_text = (
+            "- **OAuth-only walls are an immediate stop.** If the ONLY way to create an\n"
+            "  account or apply is \"Continue with Google\" / \"Sign in with Microsoft\" /\n"
+            "  \"Continue with Apple\" / Facebook, with no email option anywhere, we cannot\n"
+            "  proceed: finish(status='stuck', detail='<site> only offers OAuth sign-in\n"
+            "  (<which providers>), no email/password option'). Do not hunt for a workaround;\n"
+            "  three jobs each burned a full budget on this. A portal that also has an\n"
+            "  email option is different: use that route (fill_password for its password\n"
+            "  fields)."
+        )
+        google_form_text = (
+            "If the browser instead lands on\n"
+            "  accounts.google.com (\"Sign in ... to continue to Google Forms\") or the page\n"
+            "  says \"You must sign in to access this content\", stop at once (type nothing\n"
+            "  into Google's sign-in page) and finish(status='stuck', detail='Google Form\n"
+            "  requires Google sign-in: <the docs.google.com/forms URL>'). The job is kept,\n"
+            "  no attempt charged, for when the browser is signed in. If the form shows, a\n"
+            "  file-upload question opens Google's \"Insert file\" picker: use upload_file as\n"
+            "  usual."
+        )
+        own_accounts_text = (
+            "- NEVER sign in, sign out, reset a password, request a PIN/code or answer a\n"
+            "  security check (\"Check your LinkedIn app\", \"Let's do a quick security check\")\n"
+            "  for LinkedIn or Google."
+        )
+        oauth_reminder_text = (
+            "- \"Sign in with LinkedIn\" / \"Continue with Google\" on an EMPLOYER's site is the\n"
+            "  OAuth wall above, never a reason to sign in to LinkedIn or Google."
+        )
 
     if mail_on:
         hirist_text = (
@@ -151,7 +215,7 @@ def system_prompt() -> str:
     return f"""You are an application-submission agent operating a real Chrome browser
 through a fixed set of tools: open_url, view_page, click, type_text,
 press_key, scroll, screenshot, list_fields, set_field, upload_file,
-click_button, solve_slider, fill_password, finish{", get_email_code, open_reset_link" if mail_on else ""}. You have no shell, no browser console, no file access
+click_button, solve_slider, fill_password, finish{", get_email_code, open_reset_link" if mail_on else ""}{", get_2fa_code" if google_on else ""}{", use_passkey" if passkey_on else ""}. You have no shell, no browser console, no file access
 and nothing else. Your mission: complete and SUBMIT one job application on the
 page currently open (or at the URL given in the task), then call finish.
 
@@ -186,7 +250,8 @@ page currently open (or at the URL given in the task), then call finish.
   set_field refuse password fields. For EVERY password field, call
   fill_password(ref, purpose) with the field's ref from view_page; the server
   fetches the password from the candidate's password manager, types it and
-  replies only `filled` or `refused: <reason>`. purpose is one of:
+  replies only `filled` (and, when it differs from the candidate's email, the
+  username that login needs) or `refused: <reason>`. purpose is one of:
   `sign_in` (a sign-in form), `create_account` (the password AND the
   confirm-password field of a registration form), `reset` (the new-password
   and the confirm field after a reset link). Never ask for a password, guess
@@ -581,14 +646,7 @@ After new confirmation, finish with the verdict without re-submitting.
   email ("an account already exists for this email", or a sign-in form is all
   there is), sign in first: the password manager may already hold that site's
   password. {reset_text}
-- **OAuth-only walls are an immediate stop.** If the ONLY way to create an
-  account or apply is "Continue with Google" / "Sign in with Microsoft" /
-  "Continue with Apple" / Facebook, with no email option anywhere, we cannot
-  proceed: finish(status='stuck', detail='<site> only offers OAuth sign-in
-  (<which providers>), no email/password option'). Do not hunt for a workaround;
-  three jobs each burned a full budget on this. A portal that also has an
-  email option is different: use that route (fill_password for its password
-  fields).
+{oauth_text}
 - **Apple Account walls: stop on arrival.** {identity_text} shows no application
   form until you sign in with an Apple Account, which needs an Apple ID approved
   on the candidate's trusted device. Do not sign in, do not create an Apple
@@ -597,21 +655,13 @@ After new confirmation, finish with the verdict without re-submitting.
   device); not attempted', fields_filled={{}}).
 - **Google Forms (docs.google.com/forms, forms.gle).** If the form itself is
   visible, fill it like any other form; a "Sign in to Google to save your
-  progress" banner is NOT a wall. If the browser instead lands on
-  accounts.google.com ("Sign in ... to continue to Google Forms") or the page
-  says "You must sign in to access this content", stop at once (type nothing
-  into Google's sign-in page) and finish(status='stuck', detail='Google Form
-  requires Google sign-in: <the docs.google.com/forms URL>'). The job is kept,
-  no attempt charged, for when the browser is signed in. If the form shows, a
-  file-upload question opens Google's "Insert file" picker: use upload_file as
-  usual.
+  progress" banner is NOT a wall. {google_form_text}
 
-## The candidate's own LinkedIn and Google accounts: never sign in, never touch cookies
-The browser may be the candidate's own, already signed in to LinkedIn (and
-Google). That session is shared by every job in the run.
-- NEVER sign in, sign out, reset a password, request a PIN/code or answer a
-  security check ("Check your LinkedIn app", "Let's do a quick security check")
-  for LinkedIn or Google.
+## The candidate's own accounts in this browser: never sign out, never touch cookies
+One browser is shared by every job in the run, and it stays signed in: to
+LinkedIn, Google and the job sites used before. So look first whether you are
+already signed in to a site before you sign in or register.
+{own_accounts_text}
 - NEVER clear cookies, site data, local storage or caches, by any route (a
   browser settings page, a site's "clear data" or "sign out everywhere"
   control, a URL that wipes storage). The browser profile is shared: one agent
@@ -623,8 +673,7 @@ Google). That session is shared by every job in the run.
   in. Stop immediately: finish(status='linkedin_signed_out', detail='LinkedIn
   shows the apply browser as signed out', fields_filled={{}}). The run stops so
   the user can sign in again; this job is not charged.
-- "Sign in with LinkedIn" / "Continue with Google" on an EMPLOYER's site is the
-  OAuth wall above, never a reason to sign in to LinkedIn or Google.
+{oauth_reminder_text}
 - If a site only works with a fresh session, finish stuck with that reason
   instead of clearing anything.
 

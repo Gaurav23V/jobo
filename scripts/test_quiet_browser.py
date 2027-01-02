@@ -38,7 +38,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import Base, JobModel  # noqa: E402
 from module2 import linkedin_fetch, linkedin_guest  # noqa: E402
 from module2 import runner as m2runner  # noqa: E402
-from module4 import browser_session, cdp_browser, linkedin_session  # noqa: E402
+from module4 import browser_session, cdp_browser, linkedin_session, shared_browser  # noqa: E402
 from policy import quiet_browser  # noqa: E402
 from scripts import run_isolated_regressions as harness  # noqa: E402
 from scripts import testbrowser  # noqa: E402
@@ -299,8 +299,7 @@ def settings() -> None:
     for value in ("0", "false", "off", "no"):
         with env(JOBO_QUIET_BROWSER=value):
             check(f"JOBO_QUIET_BROWSER={value} turns it off", not quiet_browser.enabled("darwin")
-                  and quiet_browser.launch_args("apply") == [] and quiet_browser.watch("apply") is quiet_browser.OFF
-                  and quiet_browser.open_tab(closed_url(), "about:blank") is None)
+                  and quiet_browser.launch_args("apply") == [] and quiet_browser.watch("apply") is quiet_browser.OFF)
 
     def broken():
         raise OSError("no AppKit here")
@@ -308,10 +307,6 @@ def settings() -> None:
     with patch.object(quiet_browser, "enabled", lambda *a: True), patch.object(quiet_browser, "MacDesk", broken):
         check("a macOS call that fails leaves the browser as before, without raising",
               quiet_browser.watch("apply", closed_url()) is quiet_browser.OFF)
-    with patch.object(quiet_browser, "enabled", lambda *a: True):
-        check("no browser to ask for a background tab -> None (the caller opens it as before)",
-              quiet_browser.open_tab(closed_url(), "about:blank", timeout=1) is None)
-
     class Raising(Desk):
         calls = 0
 
@@ -398,20 +393,21 @@ def launches(base: Path) -> None:
             events.append(f"watch {kind}")
             return FakeGuard(events)
 
-        alive = iter([running, True])
+        profile = base / "profile"
         with patch.object(sys, "platform", platform), \
                 env(JOBO_CHROME_BIN=str(binary), JOBO_BROWSER_CDP_PORT="45999", DISPLAY=":0",
                     JOBO_QUIET_BROWSER=setting), \
                 patch.object(browser_session.subprocess, "Popen", popen), \
-                patch.object(browser_session, "_cdp_alive", lambda *a, **k: next(alive)), \
+                patch.object(shared_browser, "command_line",
+                             lambda *a, **k: f"x --user-data-dir={profile}" if running or argv else None), \
                 patch.object(quiet_browser, "watch", watch):
-            browser_session.ensure_browser_running(base / "profile", **kw)
+            browser_session.start_browser(profile, **kw)
         return argv, events
 
     argv, events = apply_launch()
     check("apply browser: marked as jobo's", "--jobo-browser=apply" in argv, argv)
     check("apply browser: the guard looks at the focus before the launch",
-          events == ["watch apply", "launching", "popen", "launched"], events)
+          events[:4] == ["watch apply", "launching", "popen", "launched"], events)
     for label, kwargs in (("Linux", {"platform": "linux"}), ("JOBO_QUIET_BROWSER=0", {"setting": "0"})):
         argv, events = apply_launch(**kwargs)
         check(f"apply browser, {label}: command line as before", not any("jobo-browser" in a for a in argv), argv)
@@ -787,11 +783,22 @@ def apply_side(base: Path) -> None:
             patch.object(quiet_browser, "enabled", lambda *a: True), \
             patch.object(quiet_browser, "watch", watch), \
             patch.object(cdp_browser.Browser, "_http", http):
-        browser = cdp_browser.Browser(cdp)
+        view = shared_browser.View(cdp)  # what a worker talks to: every tab it opens goes through here
+        created: list[dict] = []
+        real_call = view._browser
+
+        def call(method, **params):
+            if method == "Target.createTarget":
+                created.append(params)
+            return real_call(method, **params)
+
+        view._browser = call
+        view.open()
+        browser = cdp_browser.Browser(view.url)
         try:
             browser.navigate(root + "/c")
-            tab = quiet_browser.open_tab(cdp, root + "/e")
-            check("a background tab opens through the browser", bool(tab and tab.get("id")), tab)
+            check("a new tab is opened in the background, in a window of its own",
+                  bool(view.open(root + "/e")) and all(c["background"] and c["newWindow"] for c in created), created)
             end = time.monotonic() + 30
             while time.monotonic() < end and not any(p["url"].endswith("/e") for p in browser.pages()):
                 time.sleep(0.2)
@@ -799,8 +806,8 @@ def apply_side(base: Path) -> None:
             armed.clear()
             browser.sync(follow_new=True)
             check("the new tab is followed and can be read", "Title-Epsilon" in browser.snapshot().text)
-            check("a followed tab that is not drawing is activated, with the guard armed first",
-                  armed[-1:] == ["apply"] and any("/json/activate/" in p for p in asked), (armed, asked))
+            check("it draws in its own window, so nothing has to be activated",
+                  visible(browser) == "visible" and not armed and not any("/json/activate/" in p for p in asked), (armed, asked))
             asked.clear()
             armed.clear()
             other = [p["id"] for p in browser.pages()][1]
@@ -817,7 +824,7 @@ def apply_side(base: Path) -> None:
             check("a first tab that is not drawing is still activated",
                   armed == ["apply"] and f"/json/activate/{other}" in asked, (armed, asked))
             browser.sync(follow_new=False)
-            quiet_browser.open_tab(cdp, root + "/c#hidden")
+            view.open(root + "/c#hidden")
             end = time.monotonic() + 30
             while time.monotonic() < end and not any(p["url"].endswith("#hidden") for p in browser.pages()):
                 time.sleep(0.2)
@@ -864,7 +871,7 @@ def apply_side(base: Path) -> None:
                     error = str(e)
             check("with no new tab, the failure is still reported", "timed out" in error, error)
 
-            asked.clear()
+            created.clear()
             browser.target_id = ""
             browser.known = set()
             for page in browser.pages()[1:]:
@@ -872,18 +879,18 @@ def apply_side(base: Path) -> None:
             time.sleep(0.5)
             with patch.object(browser, "pages", side_effect=[[], browser.pages()]):
                 browser.sync()
-            check("a blank tab is opened in the background, not with /json/new",
-                  not any(p.startswith("/json/new") for p in asked), asked)
+            check("a blank tab is opened in the background", len(created) == 1 and created[0]["background"], created)
+            created.clear()
             check("the page jobo is on stays visible", visible(browser) == "visible", visible(browser))
 
             with patch.object(linkedin_session, "PROBE_URL", root + "/c"), \
                     patch.object(linkedin_session, "_http_json", wraps=linkedin_session._http_json) as calls:
-                state = linkedin_session.probe_feed(cdp, settle_sec=3.0)
+                state = linkedin_session.probe_feed(view.url, settle_sec=3.0)
             check("the LinkedIn probe tab is opened in the background",
-                  state.signed_in and not any("/json/new" in c.args[0] for c in calls.call_args_list),
-                  (state, calls.call_args_list))
+                  state.signed_in and len(created) == 1 and created[0]["background"], (state, calls.call_args_list, created))
         finally:
             browser.close()
+            view.close()
 
 
 def main() -> int:

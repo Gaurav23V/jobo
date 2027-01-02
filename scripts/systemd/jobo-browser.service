@@ -1,0 +1,10 @@
+[Unit]
+Description=jobo's shared Chromium (module4/shared_browser.py)
+Requires=jobo-xvfb.service
+After=jobo-xvfb.service
+
+[Service]
+Environment=DISPLAY=:99
+UnsetEnvironment=WAYLAND_DISPLAY XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY
+ExecStart=/usr/lib/chromium/chromium --user-data-dir=%h/jobo-linkedin-profile --remote-debugging-port=9333 --remote-debugging-address=127.0.0.1 --password-store=basic --no-first-run --no-default-browser-check --disable-session-crashed-bubble about:blank
+Restart=on-failure

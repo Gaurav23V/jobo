@@ -2,14 +2,13 @@
 
 Every queued job is a LinkedIn listing, but most applications happen on the
 employer's own site (about 83% of submissions to mid-October 2026). Only the
-LinkedIn worker's browser is signed in to LinkedIn, so it opens each listing
-first, with no model involved, and decides:
+LinkedIn worker works on linkedin.com, so it opens each listing first, with no
+model involved, and decides:
 
   * external - LinkedIn's "Apply" button opens the employer's form. The form
     URL is captured from the tab that opens, and the job goes to a form
-    worker, whose browser has never seen LinkedIn.
-  * easy_apply - the LinkedIn Easy Apply modal; only the signed-in browser
-    can do it, so the LinkedIn worker keeps it.
+    worker.
+  * easy_apply - the LinkedIn Easy Apply modal; the LinkedIn worker keeps it.
   * closed - LinkedIn says the posting no longer accepts applications.
   * unknown - anything else (no apply button found, sign-in wall, the click
     opened nothing, a timeout). The LinkedIn worker then applies to it the

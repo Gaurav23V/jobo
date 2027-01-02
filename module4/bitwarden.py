@@ -74,6 +74,7 @@ STANDARD_ITEM_ENV = "JOBO_BW_STANDARD_ITEM"
 LOCK_FILE_ENV = "JOBO_BW_LOCK_FILE"
 TIMEOUT_ENV = "JOBO_BW_TIMEOUT_SEC"
 FOLDER_ENV = "JOBO_BW_FOLDER"
+SCOPE_ENV = "JOBO_BW_SCOPE"
 DEFAULT_FOLDER = "jobo"
 DEFAULT_STANDARD_ITEM = "jobo job-site password"
 DEFAULT_TIMEOUT_SEC = 45.0
@@ -115,6 +116,13 @@ def standard_item_name(env: Mapping | None = None) -> str:
 def folder_name(env: Mapping | None = None) -> str:
     raw = str((os.environ if env is None else env).get(FOLDER_ENV, "") or "").strip()
     return raw or DEFAULT_FOLDER
+
+
+def whole_vault(env: Mapping | None = None) -> bool:
+    """JOBO_BW_SCOPE=vault: signing in may use any login of the vault, not only those in jobo's folder,
+    and the apply agent may sign in to Google. New and changed items still go to the folder only."""
+    raw = str((os.environ if env is None else env).get(SCOPE_ENV, "") or "").strip().lower()
+    return raw in ("vault", "all")
 
 
 _NON_WEB_SCHEME = re.compile(r"^(about|data|blob|javascript|file|chrome|chrome-extension|chrome-error|view-source|devtools):", re.I)
@@ -221,6 +229,8 @@ class Login:
     hosts: tuple[str, ...] = ()
     folder_id: str = ""
     archived: bool = False
+    revised: str = ""
+    has_totp: bool = False
 
 
 def _uri_hosts(item: dict) -> tuple[str, ...]:
@@ -237,7 +247,9 @@ def _login_of(item: dict) -> Login | None:
         return None
     return Login(item_id=str(item.get("id") or ""), name=str(item.get("name") or ""),
                  username=str(login.get("username") or ""), password=password, hosts=_uri_hosts(item),
-                 folder_id=str(item.get("folderId") or ""), archived=bool(item.get("archivedDate")))
+                 folder_id=str(item.get("folderId") or ""), archived=bool(item.get("archivedDate")),
+                 revised=str(login.get("passwordRevisionDate") or item.get("revisionDate") or ""),
+                 has_totp=bool(login.get("totp")))
 
 
 GENERATED_LENGTH = 22
@@ -279,6 +291,7 @@ class Client:
             self.timeout = DEFAULT_TIMEOUT_SEC
         self.standard_name = standard_item_name(self.env)
         self.folder = folder_name(self.env)
+        self.whole_vault = whole_vault(self.env)
         self._folder_id: str | None = None
         self._lock_fh = None
         self._lock_depth = 0
@@ -430,11 +443,16 @@ class Client:
         self._folder_id = str(made["id"])
         return self._folder_id
 
-    def _search(self, text: str, *, archived: bool = False) -> list[dict]:
-        """Items matching `text` that are IN jobo's folder (filtered in code too). Nothing if the folder is missing."""
+    def _search(self, text: str, *, archived: bool = False, anywhere: bool = False) -> list[dict]:
+        """Items matching `text` that are IN jobo's folder (filtered in code too). Nothing if the folder is missing.
+        anywhere=True: the whole vault."""
         key = self.require_unlocked()
         with self.serialized():
             self._sync_once(key)
+            if anywhere:
+                items = self._json(["list", "items", "--search", text] + (["--archived"] if archived else []), session=key)
+                return [i for i in items if isinstance(i, dict) and bool(i.get("archivedDate")) == archived] \
+                    if isinstance(items, list) else []
             folder = self.folder_id()
             if not folder:
                 return []
@@ -455,12 +473,24 @@ class Client:
         host = site_host(host)
         if not host:
             return []
-        out = []
-        for item in self._search(host, archived=archived):
-            login = _login_of(item)
-            if login and host in login.hosts:
-                out.append(login)
-        return out
+        def matching(items: list[dict], same) -> list[Login]:
+            return [lg for lg in (_login_of(i) for i in items) if lg and any(same(h) for h in lg.hosts)]
+
+        out = matching(self._search(host, archived=archived), lambda h: h == host)
+        if out or not self.whole_vault:
+            return out
+        out = matching(self._search(host, archived=archived, anywhere=True), lambda h: h == host)
+        if out:
+            return out
+        # A personal login is often saved for a neighbour of the sign-in page (google.com for
+        # accounts.google.com). Never on a hiring platform, where each subdomain is another employer.
+        from module4 import apply_queue
+
+        domain = apply_queue.registrable_domain(host)
+        if not domain or apply_queue.family_for_host(host) in set(apply_queue.VENDOR_FAMILIES) - {"google", "linkedin"}:
+            return []
+        return matching(self._search(domain, archived=archived, anywhere=True),
+                        lambda h: apply_queue.registrable_domain(h) == domain)
 
     def find_site_login(self, host: str, email: str = "") -> Login | None:
         """The item for this site, None if there is none. Several: the one whose username is the
@@ -471,7 +501,17 @@ class Client:
         mine = [x for x in found if email and x.username.strip().lower() == email.strip().lower()]
         if len(mine) == 1:
             return mine[0]
+        if mine and self.whole_vault:
+            return max(mine, key=lambda x: x.revised)  # the same account saved twice: the newest password
         raise BitwardenUnavailable(AMBIGUOUS)
+
+    def totp(self, item_id: str) -> str:
+        """The current two-factor code of an item."""
+        key = self.require_unlocked()
+        code = self._run(["get", "totp", item_id], session=key).strip()
+        if not re.fullmatch(r"[0-9A-Za-z]{5,10}", code):
+            raise BitwardenUnavailable(NO_ANSWER)
+        return code
 
     def standard_logins(self, *, archived: bool = False) -> list[Login]:
         want = self.standard_name.strip().lower()

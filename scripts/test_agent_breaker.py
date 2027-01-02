@@ -33,6 +33,7 @@ from contextlib import ExitStack
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import unquote
 
@@ -298,7 +299,7 @@ def test_probe_keeps_a_page():
     # The runner's sequence on 15 Oct: probe, then close_extra_tabs right away.
     fake = FakeCDP(["about:blank"])
     try:
-        with patch.object(browser_session, "cdp_port", return_value=fake.port):
+        with patch.object(browser_session, "_VIEW", SimpleNamespace(url=fake.base)):
             state = ls.probe_feed(fake.base, settle_sec=1.0)
             browser_session.close_extra_tabs()
         time.sleep(FakeCDP.CLOSE_DELAY + 0.3)
@@ -311,7 +312,7 @@ def test_probe_keeps_a_page():
     # The fake does reproduce the 15 Oct death: an unwaited close, then cleanup.
     fake = FakeCDP(["about:blank"])
     try:
-        with patch.object(browser_session, "cdp_port", return_value=fake.port):
+        with patch.object(browser_session, "_VIEW", SimpleNamespace(url=fake.base)):
             tab = ls._http_json(f"{fake.base}/json/new?{ls.PROBE_URL}", method="PUT")
             ls._http_json(f"{fake.base}/json/list")
             import urllib.request

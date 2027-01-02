@@ -42,6 +42,7 @@ from module4 import (
     identity_walls,
     linkedin_router,
     linkedin_session,
+    linkedin_signin,
     needs_you,
     persist,
     opencode_driver,
@@ -1049,6 +1050,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         if linkedin_session.enabled() and routing.is_linkedin_listing(job.job_url):
             session_state = linkedin_session.check_session(cdp)
             if session_state.signed_out:
+                session_state = linkedin_signin.sign_in(cdp, session_state)
+            if session_state.signed_out:
                 result.attempted -= 1
                 _stop_for_linkedin_sign_out(result, jid, session_state.reason, left())
                 break
@@ -1289,7 +1292,7 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
         _record_model(session, job, outcome, result, dry_run=dry_run)
 
         # The read-only feed probe for an agent-reported LinkedIn sign-out
-        # (not on a form worker, whose browser is never signed in).
+        # (not on a form worker, which never works on linkedin.com).
         signout_confirmed = None
         if (
             outcome.status != "submitted"
@@ -1320,8 +1323,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             and outcome.status != "submitted"
             and linkedin_session.is_signed_out_outcome(outcome.status, outcome.detail)
         ):
-            # This browser is never signed in to LinkedIn; the employer's site
-            # wanted LinkedIn. Not the job's fault: the signed-in worker takes it.
+            # Only the LinkedIn worker works on linkedin.com. The employer's site led
+            # there. Not the job's fault: the LinkedIn worker takes it.
             if worker.reroute_to_linkedin(jid, f"form worker hit LinkedIn: {outcome.detail[:200]}"):
                 result.attempted -= 1
                 result.rerouted += 1
@@ -1332,6 +1335,15 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 continue
         elif signout_confirmed is not None:
             confirmed = signout_confirmed
+            if confirmed.signed_out and linkedin_signin.sign_in(cdp, confirmed).signed_in:
+                # Signed in again by code: this job keeps its attempt and waits for the next run.
+                result.attempted -= 1
+                persist.mark_status(session, job, f"{linkedin_session.SIGNED_OUT_STATUS}:{outcome.detail[:500]}",
+                                    dry_run=dry_run)
+                result.details.append(f"job_id={jid}: SKIPPED (LinkedIn was signed out, signed in again; "
+                                      "attempt not counted)")
+                browser_session.close_extra_tabs()
+                continue
             if not confirmed.signed_in:
                 result.attempted -= 1
                 persist.mark_status(
