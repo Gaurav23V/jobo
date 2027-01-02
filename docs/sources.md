@@ -146,7 +146,10 @@ apply to every job.
   last successful run (a cursor in the `source_state` table) that the feed did
   not include. It fetches only those pages (oldest first, at most
   `MAX_GAP_PAGES` per run; when that cap cuts the gap the cursor stops at the
-  last page fetched). With no cursor yet, `--since-hours` (default 24) bounds
+  last page fetched). After `BLOCKED_AFTER` (3) failed pages in a row the site
+  is refusing us: the run stops asking for pages, and the cursor stays before
+  the failed ones so a later run retries them. A 404/410 page is gone and is
+  never retried. With no cursor yet, `--since-hours` (default 24) bounds
   the gap. The feed holds about 20 hours of jobs on a normal day, so the
   sitemap check is what guarantees nothing is missed after a long gap.
 - `job_url` is the normalized apply URL. Non-LinkedIn apply links (Greenhouse,

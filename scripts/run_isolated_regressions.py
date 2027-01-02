@@ -82,7 +82,7 @@ SUITES = (
     'test_linkedin_work_mode',
     'test_reset_requeue', 'test_workday_click_filter',
     'test_workday_create_account',
-    'test_enrich_recovery', 'test_enrich_jsonld', 'test_enrich_code_only',
+    'test_enrich_recovery', 'test_titles_codes_refusals', 'test_enrich_jsonld', 'test_enrich_code_only',
     'test_agent_breaker', 'test_triage_fallback', 'test_apply_model_switch',
     'test_apply_speed', 'test_avature_stale_numbers',
     'test_setup_wizard', 'test_source_dedup', 'test_jobfound_source',

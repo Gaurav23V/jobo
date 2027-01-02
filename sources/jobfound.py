@@ -70,6 +70,10 @@ DEFAULT_SINCE_HOURS = 24
 # oldest first; when the cap cuts the gap, the cursor stops at the last page
 # fetched so the next run continues from there.
 MAX_GAP_PAGES = 200
+# This many failed gap pages in a row (a 403, a 5xx, no connection, a page that
+# is not a job page) means the site is refusing us, not that one page is bad:
+# stop asking, and hold the cursor before them so a later run retries them.
+BLOCKED_AFTER = 3
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 
@@ -80,7 +84,14 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 class FetchError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def gone(self) -> bool:
+        """The page itself no longer exists, so retrying it is pointless."""
+        return self.status in (404, 410)
 
 
 def _retry_after_s(resp: httpx.Response) -> Optional[float]:
@@ -126,6 +137,7 @@ class Fetcher:
             if wait > 0:
                 self.sleep(wait)
         last_err = ""
+        status: Optional[int] = None
         try:
             for attempt in range(MAX_RETRIES + 1):
                 self.requests.append(url)
@@ -133,11 +145,13 @@ class Fetcher:
                     resp = self.client.get(url)
                 except httpx.HTTPError as e:
                     last_err = f"{type(e).__name__}: {e}"
+                    status = None
                     delay = BACKOFF_S * 2**attempt
                 else:
                     if resp.status_code == 200:
                         return resp.text
-                    last_err = f"HTTP {resp.status_code}"
+                    status = resp.status_code
+                    last_err = f"HTTP {status}"
                     if resp.status_code == 404:
                         break
                     if resp.status_code not in (429, 500, 502, 503, 504):
@@ -152,7 +166,7 @@ class Fetcher:
         finally:
             if page:
                 self._last_page_at = time.monotonic()
-        raise FetchError(f"{url}: {last_err}")
+        raise FetchError(f"{url}: {last_err}", status=status)
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +485,7 @@ class JobfoundResult:
     gap_truncated: int = 0
     pages_fetched: int = 0
     page_errors: int = 0
+    gap_blocked: int = 0  # gap pages left for a later run because the site refused us
     thin_fallbacks: int = 0
     thin_fallback_errors: int = 0
     page_url_fallbacks: int = 0  # no usable apply link; stored the jobfound page URL
@@ -530,6 +545,7 @@ def collect(
 
     newest = max((t for t in (_parse_time(e.published) for e in entries.values()) if t), default=None)
     cursor_cap: Optional[datetime] = None
+    hold_at: Optional[datetime] = None  # cursor limit when the site refused gap pages
     if gap_fill:
         since = (res.cursor_before - CURSOR_OVERLAP) if res.cursor_before else now - timedelta(hours=since_hours)
         try:
@@ -552,16 +568,37 @@ def collect(
                 len(gap), max_gap_pages,
             )
             gap = gap[:max_gap_pages]
-        for lm, loc in gap:
+        handled = since  # posted time of the last page that needs no retry
+        streak = 0
+        for i, (lm, loc) in enumerate(gap):
             try:
                 e = parse_job_page(fetcher.get(loc, page=True), loc)
                 res.pages_fetched += 1
             except (FetchError, ValueError) as ex:
                 res.page_errors += 1
                 logger.warning("jobfound page failed: %s", ex)
+                if isinstance(ex, FetchError) and ex.gone:
+                    if not streak:
+                        handled = lm
+                    continue
+                streak += 1
+                if streak >= BLOCKED_AFTER:
+                    res.gap_blocked = len(gap) - (i + 1 - streak)
+                    logger.warning(
+                        "jobfound: %d pages in a row failed, so the site is refusing us; "
+                        "%d pages wait for a later run", streak, res.gap_blocked,
+                    )
+                    break
                 continue
+            # A page after a short run of failures loaded, so those pages were bad
+            # one by one (the fetcher already retried them): do not hold for them.
+            streak = 0
+            handled = lm
             entries[e.id] = e  # a page wins over the feed copy (force_gap_fill)
             newest = max(filter(None, (newest, lm)))
+        if streak:
+            hold_at = handled
+            res.gap_blocked = res.gap_blocked or streak
     res.fetched = len(entries)
 
     dropped: Counter = Counter()
@@ -576,6 +613,8 @@ def collect(
         if reason is None and _thin(cand.enrichment["description_full"]) and e.via == "feed" and e.page_url:
             res.thin_fallbacks += 1
             try:
+                if res.gap_blocked:
+                    raise FetchError("not requested, the site is refusing pages")
                 page = parse_job_page(fetcher.get(e.page_url, page=True), e.page_url)
                 res.pages_fetched += 1
                 desc = html_to_text(page.description_html)
@@ -620,7 +659,7 @@ def collect(
         and res.sitemap_error is None
         and not res.insert.errors
     ):
-        after = cursor_cap or newest
+        after = hold_at or cursor_cap or newest
         if after and (res.cursor_before is None or after > res.cursor_before):
             write_cursor(session, after)
             res.cursor_after = after

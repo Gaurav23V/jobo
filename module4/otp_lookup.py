@@ -1239,6 +1239,33 @@ def _job_board_of(from_hdr: str) -> str:
     return ""
 
 
+# What a mail about a job application says. An unknown sender's code is only looked at
+# when its mail says one of these, so a bank's or a shop's code can never qualify.
+_APPLICATION_MAIL_RE = re.compile(
+    r"\b(?:candidate|applicant|applying for|job application|your application|careers?|recruit\w*|"
+    r"talent|hiring|job (?:offer|alert|search|opening)s?)\b", re.I)
+
+
+def vouched_platform(from_hdr: str, subject: str, body: str, vouch) -> str:
+    """The domain label of a hiring platform whose mail may be used although it names neither
+    the requested site nor the employer, or "".
+
+    Northwind, 2027-01-01: careers.northwind.example runs on gr8 People, whose codes come from
+    noreply@jobs.gr8people.com and never say "Northwind". Both codes were read and refused.
+    The mail must be about a code AND about a job application, must not come from a job
+    board, and ``vouch(label)`` must confirm the sender from outside the mail (the open
+    application page itself names the platform, see agent_driver._resolve_otp).
+    """
+    if vouch is None or _job_board_of(from_hdr):
+        return ""
+    if not _SUBJECT_CODE_WORD_RE.search((subject or "").lower()) or not _APPLICATION_MAIL_RE.search(body or ""):
+        return ""
+    for label in _registrable_labels(_from_address(from_hdr)):
+        if len(label) >= 4 and label not in _NOT_A_BRAND and label not in _GENERIC_LABELS and vouch(label):
+            return label
+    return ""
+
+
 def sender_rejection(from_hdr: str, body: str, site: SiteHint, other_senders: str = "") -> str:
     """Why this mail may NOT supply a code for `site`, or "" if it may.
 
@@ -1317,6 +1344,7 @@ def _search_pass(
     not_before: Optional[datetime] = None,
     loose_if_code_subject: bool = False,
     skip_ids: frozenset[str] = frozenset(),
+    vouch=None,
 ) -> tuple[Optional[OtpResult], int]:
     """One Gmail search + scan. Returns (hit_or_None, messages_scanned).
 
@@ -1385,6 +1413,11 @@ def _search_pass(
         if site is not None:
             others = " ".join(headers.get(k, "") for k in ("sender", "reply-to", "return-path"))
             why = sender_rejection(from_hdr, body, site, others)
+            if why and not_before is not None and (
+                    platform := vouched_platform(from_hdr, subject, body, vouch)):
+                logger.info("otp_lookup: using mail from %s: the application page runs on %s.",
+                            from_hdr, platform)
+                why = ""
             if why:
                 logger.info(
                     "otp_lookup: skipped message from %s (subject=%r): %s",
@@ -1489,6 +1522,7 @@ def find_code(
     company: str = "",
     employer_urls: tuple[str, ...] = (),
     skip_ids: frozenset[str] = frozenset(),
+    vouch=None,
 ) -> OtpResult:
     """Search recent mail for a verification code. Single pass, no waiting.
 
@@ -1519,6 +1553,8 @@ def find_code(
       2. sender only, strict context. The agent's subject hint is usually a
          guess ("Humongo verification code") and must not hide the real mail.
       3. no Gmail filter, strict context
+    vouch: a callable(label) -> bool, used in the last pass only, see
+            vouched_platform().
     Every pass applies sender_rejection(): job-board senders are never
     trusted unless the agent asked for that board, and when the agent named a
     site the mail has to show it. No code beats a wrong code.
@@ -1566,6 +1602,7 @@ def find_code(
             not_before=not_before,
             loose_if_code_subject=loose_subj,
             skip_ids=skip_ids,
+            vouch=vouch if i == len(passes) - 1 else None,
         )
         total_scanned += scanned
         if hit is None:
@@ -1596,6 +1633,7 @@ def wait_for_code(
     company: str = "",
     employer_urls: tuple[str, ...] = (),
     skip_ids=None,
+    vouch=None,
 ) -> OtpResult:
     """Poll until a code shows up or the timeout expires.
 
@@ -1619,6 +1657,7 @@ def wait_for_code(
             company=company,
             employer_urls=employer_urls,
             skip_ids=frozenset(skip_ids()) if skip_ids else frozenset(),
+            vouch=vouch,
         )
         if last.found or last.magic_link:
             return last

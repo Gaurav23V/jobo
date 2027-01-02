@@ -6,12 +6,14 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator, Optional
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from module2.jsonld import StructuredJob, structured_from_html
 from module2.linkedin_guest import criteria_employment_type
+from module2.title_check import is_site_text, title_from_page_title
 from policy import host, quiet_browser, work_mode
 
 logger = logging.getLogger(__name__)
@@ -86,7 +88,7 @@ def maybe_perform_linkedin_login(context: BrowserContext) -> None:
         page.close()
 
 
-def _first_text(page: Page, selectors: list[str], timeout: float = 3_000) -> Optional[str]:
+def _first_text(page: Page, selectors: list[str], timeout: float = 3_000, reject=None) -> Optional[str]:
     for sel in selectors:
         loc = page.locator(sel).first
         try:
@@ -94,7 +96,7 @@ def _first_text(page: Page, selectors: list[str], timeout: float = 3_000) -> Opt
                 continue
             t = loc.inner_text(timeout=timeout)
             t = re.sub(r"\s+", " ", t).strip()
-            if t:
+            if t and not (reject and reject(t)):
                 return t
         except Exception:
             continue
@@ -141,8 +143,9 @@ def _linkedin_description_text(page: Page) -> Optional[str]:
 
 
 def _linkedin_title_text(page: Page) -> Optional[str]:
-    """Verified row, then legacy h1/classes, then new top-card ``data-display-contents`` title."""
-    return _first_text(
+    """Verified row, then legacy h1/classes, then new top-card ``data-display-contents`` title,
+    then the role in the page's <title>. A sign-up box heading ("Join LinkedIn") is never a title."""
+    found = _first_text(
         page,
         [
             'p:has([aria-label="Verified job"])',
@@ -152,7 +155,14 @@ def _linkedin_title_text(page: Page) -> Optional[str]:
             "[data-test-job-card-title]",
             'main [data-display-contents="true"] > p',
         ],
+        reject=is_site_text,
     )
+    if found:
+        return found
+    try:
+        return title_from_page_title(page.title())
+    except Exception:
+        return None
 
 
 def _linkedin_company_text(page: Page) -> Optional[str]:
@@ -325,7 +335,8 @@ def _fill_from_guest(
         )
     structured = getattr(guest, "structured", None) or structured
     merged = dict(
-        title=title if _scrape_field_present(title) else guest.title,
+        title=title if _scrape_field_present(title) else (
+            None if is_site_text(guest.title) else guest.title),
         company=company if _scrape_field_present(company) else guest.company,
         location=location if _scrape_field_present(location) else guest.location,
         description=description if _scrape_field_present(description) else guest.description,
@@ -460,6 +471,13 @@ def _closed_page_phrase(page: Page) -> Optional[str]:
     return posting_check.linkedin_closed_phrase(raw)
 
 
+def _left_the_job_page(url: str) -> bool:
+    """A linkedin.com address that is not a job listing."""
+    parts = urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    return (host == "linkedin.com" or host.endswith(".linkedin.com")) and "/jobs/view/" not in parts.path
+
+
 def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
     page = tab.blank()
     try:
@@ -483,6 +501,16 @@ def extract_linkedin_job(tab: JobTab, job_url: str) -> ExtractedPageText:
             return ExtractedPageText(error="posting_not_found_404")
         if "expired_jd_redirect" in page.url:
             return ExtractedPageText(error="posting_closed: LinkedIn expired-job redirect")
+
+        if _left_the_job_page(page.url):
+            # LinkedIn sent a signed-out visitor to its home or sign-up page. Nothing on
+            # it is about this job ("Welcome to your professional community" was saved
+            # as a title this way), so only the guest endpoint may fill the fields.
+            filled = _fill_from_guest(job_url, None, None, None, None)
+            return filled or ExtractedPageText(
+                error="incomplete_extraction: missing title, company, location, description "
+                      "(LinkedIn showed another page instead of the job)"
+            )
 
         title: Optional[str] = None
         company: Optional[str] = None

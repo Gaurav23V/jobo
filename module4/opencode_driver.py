@@ -954,6 +954,7 @@ def _bitwarden_blocker(state: dict | None) -> tuple[str, str] | None:
     return clean(raw.get("host"), 100) or "this site", reason
 
 
+LINKEDIN_REFUSED_DETAIL = "LinkedIn refused the Easy Apply submission"
 RETRY_LIMIT_AFTER = 3  # consecutive OpenCode retry events before a transient error is an outage
 
 
@@ -1027,6 +1028,14 @@ def outcome_from_report(report: RunReport, *, base_budget: int, timeout_sec: int
     state = report.state or {}
     submit_maybe = bool(state.get("submit_maybe"))
     confirmed = bool(state.get("submit_confirmed"))
+    refused = " ".join(str(state.get("submit_refused") or "").split())
+    if refused and not confirmed and outcome.status in ("submitted", "stuck"):
+        # LinkedIn answered that it did not take the application, so it was not sent and the
+        # halt that followed is no reason to park it as "may have been sent".
+        outcome.status = "stuck"
+        outcome.detail = f"{LINKEDIN_REFUSED_DETAIL}: {refused}" + note
+        outcome.submit_refused = True
+        halt = ""
     if not halt and not report.result and submit_maybe and confirmed and outcome.status == "stuck":
         # The page confirmed the submission before the run ended (budget/deadline), with no
         # tool-limit halt: it WAS sent, never retry it as stuck.

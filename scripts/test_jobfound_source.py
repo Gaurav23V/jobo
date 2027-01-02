@@ -492,6 +492,50 @@ def test_collect() -> None:
           res7.gap_urls == 21 and site7.seen.count(THIN_URL) >= 1 and res7.page_errors == 19, f"{res7.gap_urls} {res7.page_errors}")
 
 
+def test_blocked_pages() -> None:
+    print("\n[6b] the site refuses gap pages: stop, hold the cursor, retry later")
+    urls = [f"https://jobfound.org/job/blocked-{i}" for i in range(8)]
+    days = [f"2026-10-10T0{i}:00:00" for i in range(8)]
+    sitemap = ('<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+               + "".join(f"<url><loc>{u}</loc><lastmod>{d}.000Z</lastmod></url>" for u, d in zip(urls, days))
+               + "</urlset>").encode()
+    start = "2026-10-09T00:00:00"
+
+    def run(name: str, statuses: list[int], **kw):
+        path, session = temp_db(name)
+        jf.write_cursor(session, jf._parse_time(start))
+        seen: list[str] = []
+
+        def handler(req):
+            url = str(req.url)
+            if url == jf.FEED_URL:
+                return httpx.Response(200, content=_feed_of(("Software Engineer", "Engineering")))
+            if url == jf.SITEMAP_URL:
+                return httpx.Response(200, content=sitemap)
+            seen.append(url)
+            status = statuses[urls.index(url)]
+            return httpx.Response(status, text=PAGE_GAP if status == 200 else "no")
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        res = jf.collect(session, fetcher=jf.Fetcher(client, sleep=lambda s: None), now=NOW, **kw)
+        return res, seen, _cursor(path)[0]
+
+    res, seen, cur = run("blocked_all.db", [403] * 8)
+    check("all refused: stops after 3 requests", seen == urls[:3], repr(seen))
+    check("all refused: cursor unchanged, 8 pages kept", cur == start and res.gap_blocked == 8, f"{cur} {res.gap_blocked}")
+    check("all refused: feed jobs still inserted", res.insert.inserted == 1, repr(res.insert))
+    res, seen, cur = run("blocked_mid.db", [200, 200, 403, 403, 403, 200, 200, 200])
+    check("refused part way: cursor at the last good page", cur == days[1] and res.gap_blocked == 6, f"{cur} {res.gap_blocked}")
+    res, seen, cur = run("blocked_cap.db", [200, 403, 403, 403, 200, 200, 200, 200], max_gap_pages=5)
+    check("refused under the page cap: the hold wins", cur == days[0], cur)
+    res, seen, cur = run("blocked_tail.db", [200] * 6 + [403] * 2)
+    check("refused at the end: held even below 3", cur == days[5] and res.gap_blocked == 2, f"{cur} {res.gap_blocked}")
+    res, seen, cur = run("one_bad.db", [200, 403, 200, 200, 200, 200, 200, 200])
+    check("one bad page does not hold the cursor", cur > days[7] and not res.gap_blocked and len(seen) == 8, f"{cur} {res.gap_blocked}")
+    res, seen, cur = run("gone.db", [404] * 8)
+    check("missing pages (404) are not retried", cur > days[7] and not res.gap_blocked and len(seen) == 8, f"{cur} {res.gap_blocked}")
+
+
 def test_dry_run() -> None:
     print("\n[7] dry run writes nothing")
     path, session = temp_db("dry.db")
@@ -536,6 +580,7 @@ def main() -> int:
     test_page_and_text()
     test_fetcher()
     test_collect()
+    test_blocked_pages()
     test_dry_run()
     test_category_names()
     test_unknown_category_warning()

@@ -1386,6 +1386,22 @@ def test_other_fields_rule():
     time.sleep(0.4)
     check("... target and mirror cleared (and nothing re-copied after the clear)", empty(s3, "lc_pw") and empty(s3, "lc_mirror"))
 
+    v4 = Vault([site_item(H_ALPHA, SITE_PW), std_item()])
+    s4 = new_server(v4, Env.cdp)
+    open_form(s4, H_ALPHA, "hiddenmirror")
+    err, text = call(s4, "fill_password", ref=ref_by(s4, "textbox", "Password"), purpose="sign_in")
+    check("a hidden copy in the SAME form: filled", not err and text == "filled"
+          and holds(s4, "hm_pw", SITE_PW) and holds(s4, "hm_mirror", SITE_PW), text)
+    _, page = call(s4, "view_page", full=True)
+    check("... and the page view does not show it", SITE_PW not in page)
+    for form, pw, mirror, what in (("hiddenother", "ho_pw", "ho_mirror", "in another form"),
+                                   ("hiddenaway", "ha_pw", "ha_mirror", "in a form that posts to another site")):
+        s5 = new_server(Vault([site_item(H_ALPHA, SITE_PW), std_item()]), Env.cdp)
+        open_form(s5, H_ALPHA, form)
+        err, text = call(s5, "fill_password", ref=ref_by(s5, "textbox", "Password"), purpose="sign_in")
+        check(f"a hidden copy {what}: still refused and cleared",
+              err and "ended up in another field" in text and empty(s5, pw) and empty(s5, mirror), text)
+
 
 def test_mask_restores_only_its_own():
     print("\n[25] un-masking removes only the properties jobo set")
