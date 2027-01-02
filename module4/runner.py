@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module2 import title_check
 from module3.llm import ModelSetupError, ModelsOutOfUsage
 from module4 import (
     address_wall,
@@ -55,6 +56,11 @@ from module4 import (
 from policy import employer_blocklist, model_limits, paused_sites, personal, work_mode
 
 logger = logging.getLogger(__name__)
+
+
+# After this many Easy Apply forms in a row that LinkedIn refused, the rest wait for the next run.
+MAX_LINKEDIN_REFUSALS = 2
+LINKEDIN_REFUSED_STATUS = "linkedin_refused"
 
 
 def _letter_checked(job) -> bool:
@@ -311,6 +317,8 @@ class Module4Result:
     # A job cut off by a model quota error after the agent had acted on the page
     # (module4/sent_park.py): parked, no attempt charged, not replayed without a person.
     sent_parked: int = 0
+    # Easy Apply forms LinkedIn itself refused; uncharged, tried again next run.
+    linkedin_refused: int = 0
     # Jobs the live page/form showed the candidate cannot do from India (another
     # country's work authorisation or residence): dropped permanently, no retry, no attempt.
     not_eligible: int = 0
@@ -846,6 +854,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
     deadline_hit = False
     consecutive_infra = 0
     consecutive_misreads = 0
+    refusals_in_a_row = 0  # Easy Apply forms LinkedIn itself turned down, one after another
+    easy_apply_jobs: set[int] = set()  # routed in this run as Easy Apply
     walled = captcha_walls.walled_job_hosts(
         session.query(JobModel).filter(JobModel.module4_last_status.like(f"{captcha_walls.STATUS_PREFIX}%"))
     )
@@ -1074,6 +1084,8 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             route = linkedin_router.resolve(cdp, str(job.job_url or ""))
             _store_work_mode(session, job, route.work_mode, dry_run=dry_run)
             logger.info("[%s] Routed: %s %s (%s)", jid, route.kind, route.apply_url[:100], route.reason)
+            if route.kind == linkedin_router.EASY_APPLY:
+                easy_apply_jobs.add(jid)
             if route.kind == linkedin_router.CLOSED:
                 persist.mark_closed(session, job, status="closed", detail=route.reason, dry_run=dry_run)
                 result.closed += 1
@@ -1090,6 +1102,21 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                 browser_session.close_extra_tabs()
                 continue
             result.attempted -= 1
+            if route.title and not title_check.same_role(job.job_title, route.title):
+                # The saved title (and so the cover letter) names another role than the live
+                # listing. Save the live one; the next triage writes a letter for it.
+                logger.warning("[%s] Saved title %r is not the live title %r: letter dropped, not applied.",
+                               jid, job.job_title, route.title)
+                result.details.append(
+                    f"job_id={jid}: SKIPPED (saved title {job.job_title!r} corrected to {route.title!r}; "
+                    "the next triage rewrites its cover letter, attempt not counted)")
+                if not dry_run:
+                    job.job_title = route.title
+                    job.module3_cover_pdf_path = None
+                    session.add(job)
+                    session.commit()
+                browser_session.close_extra_tabs()
+                continue
             site_wall = (
                 captcha_walls.site_wall_host_for_url(route.apply_url)
                 if route.kind == linkedin_router.EXTERNAL and not force else None
@@ -1148,8 +1175,17 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
                     browser_session.close_extra_tabs()
                     continue
 
+        if refusals_in_a_row >= MAX_LINKEDIN_REFUSALS and (
+                jid in easy_apply_jobs if worker is not None else routing.is_linkedin_listing(job.job_url)):
+            result.attempted -= 1
+            result.details.append(
+                f"job_id={jid}: HELD for the next run (LinkedIn refused {refusals_in_a_row} Easy Apply "
+                "submissions in a row, attempt not counted)")
+            logger.warning("[%s] Held: LinkedIn is refusing Easy Apply submissions right now.", jid)
+            continue
+
         cover = (job.module3_cover_pdf_path or "").strip()
-        if not cover or not _letter_checked(job):
+        if not cover or not _letter_checked(job) or title_check.is_site_text(job.job_title):
             # Triage has not written it yet, or it is an old letter written before the
             # honesty checks. Nothing about the form: not charged, and the next triage
             # writes a checked letter.
@@ -1435,7 +1471,19 @@ def _apply_loop(session, jobs, result, left, *, dry_run, force, worker,
             # ordinary failed attempt. (A usage limit continues before this chain; this is the
             # per-tool limit stop.)
             result.attempted -= 1
+        elif getattr(outcome, "submit_refused", False):
+            # LinkedIn turned a finished form down. The form is fine (the same one went through
+            # hours later on 2027-01-01), so nothing is charged and the next run tries again.
+            persist.mark_status(session, job, f"{LINKEDIN_REFUSED_STATUS}:{outcome.detail[:500]}", dry_run=dry_run)
+            result.attempted -= 1
+            refusals_in_a_row += 1
+            result.linkedin_refused += 1
+            result.details.append(f"job_id={jid}: NOT SENT, {outcome.detail[:200]} (attempt not counted)")
+            logger.warning("[%s] LinkedIn refused the submission (%d in a row), attempt not counted: %s",
+                           jid, refusals_in_a_row, outcome.detail[:200])
         elif outcome.status == "submitted":
+            if getattr(outcome, "easy_apply_seen", False):
+                refusals_in_a_row = 0
             persist.mark_applied(session, job, dry_run=dry_run)
             result.submitted += 1
             result.details.append(f"job_id={jid}: SUBMITTED ({outcome.detail})")

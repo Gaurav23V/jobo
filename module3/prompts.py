@@ -250,6 +250,7 @@ Mark supported true ONLY when all of these hold:
 - Every statement about the employer, role, team or product is supported by the job posting; no guessed company nationality, size, funding, mission or culture.
 - The letter says plainly that the candidate is based in {home_country} and works remotely. It does not imply living or working legally in another country.
 - No pay, salary, CTC, currency (USD, dollars, LPA, rupees, etc.), visa/sponsorship/relocation preference, or company-nationality preference.
+- The role title the letter names is a real job title and is the role the posting describes. Website text such as "Join LinkedIn" or "Sign in" is never a role title: fail it even when the posting's job_title field says it.
 - A greeting is present, the company name and role title are present, there are no placeholders, no flattery boilerplate, and nothing says this letter was generated or this application automated. Describing the candidate's own AI, agent or automation projects is allowed.
 
 If anything fails, supported=false and problems lists each problem in one short sentence, quoting the exact claim and saying what the sources actually state (or that they do not state it). Do not invent facts, do not rewrite the letter, do not suggest style improvements that are not rule violations. If everything passes, problems is an empty list.

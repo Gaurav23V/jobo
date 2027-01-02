@@ -383,13 +383,14 @@ class ToolServer:
         # text with a newline); submit_confirmed is set when the page then showed a confirmation.
         self.submit_maybe = False
         self.submit_confirmed = False
+        self.submit_refused = ""  # LinkedIn's own "couldn't submit your application", with its reason
         # Everything counted toward "this job may already have been sent".
         self.actions: dict[str, int] = {}
         self._input_events = 0
         self.captcha: dict = {"active": False, "kind": "", "host": "", "seen": False}
         self.field_failures: dict[str, int] = {}
         self.fields_set: set[str] = set()
-        self.refunds = {"new_field": 0, "stale": 0, "already": 0, "resume": 0, "click_progress": 0}
+        self.refunds = {"new_field": 0, "stale": 0, "already": 0, "resume": 0, "click_progress": 0, "otp_empty": 0}
         self.auto_relists = 0
         self.extra_steps = 0
         self.extra_sec = 0
@@ -447,6 +448,45 @@ class ToolServer:
     def _halt_and_refuse(self, reason: str, extra: str = "") -> dict:
         self._halt(reason)
         return _error(self._halt_refusal(extra))
+
+    def _note_linkedin_refusal(self, text: str, *, wait: bool = False, before: str = "") -> bool:
+        """LinkedIn answered a submit with "We couldn't submit your application": stop this job.
+
+        On 2027-01-01 the agent pressed Submit about five times on each of four refused forms.
+        wait: the notice shows up seconds after the click, so look again for a while."""
+        if self.submit_refused or self.submit_confirmed or not self.submit_maybe:
+            return bool(self.submit_refused)
+        deadline = time.monotonic() + (clicker.ANSWER_WAIT_SEC if wait else 0)
+        while True:
+            if clicker.LINKEDIN_REFUSED_RE.search(text or ""):
+                m = re.search(rf"{clicker.SITE_REFUSED}: ([^\n]+)", text)
+                self.submit_refused = (m.group(1) if m else "LinkedIn says: We couldn't submit your application")[:300]
+                logger.warning("[%s] %s", self.job_id, self.submit_refused)
+                self._halt("LinkedIn refused this submission")
+                return True
+            if agent_driver.SUBMITTED_CONFIRM_RE.search(text or ""):
+                if wait and not agent_driver.SUBMITTED_CONFIRM_RE.search(before or ""):
+                    self.submit_confirmed = True  # the confirmation came while we waited
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+            text = self._page_snapshot()[1]
+
+    def _on_linkedin(self) -> bool:
+        b = self.browser
+        if b is None:
+            return False
+        if hasattr(b, "session") and (b.session is None or getattr(b.session, "dead", False)):
+            return clicker.is_linkedin(self.last_url)  # not attached: never open a connection just to ask
+        try:
+            return clicker.is_linkedin(str(b.current_page().get("url", "")))
+        except Exception:
+            return False
+
+    _REFUSED_REPLY = ("\n\nLinkedIn refused this submission. That is LinkedIn's answer, not a mistake in the form: "
+                      "pressing Submit again only repeats it. This job is stopped. Call finish now with status "
+                      "stuck and say that LinkedIn refused the submission.")
 
     def _is_submitish_label(self, label: str) -> bool:
         return bool(agent_driver._FINAL_SUBMIT_CLICK_RE.search(label or ""))
@@ -662,6 +702,7 @@ class ToolServer:
             "finished": self.finished, "long_form_extra": self.long_form_extra,
             "halted": bool(self.halted), "halt_reason": self.halted,
             "submit_maybe": self.submit_maybe, "submit_confirmed": self.submit_confirmed,
+            "submit_refused": self.submit_refused,
             "refunds": dict(self.refunds),
             "actions": dict(self.actions), "action_total": sum(self.actions.values()),
             "captcha": dict(self.captcha), "extra_steps": self.extra_steps, "extra_sec": self.extra_sec,
@@ -808,7 +849,10 @@ class ToolServer:
 
     def t_view_page(self, a: dict) -> dict:
         self._need_browser()
-        return _text(self.page_view(full=bool(a.get("full"))))
+        page = self.page_view(full=bool(a.get("full")))
+        if self.submit_maybe and self._on_linkedin() and self._note_linkedin_refusal(page):
+            page += self._REFUSED_REPLY
+        return _text(page)
 
     def _live_ref(self, ref) -> tuple[str, str, str]:
         """(role, label, ref text) read from the element as it is NOW, and the guards' label
@@ -842,6 +886,8 @@ class ToolServer:
             # A newly shown confirmation proves a submission, even for an unlabelled SPA button.
             self.submit_maybe = True
             self.submit_confirmed = True
+        if submitish and self._on_linkedin() and self._note_linkedin_refusal(page, wait=True, before=before_text):
+            page += self._REFUSED_REPLY
         return _text(page)
 
     _PASSWORD_REFUSAL = ("REFUSED: that is a password field, and you never type passwords. Call "
@@ -1085,6 +1131,9 @@ class ToolServer:
             # (pre-existing text like "Previously: application submitted" is not new).
             self.submit_maybe = True
             self.submit_confirmed = True
+        if submitish and self._on_linkedin() and self._note_linkedin_refusal(
+                reply + "\n" + after_text, wait=self._click_reply_sent(reply), before=before_text):
+            reply += self._REFUSED_REPLY
         if agent_driver._ACCOUNT_SETUP_CLICK.search(label):
             reply += self._grant_account_budget()
         self._close_listing_tab()
@@ -1130,6 +1179,9 @@ class ToolServer:
             self.counts["get_email_code"] = agent_driver.MAX_OTP_ROUNDS + 1
             return _text(f"NO_CODE_WILL_ARRIVE: {note[len('BLOCKER: '):]}\n\nDo not request another verification "
                          "code for this job - the portal has already told us one will not be sent.")
+        if self.refunds["otp_empty"] < agent_driver.MAX_OTP_EMPTY_REFUNDS:
+            self.counts["get_email_code"] -= 1  # nothing was found: another try is not a used-up code
+            self.refunds["otp_empty"] += 1
         return _text(f"No verification code could be retrieved ({note}). Try resending the code from the page if "
                      "that option exists, and then ask again. Otherwise call finish with the reason.")
 

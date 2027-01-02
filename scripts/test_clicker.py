@@ -55,7 +55,7 @@ class TestClicker(unittest.TestCase):
                 with cls.posts_lock:
                     cls.posts[run] += 1
                 # Exercise both a normal async response and one outside observation.
-                time.sleep(2.2 if query["case"][0] == "late_submit" else 0.45)
+                time.sleep(2.2 if query["case"][0] in ("late_submit", "refused_submit") else 0.45)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -475,8 +475,42 @@ class TestClicker(unittest.TestCase):
         self.assertEqual(state["submits"], 1, self.evidence)
         self.assertEqual(state["clicks"], 1, self.evidence)
 
+    def test_late_server_answer_is_waited_for(self):
+        result, state = self.act("late_submit", "Submit application")  # answered after 2.2 s
+        self.assertTrue(result.ok, self.evidence)
+        self.assertEqual(result.outcome, "confirmation", self.evidence)
+        self.assertEqual((state["submits"], state["clicks"]), (1, 1), self.evidence)
+
+    def test_linkedin_refusal_is_reported_with_the_servers_answer(self):
+        with patch.object(clicker, "is_linkedin", return_value=True):
+            result, state = self.act("refused_submit", "Submit application")
+        message = result.as_agent_message()
+        self.assertEqual(result.outcome, "site_refused", self.evidence)
+        self.assertIn(clicker.SITE_REFUSED, message)
+        self.assertRegex(message, clicker.LINKEDIN_REFUSED_RE)
+        self.assertIn("HTTP 200", message)
+        self.assertEqual((state["submits"], state["clicks"]), (1, 1), self.evidence)
+
+    def test_the_same_notice_on_another_site_is_not_a_linkedin_refusal(self):
+        result, _ = self.act("refused_submit", "Submit application")
+        self.assertNotEqual(result.outcome, "site_refused", self.evidence)
+        self.assertNotIn(clicker.SITE_REFUSED, result.as_agent_message())
+
+    def test_page_names_the_platform_that_mails_codes(self):
+        from module4 import agent_driver
+
+        self.load("late_submit")
+        self.page.evaluate("""() => {
+            const a = document.createElement('a'); a.href = 'https://jobs.gr8people.com/x'; document.body.append(a);
+            const b = document.createElement('a'); b.href = 'https://example.com/?next=otherhr.com'; document.body.append(b);
+        }""")
+        self.assertTrue(agent_driver._page_names_platform(self.cdp_url, "gr8people"))
+        self.assertFalse(agent_driver._page_names_platform(self.cdp_url, "otherhr"))
+        self.assertFalse(agent_driver._page_names_platform("http://198.51.100.1:1", "gr8people"))
+
     def test_late_server_success_remains_unknown_until_observed(self):
-        self.assert_unknown("late_submit")
+        with patch.object(clicker, "ANSWER_WAIT_SEC", 0.5):
+            self.assert_unknown("late_submit")
         self.page.wait_for_function("window.readState().feedback === 'Application submitted'")
         with self.posts_lock:
             self.assertEqual(self.posts[self.run_id], 1)

@@ -1,6 +1,7 @@
 import logging
+from datetime import datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
@@ -13,6 +14,10 @@ logger = logging.getLogger(__name__)
 # re-enrich would overwrite the source's metadata with a scrape of that page.
 PRE_ENRICHED_SOURCES = ("jobfound",)
 
+# A page that loaded without all its fields (LinkedIn signed out, rate limited or slow)
+# is read again on later runs while the job is this new. Other failures stay as they are.
+RETRY_INCOMPLETE_DAYS = 7
+
 
 def is_pre_enriched(job: JobModel) -> bool:
     return job.module2_model in PRE_ENRICHED_SOURCES or job.source_platform in PRE_ENRICHED_SOURCES
@@ -21,10 +26,11 @@ def is_pre_enriched(job: JobModel) -> bool:
 def list_jobs_for_enrichment(
     session: Session, *, force: bool = False, job_id: int | None = None
 ) -> list[JobModel]:
-    """Rows to process: all with module2_attempted false, unless force is True.
+    """Rows to process: all with module2_attempted false, plus recent incomplete reads
+    (RETRY_INCOMPLETE_DAYS), unless force is True.
 
-    job_id restricts to one row (a failed scrape stays attempted forever, so
-    re-enriching it needs `--job-id N --force`).
+    job_id restricts to one row (any other failed scrape stays attempted
+    forever, so re-enriching it needs `--job-id N --force`).
 
     Pre-enriched rows (PRE_ENRICHED_SOURCES) are never returned, not even under
     --force or --job-id; asking for one is logged as skipped.
@@ -40,7 +46,16 @@ def list_jobs_for_enrichment(
             )
             return []
     if not force:
-        q = q.filter(JobModel.module2_attempted.is_(False))
+        recent = datetime.utcnow() - timedelta(days=RETRY_INCOMPLETE_DAYS)
+        q = q.filter(or_(
+            JobModel.module2_attempted.is_(False),
+            and_(
+                JobModel.module2_enriched_at.is_(None),
+                JobModel.module2_last_error.like("%incomplete_extraction%"),
+                JobModel.module4_closed_at.is_(None),
+                JobModel.first_seen_at >= recent,
+            ),
+        ))
     elif job_id is None:
         skipped = sum(1 for r in q.with_entities(JobModel.module2_model, JobModel.source_platform)
                       if r[0] in PRE_ENRICHED_SOURCES or r[1] in PRE_ENRICHED_SOURCES)

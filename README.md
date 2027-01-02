@@ -743,11 +743,12 @@ in a subfolder such as `jobo/work` are invisible too.
   address (`about:blank`, `about:srcdoc`, `data:`): jobo cannot tell which site it
   belongs to. Both are refused before Bitwarden is touched, and the job needs you.
 - *Refusals that are not attacks.* After typing, jobo refuses (and clears the field)
-  when another field holds the password. A few honest sites do exactly that: a
-  hidden input that mirrors the password, a confirm box the page pre-fills, a first
-  box the page re-renders before the confirm box is filled. The reply then says the
-  password "ended up in another field or the field was replaced"; the job needs
-  you.
+  when another field holds the password. One copy is allowed: a hidden input of the
+  same form, when that form posts to the same site (some employers' sign-in pages do
+  this). A few other honest sites are still refused: a hidden copy in another form, a
+  confirm box the page pre-fills, a first box the page re-renders before the confirm
+  box is filled. The reply then says the password "ended up in another field or the
+  field was replaced"; the job needs you.
 - *What the screenshot mask does not catch.* It hides password boxes, fields jobo
   filled, and inputs or leaf text that contain **a password jobo typed on a page of
   this same host**. It does not catch a password split across several elements, one

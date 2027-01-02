@@ -34,6 +34,7 @@ from module3 import (
     scoring_prep,
 )
 from policy import job_filters, location_rules, personal, work_mode
+from module2.title_check import is_site_text
 from module3.llm import ModelSetupError, ModelsOutOfUsage
 from module3.schema import CoverLetterCheckOutput, CoverLetterOutput, FitDecisionOutput
 from module4 import persist as apply_persist
@@ -527,6 +528,20 @@ def run_module3(
                 "job_id=%s: location restriction (%s); dequeued and skipping the cover letter.",
                 jid, phase2_loc,
             )
+            continue
+
+        # Website text saved as the title ("Join LinkedIn") would go into the letter,
+        # because the letter check requires the stored title. No title, no letter.
+        if is_site_text(fresh.job_title):
+            if (fresh.module3_cover_pdf_path or "").strip():
+                persist.clear_cover_letter(session, fresh, dry_run=dry_run)
+            result.failed += 1
+            result.errors.append(
+                f"job_id={jid} url={fresh.job_url}: cover letter: the saved job title "
+                f"{fresh.job_title!r} is website text; re-read it with "
+                f"`jobo enrich --job-id {jid} --force`"
+            )
+            logger.warning("job_id=%s: title %r is website text; no cover letter.", jid, fresh.job_title)
             continue
 
         # An old letter written before the honesty checks must never be uploaded:

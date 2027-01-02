@@ -377,6 +377,19 @@ _SET_SECRET_JS = """async function(text, expectedHost) {
   if (el.maxLength >= 0 && text.length > el.maxLength) return {status: 'too_long'};
   const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLInputElement.prototype, 'value').set;
   const fire = (n) => { n.dispatchEvent(new Event('input', {bubbles: true})); n.dispatchEvent(new Event('change', {bubbles: true})); };
+  const form = el.form;
+  let formOk = false;
+  try {
+    if (form) {
+      const u = new URL(form.getAttribute('action') || doc.location.href, doc.location.href);
+      formOk = (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === doc.location.origin;
+    }
+  } catch (e) {}
+  // A hidden input of THIS form (same document, same origin, same action) that mirrors the password is
+  // how some honest sign-in pages submit it. It cannot show the text, and it submits only
+  // where the target's own form already sends the password. Any other field holding it still counts.
+  const isMirror = (f) => formOk && f.tagName === 'INPUT' && String(f.type || '').toLowerCase() === 'hidden'
+      && f.ownerDocument === doc && f.form === form;
   const before = new Map(fieldsOf().map(f => [f, f.value]));
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const changed = (f) => (before.has(f) ? before.get(f) !== f.value : f.value !== '');
@@ -393,12 +406,13 @@ _SET_SECRET_JS = """async function(text, expectedHost) {
   fire(el);
   for (const wait of [60, 240]) {   // let the page's own handlers (and a late copy) run before judging
     await sleep(wait);
-    const copies = fieldsOf().filter(f => f !== el && !filled.has(f) && String(f.value).includes(text));
-    if (copies.length) { wipe(copies); return {status: 'other_changed'}; }
+    const holders = fieldsOf().filter(f => f !== el && !filled.has(f) && String(f.value).includes(text));
+    const copies = holders.filter(f => !isMirror(f));
+    if (copies.length) { wipe(holders); return {status: 'other_changed'}; }
     if (!el.isConnected || el.value !== text) { wipe([]); return {status: 'not_kept'}; }
   }
   filled.add(el);
-  return {status: 'ok', otherChanged: fieldsOf().filter(f => f !== el && changed(f)).length};
+  return {status: 'ok', otherChanged: fieldsOf().filter(f => f !== el && !isMirror(f) && changed(f)).length};
 }""".replace("__ROOTS__", _ROOTS_JS)
 _CLEAR_SECRET_JS = """function() {
   try {

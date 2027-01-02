@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session
 
 from db.models import JobModel
+from module2.title_check import is_site_text
 from module2.enrichment_schema import EnrichmentOutput
 from module2.linkedin_fetch import (
     ExtractedPageText,
@@ -143,6 +144,9 @@ def _save_one(
     session: Session, job: JobModel, ext: ExtractedPageText, *, dry_run: bool
 ) -> str | None:
     """Save one row's outcome. Returns the failure line, or None when it was enriched."""
+    if not ext.error and is_site_text(ext.title):
+        # Last gate for every reader: a sign-in heading must never become a job title.
+        ext.error = f"incomplete_extraction: missing title (the page shows {ext.title!r}, not the job)"
     if ext.error:
         msg = f"job_id={job.id} url={job.job_url} scrape: {ext.error}"
         logger.warning(msg)

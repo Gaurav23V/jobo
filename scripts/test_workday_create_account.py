@@ -165,7 +165,8 @@ class TestWorkdayCreateAccount(unittest.TestCase):
         self.assertIn("received the click but sent no request", result.note, self.evidence)
 
     def test_pending_register_stays_do_not_retry(self):
-        result = self.act("hang")
+        with patch.object(clicker, "ANSWER_WAIT_SEC", 0.5):  # shorter than the server takes
+            result = self.act("hang")
         self.assertEqual(result.outcome, "unknown", self.evidence)
         self.assertIn("POST /register -> no response yet", result.note, self.evidence)
         self.assertIn("do not retry", result.note, self.evidence)

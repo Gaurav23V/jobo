@@ -62,6 +62,8 @@ PASSWORD_RESET_RE = re.compile(r"^NEED_PASSWORD_RESET:\s*\S+\s*$", re.MULTILINE 
 # portals that verify email AND phone, but cap it so a confused agent asking
 # for codes in a loop cannot burn the whole job budget.
 MAX_OTP_ROUNDS = 3
+# Lookups that found no mail at all and so are not charged against MAX_OTP_ROUNDS.
+MAX_OTP_EMPTY_REFUNDS = 2
 OTP_WAIT_SEC = 90
 OTP_WINDOW_MINUTES = 10
 OTP_CLOCK_SLACK_SEC = 60
@@ -187,6 +189,9 @@ class ApplyOutcome:
     # ... and the agent had already acted on the page in a way that could have sent the
     # application. The runner parks the job (module4/sent_park.py); it is never re-run by itself.
     may_have_been_sent: bool = False
+    # LinkedIn itself turned the finished Easy Apply form down. Not the form's fault: uncharged,
+    # and the runner stops sending Easy Apply forms after two of these in a row.
+    submit_refused: bool = False
 
     def __post_init__(self):
         if self.fields_filled is None:
@@ -438,6 +443,28 @@ def _open_page_urls(cdp_url: str) -> tuple[str, ...]:
     )
 
 
+def _page_names_platform(cdp_url: str, label: str) -> bool:
+    """Does an open page of this worker's browser name this platform in an address it uses
+    (a link, script, image, frame or form of "gr8people.com")? Read-only; any failure is no."""
+    if not re.fullmatch(r"[a-z0-9]{4,}", label or "") or not re.match(
+            r"^https?://(127\.0\.0\.1|localhost)(:\d+)?/?$", cdp_url or ""):
+        return False
+    from module4 import clicker
+
+    js = ("(() => [...document.querySelectorAll('[src],[href],form[action]')].some(e => { try {"
+          " const parts = new URL(e.src || e.href || e.action, location.href).hostname.toLowerCase().split('.');"
+          f" return parts.slice(0, -1).slice(-2).some(p => p.replace(/-/g, '') === {json.dumps(label)});"
+          " } catch (x) { return false; } }))()")
+    for target in clicker._page_targets(cdp_url)[:4]:
+        try:
+            with clicker._Cdp(target["webSocketDebuggerUrl"]) as cdp:
+                if clicker._value(cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True})):
+                    return True
+        except Exception as e:
+            logger.debug("could not read a page for the code sender check: %s", e)
+    return False
+
+
 _WORKDAY_HOST = re.compile(r"(?:^|\.)myworkday(?:jobs|site)\.com$", re.I)
 
 
@@ -524,6 +551,7 @@ def _resolve_otp(
                 company=company,
                 employer_urls=employer_urls,
                 skip_ids=(lambda: run_queue.otp_consumed_keys(exclude_job=job_id)) if run_queue else None,
+                vouch=(lambda label: _page_names_platform(cdp_url, label)) if cdp_url else None,
             )
             if run_queue and (result.found or result.magic_link):
                 family = apply_queue.family_for_sender(result.sender)

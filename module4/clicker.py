@@ -33,6 +33,17 @@ except ImportError:  # pragma: no cover
 
 WS_TIMEOUT_SEC = 25
 SETTLE_SEC = 1.2
+# How long to wait for the site's answer to a click that sent a request and changed nothing yet.
+ANSWER_WAIT_SEC = 8.0
+# LinkedIn's notice when its server turns an Easy Apply submission down. Four forms were refused
+# on 2027-01-01 and clicked about five times each, because jobo stopped watching after 1.2 s.
+LINKEDIN_REFUSED_RE = re.compile(r"couldn['\u2019]t submit your application", re.I)
+SITE_REFUSED = "LINKEDIN_REFUSED_SUBMISSION"
+
+
+def is_linkedin(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 # Shared read-only helpers also run in the new document after a navigation.
 _DOM_JS = r"""
@@ -98,14 +109,16 @@ _DOM_JS = r"""
   // field (GHO-21: "Error: Passwords do not match" was reported as unknown).
   const ERRORS = ['this field is required', 'please complete', 'required field',
     'please fill', 'is required', 'error:', 'please enter'];
+  const REFUSED = ["couldn't submit your application"];
   const pageState = () => {
     const body = norm(roots().map(root => root === document
       ? (document.body?.innerText || '')
       : [...root.children].filter(visible).map(el => el.innerText || '').join(' ')
-    ).join(' '));
+    ).join(' ')).replace(/\u2019/g, "'");
     const counts = phrases => Object.fromEntries(phrases.map(p =>
       [p, body.split(p).length - 1]));
-    return {url: location.href, success: counts(SUCCESS), errors: counts(ERRORS)};
+    return {url: location.href, success: counts(SUCCESS), errors: counts(ERRORS),
+      refused: counts(REFUSED)};
   };
 """
 
@@ -379,6 +392,9 @@ class ClickResult:
                         "checked after settling. Take a fresh snapshot and inspect "
                         "the field or its validation. Do not blindly toggle it again.")
         if self.delivered:
+            if self.outcome == "site_refused":
+                return (f"CLICK_FAILED: {SITE_REFUSED}: {self.note}\nThe click reached {name}, and "
+                        "LinkedIn answered that it did not accept the application. Do not click again.")
             if self.outcome == "rejected":
                 return (f"CLICK_FAILED: {self.note}\nThe click reached {name} and the "
                         "page sent its request, but the site's server refused it. The "
@@ -502,6 +518,62 @@ def _site_requests(events: list[dict], page_url: str) -> list[tuple[str, Optiona
         elif rid in seen and ev["method"] == "Network.loadingFailed":
             seen[rid][2] = p.get("blockedReason") or p.get("errorText") or "failed"
     return [tuple(v) for v in seen.values()]
+
+
+def _new(before: dict, after: dict, kind: str) -> list[str]:
+    old = before.get(kind) or {}
+    return [p for p, count in (after.get(kind) or {}).items() if count > old.get(p, 0)]
+
+
+def _await_answer(cdp: _Cdp, before: dict, after: dict) -> dict:
+    """Keep watching while a request the click sent is unanswered (at most ANSWER_WAIT_SEC), and
+    briefly after the answer, so the page can show it. Returns the newest page state."""
+    deadline = time.monotonic() + ANSWER_WAIT_SEC
+    settled: Optional[float] = None
+    while time.monotonic() < deadline:
+        if after["url"] != before["url"] or any(_new(before, after, k) for k in ("success", "errors", "refused")):
+            break
+        sent = [r for r in _site_requests(cdp.events, before["url"]) if not r[0].startswith("GET ")]
+        if not sent:
+            break
+        if all(status or failed for _, status, failed in sent):
+            settled = settled or time.monotonic()
+            if time.monotonic() - settled >= SETTLE_SEC:
+                break
+        time.sleep(0.3)
+        try:
+            after = _snapshot(cdp)
+        except (RuntimeError, KeyError):
+            continue  # the page is between two documents; look again
+    return after
+
+
+def _server_reply(cdp: _Cdp, page_url: str) -> str:
+    """What the server answered to the request the click sent: its status and the part of the
+    body that talks about errors. Best effort, short, for the log and the job's record."""
+    site = _site(urllib.parse.urlsplit(page_url).hostname or "")
+    posts: list[tuple[str, str]] = []  # (request id, path) of every same-site POST after the press
+    status: dict[str, object] = {}
+    for ev in cdp.events:
+        p = ev.get("params", {})
+        if ev["method"] == "Network.requestWillBeSent":
+            req = p.get("request", {})
+            url = urllib.parse.urlsplit(req.get("url", ""))
+            if _site(url.hostname or "") == site and req.get("method") == "POST":
+                posts.append((p.get("requestId"), url.path))
+        elif ev["method"] == "Network.responseReceived":
+            status[p.get("requestId")] = p.get("response", {}).get("status")
+    if not posts:
+        return "no request seen"
+    # LinkedIn sends the form as its first "server-request" action; the rest is tracking.
+    rid = next((r for r, path in posts if path.endswith("/server-request")), posts[0][0])
+    try:
+        body = cdp.call("Network.getResponseBody", {"requestId": rid})["result"]
+        text = "" if body.get("base64Encoded") else str(body.get("body") or "")
+    except Exception:
+        text = ""
+    m = re.search(r'"(?:errors?|errorMessage|message|reason|code)"\s*:\s*(?!\[\]|null|"")[^\n]{1,200}', text, re.I)
+    return f"HTTP {status.get(rid) or 'no answer'}" + (f", {m.group(0)}" if m else "")
 
 
 def _on_plan(cdp: _Cdp, object_id: str, method: str):
@@ -660,8 +732,10 @@ def click(cdp_url: str, hint: str = "") -> ClickResult:
                         cdp.call("Input.dispatchMouseEvent", {**mouse, "type": "mouseReleased"})
                 time.sleep(SETTLE_SEC)
                 after = _snapshot(cdp)
-                res.after_url = after["url"]
                 is_check = res.control_kind in {"checkbox", "radio"}
+                if not is_check and res.delivered:
+                    after = _await_answer(cdp, before, after)
+                res.after_url = after["url"]
                 if after["url"] != before["url"]:
                     if is_check:
                         res.note = "page navigated; committed checked state could not be verified"
@@ -709,7 +783,11 @@ def click(cdp_url: str, hint: str = "") -> ClickResult:
                            if count > before["success"].get(p, 0)]
                 errors = [p for p, count in after["errors"].items()
                           if count > before["errors"].get(p, 0)]
-                if errors or observed["invalid"]:
+                if is_linkedin(before["url"]) and _new(before, after, "refused"):
+                    res.outcome = "site_refused"
+                    res.note = ("LinkedIn says: We couldn't submit your application "
+                                f"({_server_reply(cdp, before['url'])})")
+                elif errors or observed["invalid"]:
                     res.outcome = "validation"
                     res.changed = "new validation: " + "; ".join(observed["invalid"] + errors)
                     res.note = "new validation blocked progress; fix it before retrying"

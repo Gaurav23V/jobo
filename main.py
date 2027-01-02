@@ -431,6 +431,8 @@ def apply(
                 f"  Address required:   {result.address_parked} "
                 "(module4/address_wall.py; parked for G, no attempt charged)"
             )
+        if result.linkedin_refused:
+            click.echo(f"  LinkedIn refused:   {result.linkedin_refused} (Easy Apply; not sent, tried again next run)")
         if result.sent_parked:
             click.echo(
                 f"  May have been sent: {result.sent_parked} "

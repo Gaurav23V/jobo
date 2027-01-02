@@ -34,6 +34,7 @@ import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from module2.title_check import title_from_page_title
 from policy import work_mode
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ _CLASSIFY_JS = r"""
   }
   out.authwall = /\/(authwall|login|checkpoint|signup)/.test(location.pathname);
   out.work_mode = __WORK_MODE__;
+  out.title = document.title;
   return JSON.stringify(out);
 })()
 """.replace("__CLOSED__", _CLOSED_PATTERN).replace("__WORK_MODE__", work_mode.WORK_MODE_JS)
@@ -113,11 +115,17 @@ class Route:
     # LinkedIn's own work-mode label read from the job's top card (Remote/Hybrid/On-site),
     # or "" when the page showed none (signed out, unreadable, unknown layout).
     work_mode: str = ""
+    # The role named by the live listing's page title, or "" when it named none.
+    title: str = ""
 
 
 def is_linkedin_host(url: str) -> bool:
     host = (urlsplit(url or "").hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in _LINKEDIN_HOSTS)
+
+
+def _live_title(info: dict | None) -> str:
+    return title_from_page_title((info or {}).get("title")) or ""
 
 
 def _label(info: dict | None) -> str:
@@ -337,7 +345,7 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
                 if easy_since is None:
                     easy_since = time.monotonic()
                 if wm or time.monotonic() - easy_since >= 3.0:
-                    return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
+                    return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm, title=_live_title(info))
                 continue
             if info.get("ext") and info.get("ready") == "complete":
                 break
@@ -345,16 +353,18 @@ def resolve(cdp_url: str, listing_url: str, *, load_timeout: float = 20.0, open_
         if work_mode.is_rejected_label(wm):
             return Route(NOT_REMOTE, reason=work_mode.reject_reason(wm), work_mode=wm)
         if info and info.get("easy"):
-            return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm)
+            return Route(EASY_APPLY, reason="Easy Apply button", work_mode=wm, title=_live_title(info))
         if not info or not info.get("ext"):
             return Route(UNKNOWN, reason="no Apply button found on the listing", work_mode=wm)
         ext = info["ext"]
         if ext.get("href") and _usable_external(ext["href"]) and not _any_host:
-            return Route(EXTERNAL, ext["href"], f"Apply link ({ext.get('label', '')[:60]})", work_mode=wm)
+            return Route(EXTERNAL, ext["href"], f"Apply link ({ext.get('label', '')[:60]})", work_mode=wm,
+                         title=_live_title(info))
         page.click(ext["x"], ext["y"])
         url, opened = _await_external(cdp_url, before, tab_id, page, open_timeout, listing_url)
         if url:
-            return Route(EXTERNAL, url, f"Apply opened {urlsplit(url).hostname}", work_mode=wm)
+            return Route(EXTERNAL, url, f"Apply opened {urlsplit(url).hostname}", work_mode=wm,
+                         title=_live_title(info))
         return Route(UNKNOWN, reason="Apply click opened no employer page", work_mode=wm)
     except Exception as e:  # routing must never break the run
         logger.warning("linkedin_router: could not route %s: %s", listing_url, e)

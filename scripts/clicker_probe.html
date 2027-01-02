@@ -41,6 +41,7 @@ const fixtures = {
   default_next: '<button type="button">Next</button>',
   async_submit: submit,
   late_submit: submit,
+  refused_submit: submit,
   busy_submit: submit,
   removed_submit: submit,
   silent_submit: submit,
@@ -140,6 +141,9 @@ form.addEventListener('submit', async e => {
     const r = await fetch('/submit' + location.search, {method:'POST'});
     const data = await r.json();
     document.querySelector('#feedback').textContent = data.message;
+  } else if (scenario === 'refused_submit') {
+    await fetch('/submit' + location.search, {method:'POST'});
+    setTimeout(() => { document.querySelector('#feedback').textContent = 'We couldn\u2019t submit your application. Please try again.'; }, 300);
   } else if (scenario === 'new_error') document.querySelector('#feedback').textContent = 'Please complete the required field';
   else if (scenario === 'busy_submit') document.querySelector('#submit').disabled = true;
   else if (scenario === 'removed_submit') document.querySelector('#submit').remove();
