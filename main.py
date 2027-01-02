@@ -112,6 +112,8 @@ def collect_jobfound(dry_run: bool, quiet: bool, since_hours: int, no_gap_fill: 
             + (f" (FAILED: {result.sitemap_error})" if result.sitemap_error else "")
             + (f", {result.gap_truncated} left for next run" if result.gap_truncated else "")
         )
+        if result.gap_blocked:
+            click.echo(f"  Site refused pages: {result.gap_blocked} kept for a later run")
     click.echo(f"  Pages fetched: {result.pages_fetched} (errors: {result.page_errors})")
     click.echo(f"  Thin-description fallbacks: {result.thin_fallbacks} (failed: {result.thin_fallback_errors})")
     click.echo(f"  Kept: {result.kept} (page-URL fallbacks: {result.page_url_fallbacks})")
