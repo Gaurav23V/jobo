@@ -1,37 +1,41 @@
-"""Lifecycle management for the persistent, CDP-attached Chromium instance
-that Module 4's tool server (module4/tool_server.py) drives over CDP.
+"""This process's hold on jobo's one shared Chromium (module4/shared_browser.py).
 
-We launch (or reuse) one
-headed Chromium process bound to the LinkedIn-signed-in profile directory,
-exposing a CDP endpoint that every per-job tool server attaches to (the
-runner hands it the URL as JOBO_TOOL_CDP_URL). One browser process serves the whole apply run; tabs
-are swept after each job so a long run doesn't accumulate dozens of them.
+Every apply worker, and everything it starts, drives the same browser: one headed Chromium on
+jobo's profile, with one set of sign-ins. What a worker passes around as "the browser's address"
+(JOBO_TOOL_CDP_URL for the per-job tool server) is its own View, which lists only its own tabs.
+Tabs are swept after each job so a long run doesn't accumulate dozens of them.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
+from module4 import shared_browser
 from policy import host, quiet_browser
 
 logger = logging.getLogger(__name__)
 
 
-def cdp_port() -> int:
-    raw = os.environ.get("JOBO_BROWSER_CDP_PORT", "").strip()
-    return int(raw) if raw.isdigit() else 9333
+# This process's view of the shared browser, once it has asked for the browser.
+_VIEW: shared_browser.View | None = None
 
 
 def cdp_url() -> str:
-    return f"http://127.0.0.1:{cdp_port()}"
+    """The address of this process's view; the browser's own before there is one."""
+    return _VIEW.url if _VIEW is not None else f"http://127.0.0.1:{shared_browser.configured_port()}"
+
+
+def view_port() -> int | None:
+    """The port other workers can read this worker's tab list from."""
+    return _VIEW.port if _VIEW is not None else None
 
 
 def _find_chrome_binary() -> str:
@@ -45,32 +49,8 @@ def _find_chrome_binary() -> str:
     )
 
 
-def _cdp_alive(port: int, timeout: float = 1.5) -> bool:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout):
-            return True
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return False
-
-
-def ensure_browser_running(
-    profile_dir: Path, *, startup_timeout: float = 30.0, quiet: bool = True
-) -> str:
-    """Idempotent: attach to an already-listening CDP port, or launch fresh.
-
-    On macOS the browser does not keep the focus (policy/quiet_browser.py);
-    `quiet=False` is for a window the user is asked to work in.
-
-    Returns the CDP URL. Raises RuntimeError if the browser never comes up
-    (e.g. missing DISPLAY/XAUTHORITY for headed mode).
-    """
-    port = cdp_port()
-    if _cdp_alive(port):
-        logger.info("Browser already running on CDP port %d, reusing.", port)
-        if quiet:  # for the tabs and windows it opens from now on
-            quiet_browser.watch(quiet_browser.APPLY, cdp_url())
-        return cdp_url()
-
+def _launch(profile_dir: Path, port: int, *, quiet: bool = True) -> None:
+    """Start Chromium on jobo's profile. Raises RuntimeError when it cannot even be tried."""
     binary = _find_chrome_binary()
     profile_dir.mkdir(parents=True, exist_ok=True)
     args = [
@@ -113,9 +93,6 @@ def ensure_browser_running(
         )
 
     logger.info("Launching browser: %s", " ".join(args))
-    # Before the launch: it remembers which app has the focus now.
-    guard = quiet_browser.watch(quiet_browser.APPLY, cdp_url()) if quiet else quiet_browser.OFF
-    guard.launching(startup_timeout)
     subprocess.Popen(
         args,
         env=env,
@@ -124,38 +101,72 @@ def ensure_browser_running(
         start_new_session=True,
     )
 
-    deadline = time.monotonic() + startup_timeout
-    while time.monotonic() < deadline:
-        if _cdp_alive(port):
-            logger.info("Browser ready on CDP port %d.", port)
-            guard.launched()
-            return cdp_url()
-        time.sleep(0.5)
 
-    raise RuntimeError(
-        f"Browser did not open CDP port {port} within {startup_timeout}s. "
-        + ("" if host.is_macos() else "Check DISPLAY/XAUTHORITY are valid. ")
-        + "Check the profile dir isn't locked by another Chrome instance."
-    )
+def start_browser(profile_dir: Path, *, quiet: bool = True) -> str:
+    """The shared browser's own address, started if needed. Does not touch this process's view.
+
+    Raises RuntimeError if the browser never comes up (e.g. missing DISPLAY for headed mode) or
+    another program holds its port.
+    """
+    guard = quiet_browser.OFF
+
+    def launch(port: int) -> None:
+        nonlocal guard
+        if quiet:  # before the launch: it remembers which app has the focus now
+            guard = quiet_browser.watch(quiet_browser.APPLY, f"http://127.0.0.1:{port}")
+            guard.launching(shared_browser.START_TIMEOUT_SEC)
+        _launch(profile_dir, port, quiet=quiet)
+
+    url = shared_browser.ensure(profile_dir, launch)
+    guard.launched()
+    if quiet:
+        quiet_browser.watch(quiet_browser.APPLY, url)
+    return url
+
+
+def ensure_browser_running(profile_dir: Path, *, quiet: bool = True) -> str:
+    """Idempotent: this process's view of the shared browser, which is started if needed.
+
+    On macOS the browser does not keep the focus (policy/quiet_browser.py);
+    `quiet=False` is for a window the user is asked to work in.
+    """
+    global _VIEW
+    url = start_browser(profile_dir, quiet=quiet)
+    if _VIEW is None:
+        closed = shared_browser.close_leftovers(url)
+        if closed:
+            logger.info("Closed %d tab(s) a stopped run had left open.", closed)
+        _VIEW = shared_browser.View(url, find_again=lambda: shared_browser.find(profile_dir), background=quiet)
+        atexit.register(release)
+    elif _VIEW.real != url or not _VIEW.alive():
+        _VIEW.attach(url)
+    ensure_guard_tab()
+    return _VIEW.url
+
+
+def release() -> None:
+    """Close this process's tabs and its view. The browser itself stays open."""
+    global _VIEW
+    view, _VIEW = _VIEW, None
+    if view is not None:
+        view.close()
 
 
 def close_extra_tabs(*, keep: int = 1) -> None:
-    """Best-effort cleanup: close all but the first `keep` tabs.
+    """Best-effort cleanup: close all but the first `keep` of this worker's own tabs.
 
     Called between jobs so a long apply run (dozens of jobs over hours)
     doesn't accumulate open tabs and bloat memory. Never raises — a failed
     cleanup just leaves an extra tab around, not worth failing the run over.
 
-    CRITICAL: never let the tab count reach zero. Chromium exits when its last
-    page target closes, which takes the CDP endpoint down with it. On the
-    2026-09-03 run that killed the browser ~20 minutes into the apply stage
-    ("CDP connection refused after closing an unrelated leftover tab") and the
-    remaining 36 jobs each failed in ~10s against a dead endpoint. A blank
-    guard tab is opened if we ever end up with none.
+    One tab always stays: the worker needs somewhere to work, and Chromium exits when its
+    last page closes (on the 2026-09-03 run that cost 36 jobs).
     """
-    port = cdp_port()
+    if _VIEW is None:
+        return  # without a view there is no telling whose tabs these are
+    base = _VIEW.url
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as resp:
+        with urllib.request.urlopen(f"{base}/json/list", timeout=3) as resp:
             tabs = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         logger.debug("close_extra_tabs: could not list tabs: %s", e)
@@ -169,7 +180,7 @@ def close_extra_tabs(*, keep: int = 1) -> None:
         if not tab_id:
             continue
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{tab_id}", timeout=3)
+            urllib.request.urlopen(f"{base}/json/close/{tab_id}", timeout=3)
             closed.append(tab_id)
         except Exception as e:
             logger.debug("close_extra_tabs: failed to close %s: %s", tab_id, e)
@@ -179,7 +190,7 @@ def close_extra_tabs(*, keep: int = 1) -> None:
     deadline = time.monotonic() + 5
     while closed and time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as resp:
+            with urllib.request.urlopen(f"{base}/json/list", timeout=3) as resp:
                 live = {t.get("id") for t in json.loads(resp.read().decode("utf-8"))}
         except Exception:
             break
@@ -191,14 +202,16 @@ def close_extra_tabs(*, keep: int = 1) -> None:
 
 
 def ensure_guard_tab() -> bool:
-    """Guarantee at least one page target exists, so Chromium stays alive.
+    """Guarantee that this worker has a tab of its own.
 
     Returns True if a tab is present (or was created), False if the browser
     could not be reached at all.
     """
-    port = cdp_port()
+    if _VIEW is None:
+        return False
+    base = _VIEW.url
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as resp:
+        with urllib.request.urlopen(f"{base}/json/list", timeout=3) as resp:
             tabs = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return False
@@ -206,46 +219,36 @@ def ensure_guard_tab() -> bool:
     if any(t.get("type") == "page" for t in tabs):
         return True
 
-    logger.warning("No page targets left; opening a blank guard tab to keep the browser alive.")
-    if quiet_browser.open_tab(cdp_url(), "about:blank"):
-        return True
     for method in ("PUT", "GET"):
         try:
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/json/new?about:blank", method=method
+                f"{base}/json/new?about:blank", method=method
             )
             with urllib.request.urlopen(req, timeout=5):
                 return True
         except Exception:
             continue
-    logger.error("Could not open a guard tab; the browser may exit.")
+    logger.error("Could not open a tab in jobo's browser.")
     return False
 
 
 def ensure_healthy(profile_dir: Path) -> str | None:
     """Verify the browser is reachable, relaunching it if it died.
 
-    Call this BEFORE EVERY JOB, not once per run. `ensure_browser_running`
-    was originally invoked a single time in run_module4, so anything that
-    killed Chromium mid-run (a closed last tab, a crash, an OOM) turned every
-    remaining job into an instant failure with no recovery path. Returns the
-    CDP URL, or None if the browser cannot be brought back.
+    Call this BEFORE EVERY JOB, not once per run: anything that killed Chromium
+    mid-run (a crash, an OOM) used to turn every remaining job into an instant
+    failure. Returns this worker's address for it, or None if the browser cannot
+    be brought back.
     """
-    port = cdp_port()
-    if _cdp_alive(port):
-        # Alive, but make sure it cannot be killed by a tab close.
+    if _VIEW is not None and _VIEW.alive():
         ensure_guard_tab()
-        return cdp_url()
-
-    logger.warning("Browser is not reachable on CDP port %d; relaunching.", port)
+        return _VIEW.url
+    logger.warning("jobo's browser is not reachable; starting it again.")
     try:
-        url = ensure_browser_running(profile_dir)
+        return ensure_browser_running(profile_dir)
     except RuntimeError as e:
         logger.error("Could not relaunch the browser: %s", e)
         return None
-    ensure_guard_tab()
-    logger.info("Browser relaunched successfully.")
-    return url
 
 
 # Hosts of the tabs the handoff helpers (clicker, form_filler, uploader) saw

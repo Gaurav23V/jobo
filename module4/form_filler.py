@@ -1668,12 +1668,14 @@ def _ensure_browser(cdp_url: str) -> tuple[bool, str]:
     try:
         from module4 import browser_session, constants
 
-        recovered = browser_session.ensure_healthy(constants.browser_profile_dir())
-    except Exception as e:  # pragma: no cover - recovery is best-effort
+        # This runs in the job's tool server too. Only the browser is started here: the address
+        # we were given is the worker's own view, which follows a restarted browser by itself.
+        browser_session.start_browser(constants.browser_profile_dir())
+        with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/version", timeout=10):
+            pass
+    except Exception as e:  # recovery is best-effort
         return False, f"browser is down and could not be recovered ({e})"
-    if not recovered:
-        return False, "browser is down and could not be restarted"
-    logger.info("form_filler: browser recovered at %s", recovered)
+    logger.info("form_filler: browser recovered behind %s", cdp_url)
     return True, "browser was restarted"
 
 

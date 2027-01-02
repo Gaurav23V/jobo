@@ -159,7 +159,7 @@ apply to every job.
   (`module4/routing.py`): no LinkedIn session check and no closed-listing
   preflight (both are LinkedIn-only), and in a parallel run the job goes
   straight to a form worker instead of being routed by the LinkedIn worker (a
-  direct Google Form stays on the signed-in browser). On hosts one ATS shares
+  direct Google Form stays with the LinkedIn worker). On hosts one ATS shares
   across employers (`boards.greenhouse.io/<employer>`, `jobs.ashbyhq.com`,
   `jobs.lever.co`, ...) the circuit breaker counts failures per employer, not
   per host. `jobo apply --plan` shows this per job without opening anything.

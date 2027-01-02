@@ -511,8 +511,6 @@ class Browser:
                 and not str(t.get("url", "")).startswith(("devtools://", "chrome-extension://"))]
 
     def _open_blank(self) -> None:
-        if quiet_browser.open_tab(self.cdp_url, "about:blank"):
-            return
         try:
             self._http("/json/new?about:blank", method="PUT")
         except CdpError:

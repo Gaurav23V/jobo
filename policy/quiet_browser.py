@@ -384,37 +384,3 @@ def watch(kind: str, cdp_url: str = "") -> Guard | _Off:
     except Exception as e:
         logger.warning("Cannot keep jobo's browser out of focus: %s", e)
         return OFF
-
-
-def open_tab(cdp_url: str, url: str, timeout: float = 5.0) -> dict | None:
-    """Open `url` in a background tab, which does not bring the browser forward.
-
-    Returns {"id": targetId}, or None when the setting is off or it did not work:
-    the caller then opens the tab as before (/json/new activates it).
-    """
-    if not enabled():
-        return None
-    ws = None
-    try:
-        import websocket
-
-        with urllib.request.urlopen(cdp_url.rstrip("/") + "/json/version", timeout=timeout) as r:
-            browser_ws = json.loads(r.read())["webSocketDebuggerUrl"]
-        ws = websocket.create_connection(browser_ws, timeout=timeout, suppress_origin=True)
-        ws.send(json.dumps({"id": 1, "method": "Target.createTarget",
-                            "params": {"url": url, "background": True}}))
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            reply = json.loads(ws.recv())
-            if reply.get("id") == 1:
-                return {"id": reply["result"]["targetId"]}
-        return None
-    except Exception as e:
-        logger.debug("Could not open a background tab: %s", e)
-        return None
-    finally:
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass

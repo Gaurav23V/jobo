@@ -10,8 +10,8 @@ helpers name the difference once, for the runner, the parallel queue and
     preflight apply, and in a parallel run the LinkedIn worker opens it to
     route it (module4/linkedin_router.py).
   * direct employer link: no LinkedIn involved. In a parallel run it goes
-    straight to a form worker, whose browser never signs in to LinkedIn.
-  * direct Google Form: kept on the signed-in browser, the same rule the
+    straight to a form worker.
+  * direct Google Form: kept with the LinkedIn worker, the same rule the
     router uses for a Google Form behind a LinkedIn listing.
 """
 
@@ -53,5 +53,5 @@ def initial_route(url: str | None) -> tuple[str | None, str | None, str]:
         # resolve() calls this UNKNOWN; the LinkedIn worker applies to it.
         return None, None, "not a usable URL: left to the LinkedIn worker"
     if google_forms.find_form_url(u):
-        return apply_queue.ROUTE_LINKEDIN, u, "direct Google Form: the signed-in browser applies"
+        return apply_queue.ROUTE_LINKEDIN, u, "direct Google Form: the LinkedIn worker applies"
     return apply_queue.ROUTE_FORM, u, "direct employer link: a form worker applies"

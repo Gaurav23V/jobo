@@ -56,7 +56,7 @@ while true; do
   AGE=$(( $(date +%s) - $(stat -c %Y "$LOG" 2>/dev/null || stat -f %m "$LOG") ))
 
   BROWSER=dead
-  curl -s -m 3 http://127.0.0.1:9333/json/version >/dev/null 2>&1 && BROWSER=alive
+  curl -s -m 3 "http://127.0.0.1:${JOBO_BROWSER_CDP_PORT:-9333}/json/version" >/dev/null 2>&1 && BROWSER=alive
 
   {
     echo "[$NOW] running=$RUNNING job=${CURJOB:-?} attempted=$ATTEMPTED sent=$SENT" \

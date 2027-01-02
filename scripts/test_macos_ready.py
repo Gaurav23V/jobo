@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO))
 
 from jobo_setup import doctor, wizard  # noqa: E402
 from module2 import linkedin_fetch  # noqa: E402
-from module4 import browser_session, form_widgets, run_status  # noqa: E402
+from module4 import browser_session, form_widgets, run_status, shared_browser  # noqa: E402
 from policy import host  # noqa: E402
 from scripts import run_isolated_regressions as harness  # noqa: E402
 from scripts import testbrowser  # noqa: E402
@@ -112,13 +112,13 @@ def launch(base: Path, platform_name: str, **env_values) -> tuple[list[str] | No
     def popen(args, **kwargs):
         seen.extend(args)
 
-    alive = iter([False, True])
+    profile = base / "profile"
     with platform(platform_name), env(JOBO_CHROME_BIN=exe(base / "chrome-bin"), JOBO_BROWSER_CDP_PORT="45999",
                                       **env_values), \
             patch.object(browser_session.subprocess, "Popen", popen), \
-            patch.object(browser_session, "_cdp_alive", lambda *a, **k: next(alive)):
+            patch.object(shared_browser, "command_line", lambda *a, **k: f"x --user-data-dir={profile}" if seen else None):
         try:
-            browser_session.ensure_browser_running(base / "profile")
+            browser_session.start_browser(profile)
         except RuntimeError as exc:
             return None, str(exc)
     return seen, ""

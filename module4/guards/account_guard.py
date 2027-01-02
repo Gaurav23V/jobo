@@ -101,6 +101,17 @@ PASSWORD_SHAPE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9\s])\S{8,64
 
 _state = {"linkedin_signed_out": False, "where": "", "host": ""}
 
+# JOBO_BW_SCOPE=vault: the owner lets the agent sign in to Google (module4/bitwarden.whole_vault).
+# LinkedIn is signed in by jobo's own code only (module4/linkedin_signin.py), so that one account
+# is never tried from several jobs. Signing out and resetting stay blocked for both.
+_google_sign_in = False
+_GOOGLE_NEVER_RE = re.compile(r"/(?:logout|signout|signin/(?:v\d/)?recovery|signin/usernamerecovery|deleteaccount)", re.I)
+
+
+def allow_google_sign_in(allowed: bool) -> None:
+    global _google_sign_in
+    _google_sign_in = bool(allowed)
+
 
 def reset_state() -> None:
     _state["linkedin_signed_out"] = False
@@ -129,7 +140,7 @@ def is_account_auth_url(url: str) -> bool:
     """LinkedIn or Google sign-in / sign-out / reset / checkpoint page."""
     h = _host(url)
     if h in _GOOGLE_AUTH_HOSTS:
-        return True
+        return not _google_sign_in or bool(_GOOGLE_NEVER_RE.search(urlsplit(url).path or ""))
     if h == "linkedin.com" or h.endswith(".linkedin.com"):
         path = (urlsplit(url).path or "/").lower()
         return any(path.startswith(p) for p in _LINKEDIN_AUTH_PATHS)

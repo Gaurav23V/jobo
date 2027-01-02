@@ -408,6 +408,12 @@ def run_checks(root: Path = REPO_ROOT, *, offline: bool = False, probe: Probe | 
         add("browser profile", OK, str(bprof))
     else:
         add("browser profile", MISSING, f"{bprof} not found", "run ./setup.sh (browser step)")
+    from module4 import shared_browser
+    port = int(cfg.get(shared_browser.PORT_ENV) or shared_browser.DEFAULT_PORT)
+    running = None if offline else shared_browser.command_line(port)
+    if running is not None and not shared_browser.uses_profile(running, bprof):
+        add("browser port", WARN, f"another program's browser answers on port {port}",
+            f"jobo starts its own on a free port; to keep one port, set {shared_browser.PORT_ENV}")
     if offline:
         add("linkedin session", NEEDS_LOGIN, "not checked in offline mode",
             "./setup.sh browser step: sign in to LinkedIn in jobo's browser")

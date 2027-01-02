@@ -2,19 +2,19 @@
 
 One worker averages ~7 minutes per job, so a full queue (60+) cannot clear
 inside the 4h apply window. This runs several apply workers side by side,
-each its own `jobo apply-worker` process with its own Chromium:
+each its own `jobo apply-worker` process. They all drive jobo's one Chromium
+(module4/shared_browser.py): same profile, same sign-ins, and each worker sees
+only its own tabs.
 
-  * the LinkedIn worker keeps the one LinkedIn-signed-in browser (CDP 9333,
-    ~/jobo-linkedin-profile). It routes every listing (module4/linkedin_router.py),
-    hands employer-site forms to the form workers, and applies the rest
-    itself: Easy Apply, Google Forms, anything it could not route.
-  * each form worker has a fresh profile that never signs in to LinkedIn
-    (~/jobo-form-profile-<n>, CDP 9341+n) and applies only to employer
-    forms the LinkedIn worker resolved.
+  * the LinkedIn worker is the only one that works on linkedin.com, one page
+    at a time. It routes every listing (module4/linkedin_router.py), hands
+    employer-site forms to the form workers, and applies the rest itself:
+    Easy Apply, Google Forms, anything it could not route.
+  * each form worker applies to the employer forms the LinkedIn worker resolved.
 
 Processes, not threads: the apply path keeps per-job state in module globals
-(agent_driver._JOB, form_filler's listing memory) and reads its CDP port from
-the environment, so a process per worker isolates all of it for free.
+(agent_driver._JOB, form_filler's listing memory, its view of the browser),
+so a process per worker isolates all of it for free.
 
 The per-job logic is run_module4's own loop, unchanged: each worker passes a
 Worker as its job source, so gates, accounting, the both-models-out stop and
@@ -49,17 +49,7 @@ RUNS_DIR = REPO / "data" / "logs" / "apply_runs"
 ROLE_LINKEDIN = "linkedin"
 ROLE_FORM = "form"
 
-FORM_PORT_BASE = 9341
-LINKEDIN_PORT = 9333
 POLL_SEC = 5.0
-
-
-def form_port(n: int) -> int:
-    return FORM_PORT_BASE + n
-
-
-def form_profile(n: int) -> Path:
-    return Path.home() / f"jobo-form-profile-{n}"
 
 
 # -- worker side ---------------------------------------------------------------
@@ -90,13 +80,6 @@ class Worker:
         role = os.environ.get("JOBO_APPLY_ROLE", "").strip()
         if not run_id or not name or role not in (ROLE_LINKEDIN, ROLE_FORM):
             raise RuntimeError("apply-worker needs JOBO_APPLY_RUN_ID, JOBO_APPLY_WORKER and JOBO_APPLY_ROLE")
-        if role == ROLE_FORM:
-            # The one rule that must never bend: a form worker never drives
-            # the LinkedIn-signed-in browser or its profile.
-            if browser_session.cdp_port() == LINKEDIN_PORT:
-                raise RuntimeError("form worker refused: CDP port is the LinkedIn browser's")
-            if constants.browser_profile_dir().resolve() == (Path.home() / "jobo-linkedin-profile").resolve():
-                raise RuntimeError("form worker refused: profile is the LinkedIn profile")
         raw = os.environ.get("JOBO_APPLY_FORM_WORKERS", "0").strip()
         named = frozenset(
             int(x) for x in os.environ.get("JOBO_APPLY_NAMED_IDS", "").replace(" ", "").split(",") if x.isdigit()
@@ -148,7 +131,7 @@ class Worker:
 
     # -- job source ------------------------------------------------------
     def jobs(self, session: Session) -> Iterator[JobModel]:
-        self.queue.register_worker(self.name, self.role, browser_session.cdp_port(), os.getpid())
+        self.queue.register_worker(self.name, self.role, browser_session.view_port(), os.getpid())
         try:
             while True:
                 stop = self.queue.stop_reason()
@@ -264,24 +247,6 @@ def _merge(results: dict[str, dict]):
     return total
 
 
-def _close_browser(port: int) -> None:
-    """Close a form worker's Chromium (never the LinkedIn browser)."""
-    if port == LINKEDIN_PORT:
-        return
-    try:
-        import urllib.request
-
-        import websocket
-
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3) as r:
-            ws_url = json.loads(r.read().decode("utf-8"))["webSocketDebuggerUrl"]
-        ws = websocket.create_connection(ws_url, timeout=5, suppress_origin=True)
-        ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
-        ws.close()
-    except Exception as e:
-        logger.debug("Could not close the browser on port %d: %s", port, e)
-
-
 def preroute(queue: apply_queue.ApplyQueue, jobs: list[JobModel]) -> int:
     """Queue direct employer links for their worker before any routing.
 
@@ -360,16 +325,13 @@ def run_parallel(
             **base_env,
             "JOBO_APPLY_WORKER": f"f{n}",
             "JOBO_APPLY_ROLE": ROLE_FORM,
-            "JOBO_BROWSER_CDP_PORT": str(form_port(n)),
-            "JOBO_BROWSER_PROFILE": str(form_profile(n)),
             "JOBO_LINKEDIN_SESSION_CHECK": "0",
         }))
 
     # Registered before any worker starts, so the LinkedIn worker's first
     # claim already knows the form workers exist (and routes, not applies).
     for name, env in specs:
-        port = int(env.get("JOBO_BROWSER_CDP_PORT") or LINKEDIN_PORT)
-        queue.register_worker(name, env["JOBO_APPLY_ROLE"], port, None)
+        queue.register_worker(name, env["JOBO_APPLY_ROLE"], None, None)
 
     procs: dict[str, subprocess.Popen] = {}
     argv_tail = ["apply-worker", "--result", ""]
@@ -399,9 +361,6 @@ def run_parallel(
             if rc != 0:
                 result.details.append(f"worker {name} exited with code {rc}")
         time.sleep(1)
-
-    for n in range(1, form_workers + 1):
-        _close_browser(form_port(n))
 
     results: dict[str, dict] = {}
     for name, _ in specs:

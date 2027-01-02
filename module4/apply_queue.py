@@ -11,7 +11,7 @@ side by side are settled here, in one place, with SQLite's own locking:
     also re-reads the job row from jobs.db after the claim and skips anything
     already applied or closed.
   * routing: every queued job is a LinkedIn listing. The LinkedIn worker
-    (the only signed-in browser) opens it, and either hands the employer's
+    (the only one on linkedin.com) opens it, and either hands the employer's
     own form URL to the form workers (route 'form') or keeps it (route
     'linkedin': Easy Apply, a Google Form, or anything it could not resolve).
   * no two in-flight applications share an employer or an ATS family
@@ -127,6 +127,12 @@ VENDOR_FAMILIES: dict[str, tuple[str, ...]] = {
     "linkedin": ("linkedin.com", "licdn.com"),
     "google": ("google.com", "forms.gle"),
 }
+
+# Job boards that stand between jobo and the employer's form. A job_url there says nothing about
+# which hiring site the application ends on, so it must not keep other workers off the board: on
+# 2027-01-02 eighteen jobfound.org jobs ran one after another while two workers sat idle. Two jobs
+# at one employer still never run together (company_key).
+JOB_BOARDS = ("jobfound.org",)
 
 # Second-level public suffixes seen on employer sites (co.in, com.au, ...).
 _TWO_PART_SUFFIXES = {
@@ -332,6 +338,8 @@ class ApplyQueue:
     def set_route(self, job_id: int, route: str, apply_url: str | None = None, note: str = "") -> None:
         """Hand a job to a route's workers (back to 'pending')."""
         family = family_for_url(apply_url) if apply_url else None
+        if family in JOB_BOARDS:
+            family = None
         self._update(
             "UPDATE queue SET route = ?, apply_url = ?, family = ?, state = 'pending', worker = NULL, "
             "note = ?, updated_at = ? WHERE run_id = ? AND job_id = ?",
